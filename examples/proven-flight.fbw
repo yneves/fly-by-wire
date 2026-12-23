@@ -1,0 +1,73 @@
+# Formally proven progression targeting a typed destination on map `fbw_core`.
+# Respects the real grounded import DAG: `frontend` and `formal` are independent
+# siblings (parallel bar 1), while `runtime` transitively depends on both (bar 2).
+# Run:
+#   pnpm fbw map-check examples/repo.map.fbw --repo . --strict
+#   pnpm fbw prove examples/proven-flight.fbw --envelope examples/repo.envelope.fbw --map examples/repo.map.fbw --repo . --strict-map
+flight harden_compiler_runtime in repo {
+  destination compiler_and_runtime_hardened on fbw_core {
+    reach    [frontend, formal, runtime]
+    preserve [specs]
+    require  beacons [unit_suite, mut_guard, cold_audit]
+    intent   "Harden parser, prover, and runtime telemetry without mutating locked specs"
+    exclude  ["website changes", "external dependencies"]
+  }
+
+  lane harden_frontend {
+    agent  "coder"
+    owns   ["src/parser.mjs"]
+    reads  ["src/errors.mjs"]
+    budget $1.00
+    cmd    "true"
+  }
+
+  lane harden_formal {
+    agent  "coder"
+    owns   ["src/prover.mjs"]
+    reads  ["src/globs.mjs"]
+    budget $1.00
+    cmd    "true"
+  }
+
+  lane harden_runtime {
+    agent  "coder"
+    owns   ["src/runtime.mjs"]
+    reads  ["src/sandbox.mjs"]
+    budget $1.00
+    cmd    "true"
+  }
+
+  pulse fast {
+    cmd               "true"
+    every             60s
+    timeout           60s
+    quarantine_flakes
+    error_hash <= 2
+  }
+
+  vote verify {
+    quorum  unanimous
+    channel det  "true" beacon unit_suite
+    channel mut  "echo 'kill_rate=95%'" beacon mut_guard min 80%
+    channel cold "true" beacon cold_audit blind
+  }
+
+  sequence {
+    bar 1: (harden_frontend || harden_formal) window <= 2 under fast
+      on flutter  -> reset bar 1 max 1
+      on shock    -> abort
+      on limit(2) -> manual
+
+    bar 2: harden_runtime under fast
+      on flutter  -> reset bar 2 max 1
+      on shock    -> abort
+      on limit(2) -> manual
+
+    bar 3: verify
+      on clash -> back bar 2 max 1
+
+    bar 4: ~soak(1m)
+      >> land(serial, packet: ast)
+      >> wake(subtract: unused, distill: "docs/regressions/")
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "name": "@yneves/fbw",
+  "version": "1.1.0",
+  "description": "Fly-by-Wire progression language (*.fbw): Preflight compiler, grounded repo airspace maps, exhaustive finite-state formal prover (TLA+ & SMT-LIB2), proof-carrying Flight IR, and Conductor runtime host for agentic software engineering.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Yuri Neves",
+  "homepage": "https://yneves.com/fly-by-wire",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yneves/fly-by-wire.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yneves/fly-by-wire/issues"
+  },
+  "keywords": [
+    "fly-by-wire",
+    "agentic",
+    "ai-agents",
+    "workflow-language",
+    "formal-verification",
+    "model-checking",
+    "tla-plus",
+    "smt-lib2",
+    "git-worktrees"
+  ],
+  "bin": {
+    "fbw": "./bin/fbw.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs",
+    "./runtime": "./src/runtime.mjs",
+    "./trace": "./src/trace.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "examples/",
+    "SPEC.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "packageManager": "pnpm@12.28.0",
+  "scripts": {
+    "fbw": "node bin/fbw.mjs",
+    "test": "vitest run",
+    "map:check": "node bin/fbw.mjs map-check examples/repo.map.fbw --repo . --strict",
+    "prove:example": "node bin/fbw.mjs prove examples/proven-flight.fbw --envelope examples/repo.envelope.fbw --map examples/repo.map.fbw --repo . --strict-map",
+    "verify": "pnpm test && pnpm run map:check && pnpm run prove:example"
+  },
+  "devDependencies": {
+    "vitest": "^3.2.4"
+  }
+}

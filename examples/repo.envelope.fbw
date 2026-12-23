@@ -1,0 +1,10 @@
+# Repository-wide Fly-by-Wire envelope.
+# Downstream flights may tighten these limits, never weaken them.
+envelope repo {
+  tension <= 3
+  measure <= 280 loc
+  budget  <= $10.00
+  stale   <= 24h
+  vote    >= 2 dissimilar
+  lock    "tests/spec/**"
+}

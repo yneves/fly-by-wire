@@ -1,0 +1,62 @@
+# Static progression: explicit contract freeze -> disjoint parallel lanes -> dissimilar vote -> cadence.
+flight oauth_refresh in repo {
+  frame {
+    intent   "Add rate-limited OAuth token refresh"
+    exclude  ["UI login redesign", "session schema migration"]
+    disprove "p99 refresh latency > 80ms or mutation kill-rate < 80%"
+  }
+
+  lane types {
+    agent  "planner"
+    owns   ["src/auth/types.ts"]
+    budget $1.50
+    cmd    "true"
+  }
+
+  lane auth {
+    agent  "coder"
+    owns   ["src/auth/refresh.ts"]
+    reads  [types]
+    budget $2.00
+    cmd    "true"
+  }
+
+  lane limit {
+    agent  "coder"
+    owns   ["src/auth/limit.ts"]
+    reads  [types]
+    budget $2.00
+    cmd    "true"
+  }
+
+  pulse fast {
+    cmd               "true"
+    every             60s
+    timeout           60s
+    quarantine_flakes
+    error_hash <= 2
+  }
+
+  vote verify {
+    quorum  unanimous
+    channel det  "true"
+    channel mut  "true" min 80%
+    channel cold "true" blind
+  }
+
+  sequence {
+    bar 1: freeze types
+
+    bar 2: (auth || limit) window <= 2 under fast
+      on flutter  -> reset bar 2 max 2
+      on shock    -> abort
+      on limit(3) -> manual
+
+    bar 3: verify
+      on clash -> back bar 2 max 2
+
+    bar 4: ~soak(5m)
+      >> land(serial, packet: diff)
+      >> wake(subtract: unused, distill: "tests/regressions/")
+  }
+}

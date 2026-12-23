@@ -1,0 +1,46 @@
+# Generative progression: Phase-1 expander materializes one lane per matched module.
+# Static Preflight borrow-checker then verifies disjoint ownership and tension ceiling.
+flight audit_modules in repo {
+  frame {
+    intent   "Tighten error handling across core fbw modules"
+    exclude  ["public website changes", "new runtime dependencies"]
+    disprove "any test failure or diff exceeding 280 LOC per lane"
+  }
+
+  lanes modules = over glob("src/*.mjs", max: 4) as mod {
+    agent  "coder"
+    owns   [mod]
+    reads  ["SPEC.md"]
+    budget $1.50
+    cmd    "true"
+  }
+
+  pulse fast {
+    cmd               "true"
+    every             60s
+    timeout           60s
+    quarantine_flakes
+    error_hash <= 2
+  }
+
+  vote verify {
+    quorum  unanimous
+    channel det  "true"
+    channel mut  "true" min 80%
+    channel cold "true" blind
+  }
+
+  sequence {
+    bar 1: modules window <= 2 under fast
+      on flutter  -> reset bar 1 max 2
+      on shock    -> abort
+      on limit(3) -> manual
+
+    bar 2: verify
+      on clash -> back bar 1 max 2
+
+    bar 3: ~soak(2m)
+      >> land(serial, packet: diff)
+      >> wake(subtract: unused, distill: "tests/regressions/")
+  }
+}

@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 22, 24]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run full test suite
+        run: pnpm test
+
+      - name: Ground repository airspace map (strict)
+        run: pnpm run map:check
+
+      - name: Formally prove dogfood flight & export TLA+/SMT-LIB2
+        run: |
+          pnpm fbw prove examples/proven-flight.fbw \
+            --envelope examples/repo.envelope.fbw \
+            --map examples/repo.map.fbw \
+            --repo . --strict-map \
+            --out /tmp/proof.json \
+            --tla /tmp/tla \
+            --smt /tmp/flight.smt2
+
+      - name: Compile proof-carrying IR & dry-run Conductor
+        run: |
+          pnpm fbw compile examples/proven-flight.fbw \
+            --envelope examples/repo.envelope.fbw \
+            --map examples/repo.map.fbw \
+            --repo . --strict-map \
+            --out /tmp/proven.ir.json
+          pnpm fbw run /tmp/proven.ir.json \
+            --envelope examples/repo.envelope.fbw \
+            --map examples/repo.map.fbw \
+            --repo . --strict-map --require-proof \
+            --adapter dry-run --no-soak \
+            --log /tmp/fbw-ci-log

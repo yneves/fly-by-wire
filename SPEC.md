@@ -1,0 +1,235 @@
+# Fly-by-Wire Progression Language (`*.fbw`) — Specification v1.1
+
+`*.fbw` is a declarative **progression language** for agentic software engineering, paired with a deterministic **Preflight Compiler**, an **Exhaustive Formal Prover** (`fbw prove`), **Map Grounding** (`fbw map-check`), and the **Conductor Runtime Host** (`fbw run`).
+
+It borrows **structure** from musical progression (horizontal barlines, polyphonic chords, multi-rate counterpoint, harmonic tension, explicit rests, and bounded voltas) and **vocabulary** from aviation and systems engineering (`envelope`, `map`, `zone`, `beacon`, `destination`, `flight`, `frame`, `lane`, `lanes`, `pulse`, `vote`, `bar`, `freeze`, `under`, `on flutter`, `on shock`, `on clash`, `manual`, `abort`, `~soak`, `land`, `wake`).
+
+The core separation mirrors **GitHub Actions YAML ↔ Actions Runner** — or **Score ↔ Conductor**:
+- **Coding agents** are improvising players inside a bounded bar.
+- **The `.map.fbw` file** defines the repository airspace (zones, blast-radius tiers, causal `depends` DAG, `restricted` no-fly airspace, and `beacon` sensor coverage), grounded against real on-disk files and ES/TS relative imports.
+- **The `.fbw` file** defines the envelope, typed `destination` on the map, file ownership registers, multi-rate pulse, barlines, voting harmony, and recovery transitions.
+- **The Preflight Compiler & Prover (`fbw prove`)** exhaustively model-checks the workflow's finite-state transition system across all possible agent outcomes, emits a content-addressed **`flight-proof/v1`** certificate (and optional **TLA+ / SMT-LIB2** models for TLC / Z3), and seals the proof into **`flight-ir/v1`** before takeoff.
+- **The Conductor Runtime (`fbw run`)** re-verifies the proof and executes the frozen IR across real git worktrees, `env -i` sandboxes, SHA-256 lock monitors, error-hash flutter breakers, diff-LOC area-rule guards, dissimilar multi-channel voting, serial merge queues, and an append-only NDJSON Flight Data Recorder.
+
+---
+
+## 1. EBNF Grammar
+
+```ebnf
+program       ::= ( envelope_decl | map_decl | flight_decl )* EOF
+
+envelope_decl ::= "envelope" IDENT "{" envelope_item* "}"
+envelope_item ::= "tension" "<=" NUMBER
+                | "measure" "<=" NUMBER "loc"?
+                | "budget"  "<=" BUDGET
+                | "vote"    ">=" NUMBER "dissimilar"?
+                | "stale"   "<=" DURATION
+                | "lock"    string_or_list
+
+map_decl      ::= "map" IDENT "{" map_item* "}"
+map_item      ::= "zone" IDENT string_or_list zone_mod*
+                | "beacon" IDENT "kind" IDENT "covers" ident_or_list ( "min" PERCENT )?
+zone_mod      ::= "tier" IDENT | "depends" ident_or_list | "restricted"
+
+flight_decl   ::= "flight" IDENT ( "in" IDENT )? "{" flight_item* "}"
+flight_item   ::= inline_env
+                | frame_decl
+                | dest_decl
+                | lane_decl
+                | lanes_decl
+                | pulse_decl
+                | vote_decl
+                | sequence_decl
+
+inline_env    ::= "envelope" "{" envelope_item* "}"
+
+frame_decl    ::= "frame" "{" frame_item* "}"
+frame_item    ::= "intent"   STRING
+                | "exclude"  string_or_list
+                | "disprove" STRING
+
+dest_decl     ::= "destination" IDENT "on" IDENT "{" dest_item* "}"
+dest_item     ::= "reach"    ident_or_list
+                | "preserve" ident_or_list
+                | "require"  "beacons" ident_or_list
+                | "intent"   STRING
+                | "exclude"  string_or_list
+                | "disprove" STRING
+
+lane_decl     ::= "lane" IDENT lane_body
+lanes_decl    ::= "lanes" IDENT "=" "over" source "as" IDENT lane_body
+source        ::= "glob" "(" STRING ( "," ( "max" ":" NUMBER | "allow_empty" ":" BOOL ) )* ")"
+                | "list" "[" ( STRING ( "," STRING )* )? "]"
+lane_body     ::= "{" lane_item* "}"
+lane_item     ::= "agent"  STRING
+                | "family" STRING
+                | "owns"   ref_or_str_list
+                | "reads"  ref_or_str_list
+                | "budget" BUDGET
+                | "cmd"    STRING
+
+pulse_decl    ::= "pulse" IDENT "{" pulse_item* "}"
+pulse_item    ::= "cmd" STRING
+                | "every" DURATION
+                | "timeout" DURATION
+                | "quarantine_flakes"
+                | "error_hash" "<=" NUMBER
+
+vote_decl     ::= "vote" IDENT "{" vote_item* "}"
+vote_item     ::= "quorum" IDENT
+                | "channel" IDENT STRING ( "beacon" IDENT | "min" PERCENT | "blind" )*
+
+sequence_decl ::= "sequence" "{" bar_decl* "}"
+bar_decl      ::= "bar" NUMBER ":" bar_body
+bar_body      ::= "freeze" IDENT bar_mods handler*
+                | "~" "soak" "(" DURATION ")" ( ">>" cadence_step )*
+                | "(" IDENT ( "||" IDENT )* ")" bar_mods handler*
+                | IDENT ( "||" IDENT )* bar_mods handler*
+bar_mods      ::= ( "window" "<=" NUMBER )? ( "under" IDENT )?
+cadence_step  ::= "land" "(" IDENT ( "," "packet" ":" IDENT )? ")"
+                | "wake" "(" ( wake_opt ( "," wake_opt )* )? ")"
+wake_opt      ::= "subtract" ":" IDENT | "distill" ":" STRING
+
+handler       ::= "on" event "->" action
+event         ::= "flutter" | "shock" | "clash" | "limit" "(" NUMBER ")"
+action        ::= ( "reset" | "back" ) "bar" NUMBER ( "max" NUMBER )?
+                | "split" "<=" NUMBER ( "max" NUMBER )?
+                | "manual"
+                | "abort"
+
+string_or_list  ::= STRING | "[" ( STRING ( "," STRING )* )? "]"
+ident_or_list   ::= IDENT  | "[" ( IDENT  ( "," IDENT  )* )? "]"
+ref_or_str_list ::= ( STRING | IDENT ) | "[" ( ( STRING | IDENT ) ( "," ( STRING | IDENT ) )* )? "]"
+```
+
+Tokens:
+- `# ...` and `// ...` line comments.
+- `DURATION`: `<number>(ms|s|m|h)` (e.g., `60s`, `5m`, `24h`).
+- `PERCENT`: `<number>%` (e.g., `80%`).
+- `BUDGET`: `$<number>` (e.g., `$1.50`).
+
+---
+
+## 2. Static & Generative Workflows
+
+### Static (`lane`)
+Explicitly declares a single named voice with concrete `owns` and `reads` paths:
+
+```text
+lane auth {
+  agent  "coder"
+  owns   ["src/auth/refresh.ts"]
+  reads  [types]
+  budget $2.00
+  cmd    "node scripts/auth.mjs"
+}
+```
+
+### Generative (`lanes ... = over ...`)
+A pure **Phase-1 Expander** runs before static Preflight checking:
+- `over glob("<pattern>", max: N)` enumerates matching repository files in deterministic sorted order (skipping `.git`, `node_modules`, `dist`, `.fbw`, `.next`, `coverage`), caps at `max`, and binds each path to `as <var>`.
+- `over list["a.ts", "b.ts"]` binds an explicit ordered list.
+- Each generated lane is materialized as `<group>[0]`, `<group>[1]`, ... with concrete `owns` and `reads`, and recorded under `expansions` in the compiled IR.
+- The resulting expanded flight is verified by the **exact same** static Preflight Checker as static scores.
+
+---
+
+## 3. Static Compile-Time Laws & Diagnostic Codes
+
+| Code | Law | Trigger |
+| :--- | :--- | :--- |
+| `E_SYNTAX` | Valid grammar | Malformed token, missing delimiter, invalid handler event/action, non-boolean `allow_empty`, or unknown directive. |
+| `E_DUPLICATE_DECL` | Unique names | Duplicate `frame`, `envelope`, `sequence`, lane, group, pulse, vote, or bar number. |
+| `E_IR_INVALID` / `E_IR_TAMPERED` | Frozen IR integrity | Invalid `flight-ir/v1` structure or mismatched `irHash` when running compiled `.json` IR. |
+| `E_EMPTY_EXPANSION` | Non-empty fan-out | `over glob(...)` matches 0 files (without `allow_empty: true`) or `over list[]` is empty. |
+| `E_FRAME_MISSING` | Wrong-Goal / CFIT Guard | Missing or empty `frame.intent`, `frame.exclude`, or `frame.disprove`. |
+| `E_ENVELOPE_WEAKENED` | Monotonic Key Lattice | Flight raises `tension`, `measure`, `budget`, or `stale`, lowers `vote >= K` dissimilarity, sets non-positive bounds, or lane budgets exceed `envelope.budget`. Locks are strictly unioned. |
+| `E_LOCK_VIOLATION` | Read-only spec tests | Any lane's `owns` overlaps an `envelope.lock` glob. |
+| `E_OWNERSHIP_COLLISION` | Disjoint Voice-Leading | Two concurrent lanes in a bar have overlapping mutable `owns` globs (`globsMayOverlap`, including intra-segment `**`). |
+| `E_SINGLE_SENSOR` | Dissimilar Quorum (no MCAS) | Any `vote` declares fewer than `envelope.minVoteChannels` (default `2`) **distinct** channel kinds, or a mutating sequence lacks a `vote` bar after mutations and before landing. |
+| `E_TENSION_EXCEEDED` | WIP Alpha-Limiter | A parallel bar's effective concurrency (`window ?? targetCount`) exceeds `envelope.tension`. |
+| `E_UNBOUNDED_LOOP` | Bounded Voltas | `reset`/`back`/`split` omits finite `max >= 1`, `reset bar N` targets a different bar, `back bar N` targets `>= currentBar`, bar numbers are not strictly increasing, `limit(K)` has `K < 1`, or `window < 1`. |
+| `E_UNKNOWN_REF` | Sound bindings | Undeclared `flight ... in <envelope>` (or mismatched `--envelope`), map/zone/beacon reference, lane, group, pulse, vote, or bar number; mixing a `vote` inside a parallel lane chord; or non-lane `freeze` target. |
+| `E_MAP_CYCLE` | Acyclic Airspace DAG | `map` zone `depends` edges contain a self-loop or directed cycle. |
+| `E_MAP_DRIFT` | Grounded Map Parity | On-disk relative import crosses from zone A to zone B without `depends [B]`, or compiled IR `mapHash` mismatches `--map`. |
+| `E_MAP_EMPTY_ZONE` | Strict Zone Grounding | Under `--strict` / `--strict-map`, a declared `map` zone matches 0 files on disk. |
+| `E_PROOF_FAILED` | Airworthiness Proof | Exhaustive model checker (`fbw prove`) refuted one or more formal theorems (`T0`–`T6`) with a concrete counterexample trace. |
+| `E_PROOF_STATE_LIMIT` | Bounded Verification | Finite-state exploration exceeded `maxStates` without concluding (`INCONCLUSIVE`; fail-closed). |
+
+---
+
+## 4. Map Grounding, Formal Proof (`flight-proof/v1`) & External Solver Exports
+
+While semantic correctness of arbitrary software is undecidable, **flight airworthiness** over a finite `(map, envelope, destination, flight)` transition system is decidable and exhaustively verified by `fbw prove`:
+
+1. **`T0_MAP_GROUNDING`**: Parses real on-disk relative imports (`import`/`export`/`require`) across matched zone files and proves zero undeclared cross-zone dependencies (`E_MAP_DRIFT`).
+2. **`T1_TERMINATION`** (`AF (LANDED | ABORTED | MANUAL_HANDOFF)`): 3-color DFS proves acyclicity over all reachable `(pc, backCounts, coveredMask, freshMask, ckpts)` states and computes exact worst-case `maxSteps` and `maxLaneAttempts`.
+3. **`T2_WORST_CASE_BUDGET`** (`AG (cost <= envelope.budget)`): Exact longest-path DP across **all** nested retries (`reset`/`split`/`limit`) and `back` replays proves worst-case spend stays within `envelope.budget` (and rejects unbounded lanes when a budget cap is set).
+4. **`T3_NO_UNVERIFIED_LANDING`** (`AG (LANDED -> required_beacons_fresh)`): Every mutating bar invalidates beacons covering mutated zones AND all transitive `downstream` zones on `map.depends`; `quorum majority` branches over all inclusion-minimal passing channel subsets so no required beacon can be bypassed or stale at `LANDED`.
+5. **`T4_DESTINATION_COVERAGE`** (`AG (LANDED -> destination.reach covered)`): Every reachable `LANDED` state covers every zone declared in `destination.reach`.
+6. **`T5_AIRSPACE_AND_DEPENDENCY_SAFETY`**: Zero `restricted` or `destination.preserve` touches, zero uncharted `owns` when flying on a map, zero concurrent races across `map.depends` edges in parallel bars, and zero repo mutations on any non-`LANDED` path.
+7. **`T6_DESTINATION_REACHABLE_AND_DEADLOCK_FREE`** (`EF LANDED & AG (!terminal -> EX any)`): Proves a concrete shortest witness trace reaches `LANDED` and no non-terminal state deadlocks.
+
+### External Formal Verifier Exporters
+- **TLA+ (`--tla <dir>`)**: Emits `<Flight>_FlightProof.tla` and `<Flight>_FlightProof.cfg` (`InvMapGrounded`, `InvBudget`, `InvNoUnverifiedLanding`, `InvDestinationCoverage`, `InvAirspaceSafety`, `InvDestinationReachable`, `Termination`) for independent TLC model checking.
+- **SMT-LIB2 (`--smt <file.smt2>`)**: Emits a complete `(set-logic QF_LIA)` bounded model-checking query up to the exact proven termination diameter `K` (`unsat` proves safety + termination across all paths in Z3 / CVC5).
+
+---
+
+## 5. `flight-ir/v1` & `flight-proof/v1` Schemas
+
+`compileToIr()` produces canonical JSON containing:
+- `schemaVersion`: `"flight-ir/v1"`
+- `name`: flight identifier
+- `envelope`: unified monotonic envelope (`tension`, `measureLoc`, `budgetUsd`, `minVoteChannels`, `staleFreezeMs`, `locks` — including `restricted` and `preserve` map zone globs)
+- `frame`: `{ intent, exclude, disprove }`
+- `destination` *(optional)*: `{ name, mapName, reach, preserve, requireBeacons }`
+- `map` *(optional)*: compiled map topology + `mapHash`
+- `proof` *(when `destination` or `prove: true`)*: complete embedded `flight-proof/v1` certificate (`schemaVersion`, `flight`, `irHash` bound to the pre-proof IR hash, `mapName`, `mapHash`, `destination`, `status`, `bounds`, `theorems`, `witnessTrace`, `counterexamples`, optional `mapGrounding`, `proofHash`)
+- `lanes`, `expansions`, `pulses`, `votes`, `bars`: normalized executable progression
+- `irHash`: SHA-256 over canonical key-sorted JSON of all fields above
+
+The Conductor (`runFlight`) re-verifies all static IR invariants (`validateCompiledIr`, including re-hashing embedded `ir.map`), grounds any active map against on-disk imports (`groundMapToRepo`), verifies any embedded `ir.proof` certificate (`verifyProofHash` + pre-proof `irHash`/`mapHash`/`destination` binding), and re-runs `proveFlight` before takeoff whenever `ir.destination` or `--require-proof` is active, preventing forged proof claims or poisoned map topologies in compiled IR JSON.
+
+---
+
+## 6. Conductor Runtime Host Semantics (`fbw run`)
+
+1. **Isolation & Airlock (`sandbox.mjs`):**
+   - Each lane executes in its own detached `git worktree` branched from the current integration commit.
+   - Subprocesses execute under a sanitized `env -i` allowlist (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, plus explicit `FBW_*` context variables) with hard timeouts.
+2. **Lock Tamper Detection:**
+   - All files matching `envelope.lock` are SHA-256 fingerprinted before a lane executes and verified afterward (catching modifications, deletions, or newly created files). Any tamper emits `LOCK_TAMPER` and aborts immediately.
+3. **Tension Governor:**
+   - Parallel bars execute through a concurrency semaphore bounded by `min(bar.window ?? lanes.length, envelope.tension)`.
+4. **Freeze Bars:**
+   - `freeze <lane>` commits contract changes onto the integration worktree before subsequent parallel bars fan out, so downstream lanes inherit the frozen types/interfaces.
+5. **Multi-Rate Inner Loop (`under <pulse>`) & Flutter Breaker:**
+   - Runs the fast pulse command after lane edits with optional `quarantine_flakes` retry.
+   - Error outputs are normalized (stripping timestamps, PIDs, durations, temp paths) and SHA-256 hashed. Repeat hashes hitting `error_hash <= K` emit `FLUTTER_TRIP` and execute `reset`, `manual`, or `abort`.
+6. **Area-Rule Shock Guard:**
+   - Measures added + deleted + untracked lines after every lane run. Exceeding `envelope.measureLoc` emits `SHOCK_TRIP` and executes the bar's `on shock` action.
+7. **Dissimilar Voting (`vote`) & Bounded Turnaround:**
+   - Applies non-freeze lane commits onto a fresh candidate worktree and executes every channel in sequence (`det`, `mut`, `cold`).
+   - On quorum failure, emits `VOTE_CLASH` and executes `back bar N max K` (clearing non-freeze candidates so the replayed bar regenerates cleanly), `manual`, or `abort`.
+8. **Cadence Tail (`~soak >> land >> wake`):**
+   - Performs explicit `~soak` rest (skippable via `--no-soak` or `dry-run`).
+   - Lands lane commits **serially** onto the integration branch (ejecting cleanly on conflict with zero force-push), optional `--apply` fast-forwards the repo branch.
+   - Emits a deterministic **Risk Packet** (`files`, `fileCount`, `totalLoc`, `blastTier`: `T0-docs` / `T1-internal-narrow` / `T2-internal-broad` / `T3-contract-security`).
+   - Emits a **Wake Report** recording observed failure classes (and writes a regression ledger JSON when `--apply` and `distill:` are set).
+9. **Flight Data Recorder & Trace:**
+   - Appends every lifecycle event to `.fbw/runs/<runId>/flight-log.ndjson`.
+   - `fbw trace <flight-log.ndjson>` renders a plain-text multi-track ASCII flight strip.
+
+---
+
+## 7. CLI Reference
+
+```sh
+fbw map-check <map.fbw> [--repo <dir>] [--strict] [--json]
+fbw prove     <flight.fbw|ir.json> [--map <map.fbw>] [--envelope <env.fbw>] [--repo <dir>] [--strict-map] [--out <proof.json>] [--tla <dir>] [--smt <file.smt2>] [--json]
+fbw check     <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--json]
+fbw compile   <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--out <ir.json>]
+fbw run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
+fbw trace     <flight-log.ndjson>
+```
