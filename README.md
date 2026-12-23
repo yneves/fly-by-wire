@@ -31,14 +31,14 @@ pnpm install
 ### 1. Ground the repository airspace map against real on-disk imports
 ```sh
 pnpm run map:check
-# MAP OK  map=fbw_core  zones=7  beacons=3  files=20  edges=18  undeclared=0  hash=2b650fc62312
+# MAP OK  map=fbw_core  zones=7  beacons=3  files=21  edges=18  undeclared=0  hash=fbf8e0260d75
 ```
 
 ### 2. Formally prove a flight to its destination before takeoff
 ```sh
 pnpm run prove:example
-# PROOF PROVEN  flight=harden_compiler_runtime  ir=b578f5964bc2  proof=99db2b0cda79
-#   map=fbw_core (2b650fc62312)  destination=compiler_and_runtime_hardened
+# PROOF PROVEN  flight=harden_compiler_runtime  ir=75b3bc2e4006  proof=49972adb8476
+#   map=fbw_core (fbf8e0260d75)  destination=compiler_and_runtime_hardened
 #   states=18  maxSteps=6  maxLaneAttempts=8  worstCaseCost=$8.00 / $10.00
 #   [PROVEN] T0_MAP_GROUNDING .. T6_DESTINATION_REACHABLE_AND_DEADLOCK_FREE
 ```
