@@ -1,0 +1,37 @@
+export { checkFlight, unifyEnvelopes } from './checker.ts';
+export { FbwError, formatDiagnostics, makeDiagnostic } from './errors.ts';
+export { expandFlight } from './expander.ts';
+export { exportSmtLib2, exportTlaPlus } from './exporters.ts';
+export {
+  globsMayOverlap,
+  globCoversGlob,
+  isEmptyOrDotPath,
+  isUnsafeRepoPath,
+  listRepoFiles,
+  matchGlob,
+  normalizePosix,
+} from './globs.ts';
+export {
+  compileFlightFile,
+  compileToIr,
+  computeIrHash,
+  computePreProofIrHash,
+  validateCompiledIr,
+  verifyIrHash,
+} from './ir.ts';
+export { tokenize } from './lexer.ts';
+export { checkMap, computeMapHash, extractRelativeImports, groundMapToRepo, verifyCompiledMap } from './map.ts';
+export { parseSource } from './parser.ts';
+export {
+  buildFlightModel,
+  computeBarMaxAttempts,
+  computeProofHash,
+  computeVotePassingSubsets,
+  evaluateAirspaceSafety,
+  proveFlight,
+  verifyProofHash,
+} from './prover.ts';
+export { FlightRecorder, readFlightLog } from './recorder.ts';
+export { runFlight } from './runtime.ts';
+export { renderTrace } from './trace.ts';
+export type * from './types.ts';

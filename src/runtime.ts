@@ -1,13 +1,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createDryRunAdapter, createHumanAdapter, createShellAdapter } from './adapters.mjs';
-import { FbwError } from './errors.mjs';
-import { matchGlob } from './globs.mjs';
-import { computePreProofIrHash, validateCompiledIr, verifyIrHash } from './ir.mjs';
-import { groundMapToRepo } from './map.mjs';
-import { proveFlight, verifyProofHash } from './prover.mjs';
-import { FlightRecorder } from './recorder.mjs';
+import { createDryRunAdapter, createHumanAdapter, createShellAdapter } from './adapters.ts';
+import { FbwError } from './errors.ts';
+import { matchGlob } from './globs.ts';
+import { computePreProofIrHash, validateCompiledIr, verifyIrHash } from './ir.ts';
+import { groundMapToRepo } from './map.ts';
+import { proveFlight, verifyProofHash } from './prover.ts';
+import { FlightRecorder } from './recorder.ts';
 import {
   createWorktree,
   extractAstSymbolsDelta,
@@ -21,31 +21,87 @@ import {
   removeWorktree,
   snapshotLocks,
   verifyLocks,
-} from './sandbox.mjs';
+} from './sandbox.ts';
+import type {
+  AstSymbolsDelta,
+  BarIr,
+  BlastTier,
+  CommandResult,
+  DiffLocMeasurement,
+  FailureClass,
+  FlightIr,
+  HandlerEvent,
+  HandlerIr,
+  LaneIr,
+  PulseIr,
+  ResolvedBarKind,
+  RiskPacket,
+  RunFlightOptions,
+  RunFlightResult,
+  ShockPhase,
+  WakeReport,
+} from './types.ts';
 
-function classifyBlastTier(files, totalLoc) {
-  if (!files || files.length === 0) return 'T0-none';
-  if (files.some((f) => /(?:auth|security|schema|migration|crypto|nginx|contract)/i.test(f))) return 'T3-contract-security';
+interface LaneCommitRecord {
+  readonly key: string;
+  readonly bar: number;
+  readonly lane: string;
+  readonly sha: string | null;
+  integratedSha?: string;
+  readonly worktree: string | null;
+  readonly files: string[];
+  readonly loc: number;
+  readonly added: number;
+  readonly deleted: number;
+  readonly astDelta: AstSymbolsDelta;
+  readonly kind: ResolvedBarKind;
+}
+
+interface BarCheckpoint {
+  readonly ref: string | null;
+  readonly commits: Map<string, LaneCommitRecord>;
+}
+
+type ExecuteLaneFailure = {
+  readonly ok: false;
+  readonly fatal: 'ABORTED' | 'MANUAL_HANDOFF';
+  readonly reason: string;
+};
+
+type ExecuteLaneResult =
+  | { readonly ok: true; readonly commitRecord: LaneCommitRecord }
+  | ExecuteLaneFailure;
+
+type ShockCheckResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly retry: true }
+  | { readonly ok: false; readonly retry: false; readonly result: ExecuteLaneFailure };
+
+function classifyBlastTier(files: readonly string[], totalLoc: number): BlastTier {
+  if (files.length === 0) return 'T0-none';
+  if (files.some((f) => /(?:auth|security|schema|migration|crypto|nginx|contract)/i.test(f))) {
+    return 'T3-contract-security';
+  }
   if (totalLoc > 200 || files.length > 5) return 'T2-internal-broad';
   if (files.every((f) => /\.(?:md|txt|cff|bib)$/i.test(f))) return 'T0-docs';
   return 'T1-internal-narrow';
 }
 
-function findHandler(bar, eventName) {
+function findHandler(bar: BarIr, eventName: HandlerEvent): HandlerIr | null {
   return bar.handlers.find((h) => h.event === eventName) ?? null;
 }
 
-function parseKillRatePercent(output) {
+function parseKillRatePercent(output: string): number | null {
   const s = String(output ?? '');
   const named = s.match(/kill[_ -]?rate\s*[=:]\s*(\d+(?:\.\d+)?)\s*%/i);
-  if (named) return Number(named[1]);
+  if (named?.[1] !== undefined) return Number(named[1]);
   const pct = s.match(/(\d+(?:\.\d+)?)\s*%/);
-  return pct ? Number(pct[1]) : null;
+  return pct?.[1] !== undefined ? Number(pct[1]) : null;
 }
 
-function realpathDeepestAncestor(targetPath) {
+function realpathDeepestAncestor(targetPath: string): string {
   let cur = path.resolve(targetPath);
-  const tail = [];
+  const tail: string[] = [];
   while (!fs.existsSync(cur)) {
     const parent = path.dirname(cur);
     if (parent === cur) break;
@@ -56,14 +112,14 @@ function realpathDeepestAncestor(targetPath) {
   return path.join(realBase, ...tail);
 }
 
-function isRealPathInside(rootDir, targetDir) {
+function isRealPathInside(rootDir: string, targetDir: string): boolean {
   const realRoot = fs.realpathSync(path.resolve(rootDir));
   const realTarget = realpathDeepestAncestor(targetDir);
   const rel = path.relative(realRoot, realTarget);
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
-function hasSymlinkComponentUnder(rootDir, relPath) {
+function hasSymlinkComponentUnder(rootDir: string, relPath: string): boolean {
   const parts = String(relPath ?? '').replaceAll('\\', '/').split('/').filter(Boolean);
   let cur = path.resolve(rootDir);
   for (const part of parts) {
@@ -79,11 +135,11 @@ function hasSymlinkComponentUnder(rootDir, relPath) {
   return false;
 }
 
-export async function runFlight(ir, opts = {}) {
+export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Promise<RunFlightResult> {
   const repoRoot = path.resolve(opts.repoRoot ?? process.cwd());
   const adapterName = opts.adapter ?? 'shell';
   if (adapterName !== 'shell' && adapterName !== 'dry-run') {
-    throw new Error(`Unknown adapter "${adapterName}" (expected "shell" or "dry-run")`);
+    throw new Error(`Unknown adapter "${String(adapterName)}" (expected "shell" or "dry-run")`);
   }
   const adapter = adapterName === 'dry-run' ? createDryRunAdapter() : createShellAdapter();
   const human = createHumanAdapter();
@@ -112,25 +168,28 @@ export async function runFlight(ir, opts = {}) {
 
   // 2. Verify any embedded flight-proof/v1 certificate structurally & cryptographically
   const activeMap = opts.compiledMap ?? ir.map ?? null;
-  const hasEmbeddedProof = ir.proof !== undefined && ir.proof !== null;
-  if (hasEmbeddedProof) {
-    if (ir.proof.status !== 'PROVEN') {
-      throw new FbwError('E_PROOF_FAILED', `Flight "${ir.name}" carries a non-PROVEN flight-proof/v1 certificate (status=${ir.proof.status})`);
+  const embeddedProof = ir.proof ?? null;
+  if (embeddedProof !== null) {
+    if (embeddedProof.status !== 'PROVEN') {
+      throw new FbwError(
+        'E_PROOF_FAILED',
+        `Flight "${ir.name}" carries a non-PROVEN flight-proof/v1 certificate (status=${embeddedProof.status})`
+      );
     }
     const expectedMapHash = ir.map?.mapHash ?? null;
     const expectedDest = ir.destination?.name ?? null;
     if (
-      !verifyProofHash(ir.proof) ||
-      ir.proof.irHash !== computePreProofIrHash(ir) ||
-      ir.proof.flight !== ir.name ||
-      (ir.proof.mapHash ?? null) !== expectedMapHash ||
-      (ir.proof.destination ?? null) !== expectedDest ||
-      !Array.isArray(ir.proof.theorems) ||
-      ir.proof.theorems.length < 6 ||
-      !ir.proof.bounds ||
-      typeof ir.proof.bounds !== 'object' ||
-      Array.isArray(ir.proof.bounds) ||
-      !ir.proof.theorems.every((t) => t && t.status === 'PROVEN')
+      !verifyProofHash(embeddedProof) ||
+      embeddedProof.irHash !== computePreProofIrHash(ir) ||
+      embeddedProof.flight !== ir.name ||
+      (embeddedProof.mapHash ?? null) !== expectedMapHash ||
+      (embeddedProof.destination ?? null) !== expectedDest ||
+      !Array.isArray(embeddedProof.theorems) ||
+      embeddedProof.theorems.length < 6 ||
+      !embeddedProof.bounds ||
+      typeof embeddedProof.bounds !== 'object' ||
+      Array.isArray(embeddedProof.bounds) ||
+      !embeddedProof.theorems.every((t) => t && t.status === 'PROVEN')
     ) {
       throw new FbwError('E_IR_TAMPERED', `Flight "${ir.name}" embedded flight-proof/v1 certificate failed integrity verification`);
     }
@@ -138,8 +197,8 @@ export async function runFlight(ir, opts = {}) {
 
   // 3. Anti-forgery live proof-carrying takeoff gate & mandatory map repo grounding BEFORE allocating logs or temp dirs!
   //    Always re-prove when destination, --require-proof, OR any embedded `ir.proof` is present!
-  if (ir.destination || opts.requireProof || hasEmbeddedProof) {
-    if (!hasEmbeddedProof || ir.proof.status !== 'PROVEN') {
+  if (ir.destination || opts.requireProof || embeddedProof !== null) {
+    if (embeddedProof === null || embeddedProof.status !== 'PROVEN') {
       throw new FbwError('E_PROOF_FAILED', `Flight "${ir.name}" cannot take off without a PROVEN flight-proof/v1 certificate`);
     }
     const reproved = proveFlight(ir, activeMap, {
@@ -152,7 +211,7 @@ export async function runFlight(ir, opts = {}) {
       throw new FbwError(code, `Flight "${ir.name}" failed live proof verification: [${failed?.id}] ${failed?.evidence}`);
     }
     const rb = reproved.bounds;
-    const eb = ir.proof.bounds;
+    const eb = embeddedProof.bounds;
     if (
       eb.statesExplored !== rb.statesExplored ||
       eb.maxSteps !== rb.maxSteps ||
@@ -164,7 +223,7 @@ export async function runFlight(ir, opts = {}) {
         `Flight "${ir.name}" embedded flight-proof/v1 bounds disagree with live model checker (embedded states=${eb.statesExplored}/steps=${eb.maxSteps}/cost=${eb.worstCaseCostMicro}, live states=${rb.statesExplored}/steps=${rb.maxSteps}/cost=${rb.worstCaseCostMicro})`
       );
     }
-    const embTheoremById = new Map(ir.proof.theorems.map((t) => [t.id, t]));
+    const embTheoremById = new Map(embeddedProof.theorems.map((t) => [t.id, t]));
     for (const rt of reproved.theorems) {
       if (rt.id === 'T0_MAP_GROUNDING') continue;
       const et = embTheoremById.get(rt.id);
@@ -175,13 +234,14 @@ export async function runFlight(ir, opts = {}) {
   } else if (activeMap && opts.groundMap !== false) {
     const ground = groundMapToRepo(activeMap, repoRoot, { strict: Boolean(opts.strictMap) });
     if (!ground.ok) {
-      throw new FbwError(ground.diagnostics[0].code, ground.diagnostics[0].message, ground.diagnostics[0], ground.diagnostics);
+      const first = ground.diagnostics[0];
+      throw new FbwError(first?.code ?? 'E_MAP_DRIFT', first?.message ?? 'Map grounding failed', first ?? null, ground.diagnostics);
     }
   }
 
   // 4. All preflight/proof/map takeoff gates passed: now initialize FlightRecorder and runtime state
   const recorder = new FlightRecorder(logPath);
-  let tempRoot = null;
+  let tempRoot: string | null = null;
   const laneMap = new Map(ir.lanes.map((l) => [l.name, l]));
   const pulseMap = new Map(ir.pulses.map((p) => [p.name, p]));
   const voteMap = new Map(ir.votes.map((v) => [v.name, v]));
@@ -191,17 +251,17 @@ export async function runFlight(ir, opts = {}) {
   let flutters = 0;
   let shocks = 0;
   let clashes = 0;
-  const failureClasses = [];
-  let laneCommits = new Map();
-  const barCheckpoints = new Map();
-  let integrationWorktree = null;
-  let integrationRef = null;
-  const createdWorktrees = [];
+  const failureClasses: FailureClass[] = [];
+  let laneCommits = new Map<string, LaneCommitRecord>();
+  const barCheckpoints = new Map<number, BarCheckpoint>();
+  let integrationWorktree: string | null = null;
+  let integrationRef: string | null = null;
+  const createdWorktrees: string[] = [];
   let wtSeq = 0;
-  const backCounts = new Map();
+  const backCounts = new Map<number, number>();
   const enforceStale = Boolean(opts.enforceStale || ir.envelope.staleExplicit);
 
-  const cleanup = () => {
+  const cleanup = (): void => {
     for (const wt of createdWorktrees) {
       removeWorktree(repoRoot, wt);
     }
@@ -210,12 +270,15 @@ export async function runFlight(ir, opts = {}) {
     }
   };
 
-  const trackTension = (delta) => {
+  const trackTension = (delta: number): void => {
     activeTension += delta;
     if (activeTension > maxTensionObserved) maxTensionObserved = activeTension;
   };
 
-  const abortFlight = async (reason, status = 'ABORTED') => {
+  const abortFlight = async (
+    reason: string,
+    status: 'ABORTED' | 'MANUAL_HANDOFF' = 'ABORTED'
+  ): Promise<RunFlightResult> => {
     recorder.emit(status === 'MANUAL_HANDOFF' ? 'MANUAL' : 'ABORT', { reason });
     recorder.emit('COMPLETE', {
       status,
@@ -262,7 +325,9 @@ export async function runFlight(ir, opts = {}) {
         const headAgeMs = getHeadAgeMs(repoRoot);
         if (headAgeMs > ir.envelope.staleFreezeMs) {
           recorder.emit('STALE_ENVELOPE', { ageMs: headAgeMs, limitMs: ir.envelope.staleFreezeMs });
-          return await abortFlight(`Base commit is stale (${Math.round(headAgeMs / 1000)}s > ${Math.round(ir.envelope.staleFreezeMs / 1000)}s)`);
+          return await abortFlight(
+            `Base commit is stale (${Math.round(headAgeMs / 1000)}s > ${Math.round(ir.envelope.staleFreezeMs / 1000)}s)`
+          );
         }
       }
       integrationWorktree = path.join(tempRoot, 'integration');
@@ -270,7 +335,7 @@ export async function runFlight(ir, opts = {}) {
       createdWorktrees.push(integrationWorktree);
     }
 
-    async function executeLane(bar, lane, pulse) {
+    async function executeLane(bar: BarIr, lane: LaneIr, pulse: PulseIr | null): Promise<ExecuteLaneResult> {
       const flutterHandler = findHandler(bar, 'flutter');
       const shockHandler = findHandler(bar, 'shock');
       const limitHandler = findHandler(bar, 'limit');
@@ -281,7 +346,7 @@ export async function runFlight(ir, opts = {}) {
         (shockHandler?.max ?? 0) + 1
       );
       const maxAttempts = limitHandler?.limit ?? defaultMaxAttempts;
-      const errorHashCounts = new Map();
+      const errorHashCounts = new Map<string, number>();
       let flutterResetsUsed = 0;
       let shockSplitsUsed = 0;
       let activeLocCap = ir.envelope.measureLoc;
@@ -299,9 +364,9 @@ export async function runFlight(ir, opts = {}) {
             maxTension: ir.envelope.tension,
           });
 
-          let wt = null;
-          let lockSnap = null;
-          if (!isDry) {
+          let wt: string | null = null;
+          let lockSnap: Map<string, string> | null = null;
+          if (!isDry && tempRoot !== null && baseRef !== null) {
             wtSeq += 1;
             wt = path.join(tempRoot, `bar${bar.number}-${lane.name.replace(/[^a-zA-Z0-9_-]/g, '_')}-w${wtSeq}`);
             createWorktree(repoRoot, wt, baseRef);
@@ -310,21 +375,23 @@ export async function runFlight(ir, opts = {}) {
           }
 
           // Serialized periodic inner-loop pulse underneath active lane subprocess
-          let pulseTimer = null;
-          let pulseInFlight = null;
-          if (!isDry && pulse && pulse.everyMs > 0 && pulse.everyMs < 3_600_000) {
+          let pulseTimer: ReturnType<typeof setInterval> | null = null;
+          let pulseInFlight: Promise<void> | null = null;
+          if (!isDry && pulse && wt !== null && pulse.everyMs > 0 && pulse.everyMs < 3_600_000) {
+            const activeWt = wt;
             pulseTimer = setInterval(() => {
               if (pulseInFlight) return;
               pulseInFlight = (async () => {
                 try {
-                  const pRes = await adapter.runPulse({ pulse, lane, worktree: wt, attempt });
+                  const pRes = await adapter.runPulse({ pulse, lane, worktree: activeWt, attempt });
                   recorder.emit('PULSE', {
                     bar: bar.number,
                     lane: lane.name,
                     pulse: pulse.name,
                     periodic: true,
                     ok: pRes.exitCode === 0,
-                    errorHash: pRes.exitCode === 0 ? null : hashError(pRes.stderr || pRes.stdout || `exit ${pRes.exitCode}`),
+                    errorHash:
+                      pRes.exitCode === 0 ? null : hashError(pRes.stderr || pRes.stdout || `exit ${pRes.exitCode}`),
                     durationMs: pRes.durationMs,
                   });
                 } catch {} finally {
@@ -335,7 +402,7 @@ export async function runFlight(ir, opts = {}) {
             pulseTimer.unref?.();
           }
 
-          let runRes;
+          let runRes: CommandResult;
           try {
             runRes = await adapter.runLane({
               lane,
@@ -351,18 +418,22 @@ export async function runFlight(ir, opts = {}) {
           }
 
           // 1. Lock tamper detection (runs even if command failed)
-          if (!isDry) {
+          if (!isDry && wt !== null && lockSnap !== null) {
             const tampered = verifyLocks(wt, lockSnap, ir.envelope.locks);
             if (tampered.length > 0) {
               recorder.emit('LOCK_TAMPER', { bar: bar.number, lane: lane.name, files: tampered });
               failureClasses.push({ kind: 'lock_tamper', lane: lane.name, files: tampered.map((f) => f.file) });
-              return { ok: false, fatal: 'ABORTED', reason: `Lock violation in lane "${lane.name}": ${tampered.map((t) => t.file).join(', ')}` };
+              return {
+                ok: false,
+                fatal: 'ABORTED',
+                reason: `Lock violation in lane "${lane.name}": ${tampered.map((t) => t.file).join(', ')}`,
+              };
             }
           }
 
           // 2. Runtime lane ownership enforcement relative to baseRef (catches committed + uncommitted edits!)
-          let changedFiles = [];
-          if (!isDry) {
+          let changedFiles: string[] = [];
+          if (!isDry && wt !== null && baseRef !== null) {
             changedFiles = getChangedFiles(wt, baseRef);
             const unauthorized = changedFiles.filter((fp) => !lane.owns.some((g) => matchGlob(g, fp)));
             if (unauthorized.length > 0) {
@@ -381,7 +452,7 @@ export async function runFlight(ir, opts = {}) {
             }
           }
 
-          const handleExhausted = async (fallbackReason) => {
+          const handleExhausted = async (fallbackReason: string): Promise<ExecuteLaneFailure> => {
             if (limitHandler?.action === 'manual') {
               await human.handoff({ reason: fallbackReason, bar: bar.number, lane: lane.name });
               return { ok: false, fatal: 'MANUAL_HANDOFF', reason: fallbackReason };
@@ -400,7 +471,11 @@ export async function runFlight(ir, opts = {}) {
 
             if (count >= maxRepeatHash) {
               flutters += 1;
-              if (flutterHandler?.action === 'reset' && flutterResetsUsed < (flutterHandler.max ?? 1) && attempt < maxAttempts) {
+              if (
+                flutterHandler?.action === 'reset' &&
+                flutterResetsUsed < (flutterHandler.max ?? 1) &&
+                attempt < maxAttempts
+              ) {
                 flutterResetsUsed += 1;
                 errorHashCounts.clear();
                 recorder.emit('FLUTTER_TRIP', {
@@ -410,7 +485,7 @@ export async function runFlight(ir, opts = {}) {
                   count,
                   action: `reset bar ${bar.number} (${flutterResetsUsed}/${flutterHandler.max})`,
                 });
-                if (!isDry) removeWorktree(repoRoot, wt);
+                if (!isDry && wt !== null) removeWorktree(repoRoot, wt);
                 feedback = `reset after repeat flutter hash=${h}`;
                 continue;
               }
@@ -435,23 +510,29 @@ export async function runFlight(ir, opts = {}) {
             }
 
             if (attempt < maxAttempts) {
-              if (!isDry) removeWorktree(repoRoot, wt);
+              if (!isDry && wt !== null) removeWorktree(repoRoot, wt);
               continue;
             }
             return handleExhausted(`Lane "${lane.name}" exhausted ${maxAttempts} attempts`);
           }
 
           // 4. Area-rule diff-LOC shock check helper (used pre-pulse AND post-pulse!)
-          let locInfo = { added: 0, deleted: 0, total: 0 };
-          let astDelta = { addedSymbols: [], removedSymbols: [] };
-          const checkShockGuard = async (phase) => {
-            if (isDry) return { ok: true };
+          let locInfo: DiffLocMeasurement = { added: 0, deleted: 0, total: 0 };
+          let astDelta: AstSymbolsDelta = { addedSymbols: [], removedSymbols: [] };
+          const checkShockGuard = async (phase: ShockPhase): Promise<ShockCheckResult> => {
+            if (isDry || wt === null || baseRef === null) return { ok: true };
             locInfo = measureDiffLoc(wt, baseRef);
             if (locInfo.total > activeLocCap) {
               shocks += 1;
               const exceededCap = activeLocCap;
               const action = shockHandler?.action ?? 'abort';
-              if (action === 'split' && shockSplitsUsed < (shockHandler.max ?? 1) && attempt < maxAttempts) {
+              if (
+                action === 'split' &&
+                shockHandler !== null &&
+                shockHandler.splitLoc !== null &&
+                shockSplitsUsed < (shockHandler.max ?? 1) &&
+                attempt < maxAttempts
+              ) {
                 shockSplitsUsed += 1;
                 activeLocCap = Math.min(activeLocCap, shockHandler.splitLoc);
                 recorder.emit('SHOCK_TRIP', {
@@ -470,7 +551,13 @@ export async function runFlight(ir, opts = {}) {
                   splitAttempt: shockSplitsUsed,
                   maxSplits: shockHandler.max,
                 });
-                failureClasses.push({ kind: 'shock_split', lane: lane.name, phase, loc: locInfo.total, splitLoc: activeLocCap });
+                failureClasses.push({
+                  kind: 'shock_split',
+                  lane: lane.name,
+                  phase,
+                  loc: locInfo.total,
+                  splitLoc: activeLocCap,
+                });
                 feedback = `split diff to <= ${activeLocCap} LOC (was ${locInfo.total} LOC)`;
                 removeWorktree(repoRoot, wt);
                 return { ok: false, retry: true };
@@ -489,16 +576,50 @@ export async function runFlight(ir, opts = {}) {
               });
               failureClasses.push({ kind: 'shock', lane: lane.name, phase, loc: locInfo.total, limit: exceededCap });
               if (action === 'manual') {
-                await human.handoff({ reason: `Shock trip in "${lane.name}": ${locInfo.total} LOC > ${exceededCap}`, bar: bar.number, lane: lane.name });
-                return { ok: false, retry: false, result: { ok: false, fatal: 'MANUAL_HANDOFF', reason: `Shock trip in "${lane.name}": ${locInfo.total} LOC > ${exceededCap}` } };
+                await human.handoff({
+                  reason: `Shock trip in "${lane.name}": ${locInfo.total} LOC > ${exceededCap}`,
+                  bar: bar.number,
+                  lane: lane.name,
+                });
+                return {
+                  ok: false,
+                  retry: false,
+                  result: {
+                    ok: false,
+                    fatal: 'MANUAL_HANDOFF',
+                    reason: `Shock trip in "${lane.name}": ${locInfo.total} LOC > ${exceededCap}`,
+                  },
+                };
               }
               if (action === 'abort' && attempt < maxAttempts) {
-                return { ok: false, retry: false, result: { ok: false, fatal: 'ABORTED', reason: `Shock trip in "${lane.name}": ${locInfo.total} LOC > ${exceededCap}` } };
+                return {
+                  ok: false,
+                  retry: false,
+                  result: {
+                    ok: false,
+                    fatal: 'ABORTED',
+                    reason: `Shock trip in "${lane.name}": ${locInfo.total} LOC > ${exceededCap}`,
+                  },
+                };
               }
               if (attempt >= maxAttempts) {
-                return { ok: false, retry: false, result: await handleExhausted(`Shock limit (${maxAttempts}) reached in "${lane.name}": ${locInfo.total} LOC > ${exceededCap}`) };
+                return {
+                  ok: false,
+                  retry: false,
+                  result: await handleExhausted(
+                    `Shock limit (${maxAttempts}) reached in "${lane.name}": ${locInfo.total} LOC > ${exceededCap}`
+                  ),
+                };
               }
-              return { ok: false, retry: false, result: { ok: false, fatal: 'ABORTED', reason: `Shock trip in "${lane.name}": ${locInfo.total} LOC > ${exceededCap}` } };
+              return {
+                ok: false,
+                retry: false,
+                result: {
+                  ok: false,
+                  fatal: 'ABORTED',
+                  reason: `Shock trip in "${lane.name}": ${locInfo.total} LOC > ${exceededCap}`,
+                },
+              };
             }
             astDelta = extractAstSymbolsDelta(wt, baseRef);
             return { ok: true };
@@ -524,7 +645,8 @@ export async function runFlight(ir, opts = {}) {
             });
             if (pRes.exitCode !== 0 && pulse.quarantineFlakes) {
               const retryRes = await adapter.runPulse({ pulse, lane, worktree: wt ?? repoRoot, attempt });
-              const retryHash = retryRes.exitCode === 0 ? null : hashError(retryRes.stderr || retryRes.stdout || `exit ${retryRes.exitCode}`);
+              const retryHash =
+                retryRes.exitCode === 0 ? null : hashError(retryRes.stderr || retryRes.stdout || `exit ${retryRes.exitCode}`);
               recorder.emit('PULSE', {
                 bar: bar.number,
                 lane: lane.name,
@@ -538,12 +660,17 @@ export async function runFlight(ir, opts = {}) {
               pHash = retryHash;
             }
             if (pRes.exitCode !== 0) {
-              const count = (errorHashCounts.get(pHash) ?? 0) + 1;
-              errorHashCounts.set(pHash, count);
+              const hashKey = pHash ?? 'pulse-error';
+              const count = (errorHashCounts.get(hashKey) ?? 0) + 1;
+              errorHashCounts.set(hashKey, count);
               failureClasses.push({ kind: 'pulse_fail', lane: lane.name, pulse: pulse.name, errorHash: pHash });
               if (count >= maxRepeatHash) {
                 flutters += 1;
-                if (flutterHandler?.action === 'reset' && flutterResetsUsed < (flutterHandler.max ?? 1) && attempt < maxAttempts) {
+                if (
+                  flutterHandler?.action === 'reset' &&
+                  flutterResetsUsed < (flutterHandler.max ?? 1) &&
+                  attempt < maxAttempts
+                ) {
                   flutterResetsUsed += 1;
                   errorHashCounts.clear();
                   recorder.emit('FLUTTER_TRIP', {
@@ -553,7 +680,7 @@ export async function runFlight(ir, opts = {}) {
                     count,
                     action: `reset bar ${bar.number} (${flutterResetsUsed}/${flutterHandler.max})`,
                   });
-                  if (!isDry) removeWorktree(repoRoot, wt);
+                  if (!isDry && wt !== null) removeWorktree(repoRoot, wt);
                   feedback = `reset after pulse flutter hash=${pHash}`;
                   continue;
                 }
@@ -576,7 +703,7 @@ export async function runFlight(ir, opts = {}) {
                 return { ok: false, fatal: 'ABORTED', reason: `Pulse flutter in "${lane.name}" (hash=${pHash})` };
               }
               if (attempt < maxAttempts) {
-                if (!isDry) removeWorktree(repoRoot, wt);
+                if (!isDry && wt !== null) removeWorktree(repoRoot, wt);
                 feedback = `pulse failed (${pHash})`;
                 continue;
               }
@@ -585,7 +712,7 @@ export async function runFlight(ir, opts = {}) {
           }
 
           // Re-verify locks, ownership, diff-LOC shock cap, and AST delta after pulse
-          if (!isDry && pulse) {
+          if (!isDry && pulse && wt !== null && lockSnap !== null && baseRef !== null) {
             const postTampered = verifyLocks(wt, lockSnap, ir.envelope.locks);
             if (postTampered.length > 0) {
               recorder.emit('LOCK_TAMPER', { bar: bar.number, lane: lane.name, files: postTampered });
@@ -594,8 +721,17 @@ export async function runFlight(ir, opts = {}) {
             changedFiles = getChangedFiles(wt, baseRef);
             const postUnauth = changedFiles.filter((fp) => !lane.owns.some((g) => matchGlob(g, fp)));
             if (postUnauth.length > 0) {
-              recorder.emit('OWNERSHIP_VIOLATION', { bar: bar.number, lane: lane.name, files: postUnauth, allowed: lane.owns });
-              return { ok: false, fatal: 'ABORTED', reason: `Post-pulse ownership violation in "${lane.name}": [${postUnauth.join(', ')}]` };
+              recorder.emit('OWNERSHIP_VIOLATION', {
+                bar: bar.number,
+                lane: lane.name,
+                files: postUnauth,
+                allowed: lane.owns,
+              });
+              return {
+                ok: false,
+                fatal: 'ABORTED',
+                reason: `Post-pulse ownership violation in "${lane.name}": [${postUnauth.join(', ')}]`,
+              };
             }
             const postShock = await checkShockGuard('post_pulse');
             if (!postShock.ok) {
@@ -605,12 +741,12 @@ export async function runFlight(ir, opts = {}) {
           }
 
           // 6. Finalize lane commit (squashes any agent-authored commits + dirty files onto baseRef!)
-          let sha = null;
-          if (!isDry) {
+          let sha: string | null = null;
+          if (!isDry && wt !== null && baseRef !== null) {
             sha = finalizeLaneCommit(wt, baseRef, `fbw(${ir.name}): bar ${bar.number} lane ${lane.name}`);
           }
 
-          const commitRecord = {
+          const commitRecord: LaneCommitRecord = {
             key: `${bar.number}:${lane.name}`,
             bar: bar.number,
             lane: lane.name,
@@ -639,12 +775,13 @@ export async function runFlight(ir, opts = {}) {
       }
     }
 
-    let riskPacket = null;
-    let wakeReport = null;
+    let riskPacket: RiskPacket | null = null;
+    let wakeReport: WakeReport | null = null;
     let mergedCount = 0;
 
     for (let bi = 0; bi < ir.bars.length; bi += 1) {
       const bar = ir.bars[bi];
+      if (!bar) continue;
 
       barCheckpoints.set(bar.number, {
         ref: integrationRef,
@@ -660,17 +797,21 @@ export async function runFlight(ir, opts = {}) {
       });
 
       if (bar.kind === 'freeze') {
-        const lane = laneMap.get(bar.targets[0]);
-        const pulse = bar.pulse ? pulseMap.get(bar.pulse) : null;
+        const laneTarget = bar.targets[0];
+        const lane = laneTarget !== undefined ? laneMap.get(laneTarget) : undefined;
+        if (!lane) return await abortFlight(`Unknown freeze lane "${laneTarget ?? ''}"`);
+        const pulse = bar.pulse ? (pulseMap.get(bar.pulse) ?? null) : null;
         const res = await executeLane(bar, lane, pulse);
         if (!res.ok) return await abortFlight(res.reason, res.fatal);
-        if (!isDry && res.commitRecord.sha) {
+        if (!isDry && res.commitRecord.sha && integrationWorktree !== null) {
           try {
             git(['cherry-pick', res.commitRecord.sha], integrationWorktree);
             integrationRef = git(['rev-parse', 'HEAD'], integrationWorktree);
             res.commitRecord.integratedSha = git(['rev-parse', '--short', 'HEAD'], integrationWorktree);
           } catch {
-            try { git(['cherry-pick', '--abort'], integrationWorktree); } catch {}
+            try {
+              git(['cherry-pick', '--abort'], integrationWorktree);
+            } catch {}
             return await abortFlight(`Conflict integrating freeze lane "${lane.name}"`);
           }
         }
@@ -679,16 +820,20 @@ export async function runFlight(ir, opts = {}) {
       }
 
       if (bar.kind === 'parallel') {
-        const pulse = bar.pulse ? pulseMap.get(bar.pulse) : null;
-        const windowCap = Math.min(bar.window ?? bar.targets.length, ir.envelope.tension);
-        const queue = bar.targets.map((name) => laneMap.get(name));
-        const failures = [];
-        const successes = [];
+        const parallelBar = bar;
+        const pulse = parallelBar.pulse ? (pulseMap.get(parallelBar.pulse) ?? null) : null;
+        const windowCap = Math.min(parallelBar.window ?? parallelBar.targets.length, ir.envelope.tension);
+        const queue: LaneIr[] = parallelBar.targets
+          .map((name) => laneMap.get(name))
+          .filter((l): l is LaneIr => l !== undefined);
+        const failures: ExecuteLaneFailure[] = [];
+        const successes: LaneCommitRecord[] = [];
 
-        async function worker() {
+        async function worker(): Promise<void> {
           while (queue.length > 0 && failures.length === 0) {
             const lane = queue.shift();
-            const res = await executeLane(bar, lane, pulse);
+            if (!lane) break;
+            const res = await executeLane(parallelBar, lane, pulse);
             if (!res.ok) failures.push(res);
             else successes.push(res.commitRecord);
           }
@@ -696,8 +841,9 @@ export async function runFlight(ir, opts = {}) {
         const workers = Array.from({ length: Math.min(windowCap, queue.length) }, () => worker());
         await Promise.all(workers);
 
-        if (failures.length > 0) {
-          return await abortFlight(failures[0].reason, failures[0].fatal);
+        const firstFailure = failures[0];
+        if (firstFailure) {
+          return await abortFlight(firstFailure.reason, firstFailure.fatal);
         }
 
         // Cherry-pick parallel lane commits in deterministic bar.targets declaration order
@@ -705,13 +851,15 @@ export async function runFlight(ir, opts = {}) {
         successes.sort((a, b) => (targetOrder.get(a.lane) ?? 0) - (targetOrder.get(b.lane) ?? 0));
 
         for (const rec of successes) {
-          if (!isDry && rec.sha) {
+          if (!isDry && rec.sha && integrationWorktree !== null) {
             try {
               git(['cherry-pick', rec.sha], integrationWorktree);
               integrationRef = git(['rev-parse', 'HEAD'], integrationWorktree);
               rec.integratedSha = git(['rev-parse', '--short', 'HEAD'], integrationWorktree);
             } catch {
-              try { git(['cherry-pick', '--abort'], integrationWorktree); } catch {}
+              try {
+                git(['cherry-pick', '--abort'], integrationWorktree);
+              } catch {}
               recorder.emit('MERGE', { bar: bar.number, lane: rec.lane, status: 'EJECTED_CONFLICT', commit: rec.sha });
               return await abortFlight(`Serial integration conflict on lane "${rec.lane}"`);
             }
@@ -722,16 +870,19 @@ export async function runFlight(ir, opts = {}) {
       }
 
       if (bar.kind === 'vote') {
-        const vote = voteMap.get(bar.targets[0]);
-        const results = [];
+        const voteName = bar.targets[0];
+        const vote = voteName !== undefined ? voteMap.get(voteName) : undefined;
+        if (!vote) return await abortFlight(`Unknown vote "${voteName ?? ''}"`);
+
+        const results: Array<{ readonly channel: string; readonly ok: boolean; readonly res: CommandResult }> = [];
         for (const ch of vote.channels) {
           let voteWt = repoRoot;
-          if (!isDry) {
+          if (!isDry && tempRoot !== null && integrationRef !== null) {
             wtSeq += 1;
             voteWt = path.join(tempRoot, `bar${bar.number}-vote-${ch.kind.replace(/[^a-zA-Z0-9_-]/g, '_')}-w${wtSeq}`);
             createWorktree(repoRoot, voteWt, integrationRef);
           }
-          let res;
+          let res: CommandResult;
           try {
             res = await adapter.runChannel({
               channel: ch,
@@ -742,7 +893,7 @@ export async function runFlight(ir, opts = {}) {
             if (!isDry) removeWorktree(repoRoot, voteWt);
           }
           let ok = res.exitCode === 0;
-          let measuredKillRate = null;
+          let measuredKillRate: number | null = null;
           if (ok && ch.minKillRate !== null && ch.minKillRate !== undefined) {
             if (typeof ch.minKillRate !== 'number' || !Number.isFinite(ch.minKillRate)) {
               ok = false;
@@ -781,12 +932,12 @@ export async function runFlight(ir, opts = {}) {
             vote: vote.name,
             failed: results.filter((r) => !r.ok).map((r) => r.channel),
           });
-          if (clashHandler?.action === 'back' && used < (clashHandler.max ?? 1)) {
+          if (clashHandler?.action === 'back' && clashHandler.targetBar !== null && used < (clashHandler.max ?? 1)) {
             backCounts.set(bar.number, used + 1);
             const targetBarNum = clashHandler.targetBar;
             const targetIdx = ir.bars.findIndex((b) => b.number === targetBarNum);
             const ckpt = barCheckpoints.get(targetBarNum);
-            if (!isDry && ckpt) {
+            if (!isDry && ckpt && ckpt.ref !== null && integrationWorktree !== null) {
               git(['reset', '--hard', ckpt.ref], integrationWorktree);
               git(['clean', '-fd'], integrationWorktree);
               integrationRef = ckpt.ref;
@@ -825,7 +976,7 @@ export async function runFlight(ir, opts = {}) {
             hasSymlinkComponentUnder(repoRoot, bar.wake.distill) ||
             hasSymlinkComponentUnder(repoRoot, distillFileRel) ||
             !isRealPathInside(repoRoot, path.resolve(repoRoot, bar.wake.distill)) ||
-            (integrationWorktree &&
+            (integrationWorktree !== null &&
               (hasSymlinkComponentUnder(integrationWorktree, bar.wake.distill) ||
                 hasSymlinkComponentUnder(integrationWorktree, distillFileRel) ||
                 !isRealPathInside(integrationWorktree, path.resolve(integrationWorktree, bar.wake.distill))))
@@ -841,7 +992,7 @@ export async function runFlight(ir, opts = {}) {
           skipped: noSoak || isDry,
         });
         if (!noSoak && !isDry && bar.soakMs > 0) {
-          await new Promise((r) => setTimeout(r, bar.soakMs));
+          await new Promise<void>((r) => setTimeout(r, bar.soakMs));
         }
 
         // Re-check staleFreezeMs AFTER ~soak sleep right before landing!
@@ -849,16 +1000,18 @@ export async function runFlight(ir, opts = {}) {
           const baseAge = getHeadAgeMs(repoRoot);
           if (baseAge > ir.envelope.staleFreezeMs) {
             recorder.emit('STALE_ENVELOPE', { ageMs: baseAge, limitMs: ir.envelope.staleFreezeMs });
-            return await abortFlight(`Target HEAD went stale before landing (${Math.round(baseAge / 1000)}s > ${Math.round(ir.envelope.staleFreezeMs / 1000)}s)`);
+            return await abortFlight(
+              `Target HEAD went stale before landing (${Math.round(baseAge / 1000)}s > ${Math.round(ir.envelope.staleFreezeMs / 1000)}s)`
+            );
           }
         }
 
-        const mergedFiles = [];
+        const mergedFiles: string[] = [];
         let totalLoc = 0;
         let totalAdded = 0;
         let totalDeleted = 0;
-        const addedSymbols = [];
-        const removedSymbols = [];
+        const addedSymbols: string[] = [];
+        const removedSymbols: string[] = [];
 
         if (bar.land) {
           if (isDry) {
@@ -876,12 +1029,10 @@ export async function runFlight(ir, opts = {}) {
               mergedCount += 1;
               mergedFiles.push(...info.files);
               totalLoc += info.loc;
-              totalAdded += info.added ?? 0;
-              totalDeleted += info.deleted ?? 0;
-              if (info.astDelta) {
-                addedSymbols.push(...info.astDelta.addedSymbols);
-                removedSymbols.push(...info.astDelta.removedSymbols);
-              }
+              totalAdded += info.added;
+              totalDeleted += info.deleted;
+              addedSymbols.push(...info.astDelta.addedSymbols);
+              removedSymbols.push(...info.astDelta.removedSymbols);
               recorder.emit('MERGE', {
                 bar: bar.number,
                 lane: info.lane,
@@ -893,7 +1044,8 @@ export async function runFlight(ir, opts = {}) {
               try {
                 git(['merge', '--ff-only', integrationRef], repoRoot);
               } catch (err) {
-                return await abortFlight(`Cannot fast-forward target branch: ${err.message}`);
+                const message = err instanceof Error ? err.message : String(err);
+                return await abortFlight(`Cannot fast-forward target branch: ${message}`);
               }
             }
           }
@@ -923,11 +1075,11 @@ export async function runFlight(ir, opts = {}) {
         }
 
         if (bar.wake) {
-          let distilledPath = null;
+          let distilledPath: string | null = null;
           let distilledCount = 0;
           const uniqueFiles = [...new Set(mergedFiles)].sort();
           const unusedExports =
-            bar.wake.subtract === 'unused' && !isDry && integrationWorktree
+            bar.wake.subtract === 'unused' && !isDry && integrationWorktree !== null
               ? findUnusedExports(integrationWorktree, uniqueFiles)
               : [];
           if (bar.wake.distill && failureClasses.length > 0 && !isDry && opts.applyToRepo) {

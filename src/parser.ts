@@ -1,51 +1,116 @@
-import { FbwError } from './errors.mjs';
-import { tokenize } from './lexer.mjs';
+import { FbwError } from './errors.ts';
+import { tokenize } from './lexer.ts';
+import type {
+  ActionBarAst,
+  BarAst,
+  CadenceBarAst,
+  DestinationAst,
+  EnvelopeAst,
+  EofToken,
+  FlightAst,
+  FrameAst,
+  HandlerAction,
+  HandlerAst,
+  HandlerEvent,
+  InlineEnvelopeAst,
+  LandSpecAst,
+  LaneAst,
+  LaneBodyAst,
+  LaneGroupAst,
+  LaneGroupSource,
+  MapAst,
+  MapBeaconAst,
+  MapZoneAst,
+  ProgramAst,
+  PulseAst,
+  RefOrString,
+  SourceLoc,
+  Token,
+  TokenOfType,
+  TokenType,
+  VoteAst,
+  VoteChannelAst,
+  WakeSpecAst,
+} from './types.ts';
+
+function isTokenOfType<K extends TokenType>(token: Token, type: K): token is TokenOfType<K> {
+  return token.type === type;
+}
+
+function isHandlerEvent(value: string): value is HandlerEvent {
+  return value === 'flutter' || value === 'shock' || value === 'clash' || value === 'limit';
+}
+
+function isHandlerAction(value: string): value is HandlerAction {
+  return value === 'reset' || value === 'back' || value === 'split' || value === 'manual' || value === 'abort';
+}
 
 class Parser {
-  constructor(tokens, file) {
+  private readonly tokens: readonly Token[];
+  private readonly file: string;
+  private readonly eofToken: EofToken;
+  private pos: number;
+
+  constructor(tokens: readonly Token[], file: string) {
     this.tokens = tokens;
     this.file = file;
+    const last = tokens.at(-1);
+    this.eofToken =
+      last?.type === 'EOF'
+        ? last
+        : { type: 'EOF', value: '', raw: '', file, line: 1, col: 1 };
     this.pos = 0;
   }
 
-  peek(offset = 0) {
-    return this.tokens[this.pos + offset] ?? this.tokens.at(-1);
+  private peek(offset = 0): Token {
+    return this.tokens[this.pos + offset] ?? this.eofToken;
   }
 
-  next() {
+  private next(): Token {
     const t = this.peek();
     if (t.type !== 'EOF') this.pos += 1;
     return t;
   }
 
-  loc(t = this.peek()) {
+  private loc(t: Token = this.peek()): SourceLoc {
     return { file: this.file, line: t.line, col: t.col };
   }
 
-  is(type, value) {
+  private is<K extends TokenType>(type: K, value?: TokenOfType<K>['value']): boolean {
     const t = this.peek();
-    return t.type === type && (value === undefined || t.value === value);
+    return isTokenOfType(t, type) && (value === undefined || t.value === value);
   }
 
-  eat(type, value) {
-    if (this.is(type, value)) return this.next();
+  private eat<K extends TokenType>(type: K, value?: TokenOfType<K>['value']): TokenOfType<K> | null {
+    const t = this.peek();
+    if (isTokenOfType(t, type) && (value === undefined || t.value === value)) {
+      this.next();
+      return t;
+    }
     return null;
   }
 
-  expect(type, value, desc) {
+  private expect<K extends TokenType>(
+    type: K,
+    value?: TokenOfType<K>['value'],
+    desc?: string
+  ): TokenOfType<K> {
     const t = this.peek();
-    if (this.is(type, value)) return this.next();
-    const want = desc ?? (value !== undefined ? `"${value}"` : type);
+    if (isTokenOfType(t, type) && (value === undefined || t.value === value)) {
+      this.next();
+      return t;
+    }
+    const want = desc ?? (value !== undefined ? `"${String(value)}"` : type);
     throw new FbwError('E_SYNTAX', `Expected ${want}, got ${t.type} "${t.raw}"`, this.loc(t));
   }
 
-  parseProgram() {
-    const envelopes = [];
-    const maps = [];
-    const flights = [];
-    const seenEnvelopes = new Set();
-    const seenMaps = new Set();
-    const seenFlights = new Set();
+  parseProgram(): ProgramAst {
+    const envelopes: EnvelopeAst[] = [];
+    const maps: MapAst[] = [];
+    const flights: FlightAst[] = [];
+    const seenEnvelopes = new Set<string>();
+    const seenMaps = new Set<string>();
+    const seenFlights = new Set<string>();
     while (!this.is('EOF')) {
       if (this.is('IDENT', 'envelope')) {
         const env = this.parseEnvelope();
@@ -76,9 +141,9 @@ class Parser {
     return { envelopes, maps, flights };
   }
 
-  parseIdentList() {
+  private parseIdentList(): string[] {
     if (this.eat('OP', '[')) {
-      const items = [];
+      const items: string[] = [];
       if (!this.is('OP', ']')) {
         do {
           items.push(this.expect('IDENT', undefined, 'identifier').value);
@@ -90,15 +155,15 @@ class Parser {
     return [this.expect('IDENT', undefined, 'identifier').value];
   }
 
-  parseMap() {
+  private parseMap(): MapAst {
     const start = this.expect('IDENT', 'map');
     const name = this.expect('IDENT', undefined, 'map name').value;
     this.expect('OP', '{');
 
-    const zones = [];
-    const beacons = [];
-    const seenZones = new Set();
-    const seenBeacons = new Set();
+    const zones: MapZoneAst[] = [];
+    const beacons: MapBeaconAst[] = [];
+    const seenZones = new Set<string>();
+    const seenBeacons = new Set<string>();
 
     while (!this.is('OP', '}') && !this.is('EOF')) {
       const t = this.peek();
@@ -112,7 +177,7 @@ class Parser {
         const globs = this.parseStringList();
         let tier = 'internal';
         let hasTier = false;
-        const depends = [];
+        const depends: string[] = [];
         let restricted = false;
 
         while (this.is('IDENT', 'tier') || this.is('IDENT', 'depends') || this.is('IDENT', 'restricted')) {
@@ -151,7 +216,7 @@ class Parser {
         const chKind = this.expect('IDENT', undefined, 'beacon channel kind').value;
         this.expect('IDENT', 'covers', '"covers"');
         const covers = this.parseIdentList();
-        let minKillRate = null;
+        let minKillRate: number | null = null;
         if (this.eat('IDENT', 'min')) {
           minKillRate = this.expect('PERCENT', undefined, 'percentage').value;
         }
@@ -177,57 +242,59 @@ class Parser {
     };
   }
 
-  parseDestination() {
+  private parseDestination(): DestinationAst {
     const start = this.expect('IDENT', 'destination');
     const name = this.expect('IDENT', undefined, 'destination name').value;
     this.expect('IDENT', 'on', '"on"');
     const mapName = this.expect('IDENT', undefined, 'map name').value;
     this.expect('OP', '{');
 
-    const dest = {
-      kind: 'destination',
-      name,
-      mapName,
-      loc: this.loc(start),
-      reach: [],
-      preserve: [],
-      requireBeacons: [],
-      intent: '',
-      exclude: [],
-      disprove: '',
-    };
+    const reach: string[] = [];
+    const preserve: string[] = [];
+    const requireBeacons: string[] = [];
+    let intent = '';
+    const exclude: string[] = [];
+    let disprove = '';
 
     while (!this.is('OP', '}') && !this.is('EOF')) {
       const keyTok = this.expect('IDENT', undefined, 'destination field');
       const key = keyTok.value;
       if (key === 'reach') {
-        dest.reach.push(...this.parseIdentList());
+        reach.push(...this.parseIdentList());
       } else if (key === 'preserve') {
-        dest.preserve.push(...this.parseIdentList());
+        preserve.push(...this.parseIdentList());
       } else if (key === 'require') {
         this.expect('IDENT', 'beacons', '"beacons"');
-        dest.requireBeacons.push(...this.parseIdentList());
+        requireBeacons.push(...this.parseIdentList());
       } else if (key === 'intent') {
-        dest.intent = this.expect('STRING', undefined, 'intent string').value;
+        intent = this.expect('STRING', undefined, 'intent string').value;
       } else if (key === 'exclude') {
-        dest.exclude.push(...this.parseStringList());
+        exclude.push(...this.parseStringList());
       } else if (key === 'disprove') {
-        dest.disprove = this.expect('STRING', undefined, 'disprove string').value;
+        disprove = this.expect('STRING', undefined, 'disprove string').value;
       } else {
         throw new FbwError('E_SYNTAX', `Unknown destination field "${key}"`, this.loc(keyTok));
       }
     }
 
     this.expect('OP', '}');
-    dest.reach = [...new Set(dest.reach)];
-    dest.preserve = [...new Set(dest.preserve)];
-    dest.requireBeacons = [...new Set(dest.requireBeacons)];
-    return dest;
+    return {
+      kind: 'destination',
+      name,
+      mapName,
+      loc: this.loc(start),
+      reach: [...new Set(reach)],
+      preserve: [...new Set(preserve)],
+      requireBeacons: [...new Set(requireBeacons)],
+      intent,
+      exclude,
+      disprove,
+    };
   }
 
-  parseStringList() {
+  private parseStringList(): string[] {
     if (this.eat('OP', '[')) {
-      const items = [];
+      const items: string[] = [];
       if (!this.is('OP', ']')) {
         do {
           items.push(this.expect('STRING', undefined, 'string').value);
@@ -239,16 +306,18 @@ class Parser {
     return [this.expect('STRING', undefined, 'string').value];
   }
 
-  parseRefOrStringList() {
+  private parseRefOrStringList(): RefOrString[] {
     if (this.eat('OP', '[')) {
-      const items = [];
+      const items: RefOrString[] = [];
       if (!this.is('OP', ']')) {
         do {
           const t = this.peek();
           if (t.type === 'STRING') {
-            items.push({ kind: 'literal', value: this.next().value, loc: this.loc(t) });
+            this.next();
+            items.push({ kind: 'literal', value: t.value, loc: this.loc(t) });
           } else if (t.type === 'IDENT') {
-            items.push({ kind: 'ref', value: this.next().value, loc: this.loc(t) });
+            this.next();
+            items.push({ kind: 'ref', value: t.value, loc: this.loc(t) });
           } else {
             throw new FbwError('E_SYNTAX', `Expected string or identifier, got "${t.raw}"`, this.loc(t));
           }
@@ -258,235 +327,261 @@ class Parser {
       return items;
     }
     const t = this.peek();
-    if (t.type === 'STRING') return [{ kind: 'literal', value: this.next().value, loc: this.loc(t) }];
-    if (t.type === 'IDENT') return [{ kind: 'ref', value: this.next().value, loc: this.loc(t) }];
+    if (t.type === 'STRING') {
+      this.next();
+      return [{ kind: 'literal', value: t.value, loc: this.loc(t) }];
+    }
+    if (t.type === 'IDENT') {
+      this.next();
+      return [{ kind: 'ref', value: t.value, loc: this.loc(t) }];
+    }
     throw new FbwError('E_SYNTAX', `Expected string, identifier, or list, got "${t.raw}"`, this.loc(t));
   }
 
-  parseEnvelope() {
+  private parseEnvelope(): EnvelopeAst {
     const start = this.expect('IDENT', 'envelope');
     const name = this.expect('IDENT', undefined, 'envelope name').value;
     this.expect('OP', '{');
 
-    const env = {
-      kind: 'envelope',
-      name,
-      loc: this.loc(start),
-      tension: null,
-      measureLoc: null,
-      budgetUsd: null,
-      minVoteChannels: null,
-      staleFreezeMs: null,
-      locks: [],
-    };
+    let tension: number | null = null;
+    let measureLoc: number | null = null;
+    let budgetUsd: number | null = null;
+    let minVoteChannels: number | null = null;
+    let staleFreezeMs: number | null = null;
+    const locks: string[] = [];
 
     while (!this.is('OP', '}') && !this.is('EOF')) {
       const key = this.expect('IDENT', undefined, 'envelope directive').value;
       if (key === 'tension') {
         this.expect('OP', '<=');
-        env.tension = this.expect('NUMBER', undefined, 'max tension count').value;
+        tension = this.expect('NUMBER', undefined, 'max tension count').value;
       } else if (key === 'measure') {
         this.expect('OP', '<=');
-        env.measureLoc = this.expect('NUMBER', undefined, 'max LOC').value;
+        measureLoc = this.expect('NUMBER', undefined, 'max LOC').value;
         this.eat('IDENT', 'loc');
       } else if (key === 'budget') {
         this.expect('OP', '<=');
-        env.budgetUsd = this.expect('BUDGET', undefined, 'USD budget').value;
+        budgetUsd = this.expect('BUDGET', undefined, 'USD budget').value;
       } else if (key === 'vote') {
         this.expect('OP', '>=');
-        env.minVoteChannels = this.expect('NUMBER', undefined, 'min vote channels').value;
+        minVoteChannels = this.expect('NUMBER', undefined, 'min vote channels').value;
         this.eat('IDENT', 'dissimilar');
       } else if (key === 'stale') {
         this.expect('OP', '<=');
-        env.staleFreezeMs = this.expect('DURATION', undefined, 'duration').value.ms;
+        staleFreezeMs = this.expect('DURATION', undefined, 'duration').value.ms;
       } else if (key === 'lock') {
-        env.locks.push(...this.parseStringList());
+        locks.push(...this.parseStringList());
       } else {
         throw new FbwError('E_SYNTAX', `Unknown envelope directive "${key}"`, this.loc());
       }
     }
 
     this.expect('OP', '}');
-    return env;
+    return {
+      kind: 'envelope',
+      name,
+      loc: this.loc(start),
+      tension,
+      measureLoc,
+      budgetUsd,
+      minVoteChannels,
+      staleFreezeMs,
+      locks,
+    };
   }
 
-  parseFlight() {
+  private parseFlight(): FlightAst {
     const start = this.expect('IDENT', 'flight');
     const name = this.expect('IDENT', undefined, 'flight name').value;
-    let baseEnvelope = null;
+    let baseEnvelope: string | null = null;
     if (this.eat('IDENT', 'in')) {
       baseEnvelope = this.expect('IDENT', undefined, 'envelope name').value;
     }
     this.expect('OP', '{');
 
-    const flight = {
-      kind: 'flight',
-      name,
-      baseEnvelope,
-      loc: this.loc(start),
-      envelopeOverrides: null,
-      frame: null,
-      destination: null,
-      lanes: [],
-      laneGroups: [],
-      pulses: [],
-      votes: [],
-      bars: [],
-    };
+    let envelopeOverrides: InlineEnvelopeAst | null = null;
+    let frame: FrameAst | null = null;
+    let destination: DestinationAst | null = null;
+    const lanes: LaneAst[] = [];
+    const laneGroups: LaneGroupAst[] = [];
+    const pulses: PulseAst[] = [];
+    const votes: VoteAst[] = [];
+    let bars: BarAst[] = [];
 
     let hasSequence = false;
     while (!this.is('OP', '}') && !this.is('EOF')) {
       const t = this.peek();
       if (this.is('IDENT', 'envelope')) {
-        if (flight.envelopeOverrides) {
+        if (envelopeOverrides) {
           throw new FbwError('E_DUPLICATE_DECL', 'Duplicate inline "envelope" block inside flight', this.loc(t));
         }
-        flight.envelopeOverrides = this.parseInlineEnvelope();
+        envelopeOverrides = this.parseInlineEnvelope();
       } else if (this.is('IDENT', 'frame')) {
-        if (flight.frame) {
+        if (frame) {
           throw new FbwError('E_DUPLICATE_DECL', 'Duplicate "frame" block inside flight', this.loc(t));
         }
-        flight.frame = this.parseFrame();
+        frame = this.parseFrame();
       } else if (this.is('IDENT', 'destination')) {
-        if (flight.destination) {
+        if (destination) {
           throw new FbwError('E_DUPLICATE_DECL', 'Duplicate "destination" block inside flight', this.loc(t));
         }
-        flight.destination = this.parseDestination();
+        destination = this.parseDestination();
       } else if (this.is('IDENT', 'lane')) {
-        flight.lanes.push(this.parseLane());
+        lanes.push(this.parseLane());
       } else if (this.is('IDENT', 'lanes')) {
-        flight.laneGroups.push(this.parseLaneGroup());
+        laneGroups.push(this.parseLaneGroup());
       } else if (this.is('IDENT', 'pulse')) {
-        flight.pulses.push(this.parsePulse());
+        pulses.push(this.parsePulse());
       } else if (this.is('IDENT', 'vote')) {
-        flight.votes.push(this.parseVote());
+        votes.push(this.parseVote());
       } else if (this.is('IDENT', 'sequence')) {
         if (hasSequence) {
           throw new FbwError('E_DUPLICATE_DECL', 'Duplicate "sequence" block inside flight', this.loc(t));
         }
         hasSequence = true;
-        flight.bars = this.parseSequence();
+        bars = this.parseSequence();
       } else {
         throw new FbwError('E_SYNTAX', `Unexpected declaration "${t.raw}" inside flight`, this.loc(t));
       }
     }
 
     this.expect('OP', '}');
-    return flight;
+    return {
+      kind: 'flight',
+      name,
+      baseEnvelope,
+      loc: this.loc(start),
+      envelopeOverrides,
+      frame,
+      destination,
+      lanes,
+      laneGroups,
+      pulses,
+      votes,
+      bars,
+    };
   }
 
-  parseInlineEnvelope() {
+  private parseInlineEnvelope(): InlineEnvelopeAst {
     const start = this.expect('IDENT', 'envelope');
     this.expect('OP', '{');
-    const env = {
-      kind: 'envelope_override',
-      loc: this.loc(start),
-      tension: null,
-      measureLoc: null,
-      budgetUsd: null,
-      minVoteChannels: null,
-      staleFreezeMs: null,
-      locks: [],
-    };
+    let tension: number | null = null;
+    let measureLoc: number | null = null;
+    let budgetUsd: number | null = null;
+    let minVoteChannels: number | null = null;
+    let staleFreezeMs: number | null = null;
+    const locks: string[] = [];
+
     while (!this.is('OP', '}') && !this.is('EOF')) {
       const key = this.expect('IDENT').value;
       if (key === 'tension') {
         this.expect('OP', '<=');
-        env.tension = this.expect('NUMBER').value;
+        tension = this.expect('NUMBER').value;
       } else if (key === 'measure') {
         this.expect('OP', '<=');
-        env.measureLoc = this.expect('NUMBER').value;
+        measureLoc = this.expect('NUMBER').value;
         this.eat('IDENT', 'loc');
       } else if (key === 'budget') {
         this.expect('OP', '<=');
-        env.budgetUsd = this.expect('BUDGET').value;
+        budgetUsd = this.expect('BUDGET').value;
       } else if (key === 'vote') {
         this.expect('OP', '>=');
-        env.minVoteChannels = this.expect('NUMBER').value;
+        minVoteChannels = this.expect('NUMBER').value;
         this.eat('IDENT', 'dissimilar');
       } else if (key === 'stale') {
         this.expect('OP', '<=');
-        env.staleFreezeMs = this.expect('DURATION').value.ms;
+        staleFreezeMs = this.expect('DURATION').value.ms;
       } else if (key === 'lock') {
-        env.locks.push(...this.parseStringList());
+        locks.push(...this.parseStringList());
       } else {
         throw new FbwError('E_SYNTAX', `Unknown envelope directive "${key}"`, this.loc());
       }
     }
     this.expect('OP', '}');
-    return env;
+    return {
+      kind: 'envelope_override',
+      loc: this.loc(start),
+      tension,
+      measureLoc,
+      budgetUsd,
+      minVoteChannels,
+      staleFreezeMs,
+      locks,
+    };
   }
 
-  parseFrame() {
+  private parseFrame(): FrameAst {
     const start = this.expect('IDENT', 'frame');
     this.expect('OP', '{');
-    const frame = { loc: this.loc(start), intent: '', exclude: [], disprove: '' };
+    let intent = '';
+    let exclude: string[] = [];
+    let disprove = '';
+
     while (!this.is('OP', '}') && !this.is('EOF')) {
       const key = this.expect('IDENT').value;
       if (key === 'intent') {
-        frame.intent = this.expect('STRING').value;
+        intent = this.expect('STRING').value;
       } else if (key === 'exclude') {
-        frame.exclude = this.parseStringList();
+        exclude = this.parseStringList();
       } else if (key === 'disprove') {
-        frame.disprove = this.expect('STRING').value;
+        disprove = this.expect('STRING').value;
       } else {
         throw new FbwError('E_SYNTAX', `Unknown frame field "${key}"`, this.loc());
       }
     }
     this.expect('OP', '}');
-    return frame;
+    return { loc: this.loc(start), intent, exclude, disprove };
   }
 
-  parseLaneBody() {
+  private parseLaneBody(): LaneBodyAst {
     this.expect('OP', '{');
-    const body = {
-      agent: 'coder',
-      owns: [],
-      reads: [],
-      budgetUsd: null,
-      cmd: null,
-      family: null,
-    };
+    let agent = 'coder';
+    const owns: RefOrString[] = [];
+    const reads: RefOrString[] = [];
+    let budgetUsd: number | null = null;
+    let cmd: string | null = null;
+    let family: string | null = null;
+
     while (!this.is('OP', '}') && !this.is('EOF')) {
       const key = this.expect('IDENT').value;
       if (key === 'agent') {
-        body.agent = this.expect('STRING').value;
+        agent = this.expect('STRING').value;
       } else if (key === 'family') {
-        body.family = this.expect('STRING').value;
+        family = this.expect('STRING').value;
       } else if (key === 'owns') {
-        body.owns.push(...this.parseRefOrStringList());
+        owns.push(...this.parseRefOrStringList());
       } else if (key === 'reads') {
-        body.reads.push(...this.parseRefOrStringList());
+        reads.push(...this.parseRefOrStringList());
       } else if (key === 'budget') {
-        body.budgetUsd = this.expect('BUDGET').value;
+        budgetUsd = this.expect('BUDGET').value;
       } else if (key === 'cmd') {
-        body.cmd = this.expect('STRING').value;
+        cmd = this.expect('STRING').value;
       } else {
         throw new FbwError('E_SYNTAX', `Unknown lane field "${key}"`, this.loc());
       }
     }
     this.expect('OP', '}');
-    return body;
+    return { agent, owns, reads, budgetUsd, cmd, family };
   }
 
-  parseLane() {
+  private parseLane(): LaneAst {
     const start = this.expect('IDENT', 'lane');
     const name = this.expect('IDENT', undefined, 'lane name').value;
     const body = this.parseLaneBody();
     return { kind: 'lane', name, loc: this.loc(start), ...body };
   }
 
-  parseLaneGroup() {
+  private parseLaneGroup(): LaneGroupAst {
     const start = this.expect('IDENT', 'lanes');
     const name = this.expect('IDENT', undefined, 'lane group name').value;
     this.expect('OP', '=');
     this.expect('IDENT', 'over');
 
-    let source;
+    let source: LaneGroupSource;
     if (this.eat('IDENT', 'glob')) {
       this.expect('OP', '(');
       const pattern = this.expect('STRING', undefined, 'glob pattern').value;
-      let max = null;
+      let max: number | null = null;
       let allowEmpty = false;
       while (this.eat('OP', ',')) {
         const opt = this.expect('IDENT').value;
@@ -527,87 +622,97 @@ class Parser {
     };
   }
 
-  parsePulse() {
+  private parsePulse(): PulseAst {
     const start = this.expect('IDENT', 'pulse');
     const name = this.expect('IDENT', undefined, 'pulse name').value;
     this.expect('OP', '{');
-    const pulse = {
-      kind: 'pulse',
-      name,
-      loc: this.loc(start),
-      cmd: '',
-      everyMs: 60_000,
-      quarantineFlakes: false,
-      maxRepeatErrorHash: 2,
-      timeoutMs: 60_000,
-    };
+    let cmd = '';
+    let everyMs = 60_000;
+    let quarantineFlakes = false;
+    let maxRepeatErrorHash = 2;
+    let timeoutMs = 60_000;
+
     while (!this.is('OP', '}') && !this.is('EOF')) {
       const key = this.expect('IDENT').value;
       if (key === 'cmd') {
-        pulse.cmd = this.expect('STRING').value;
+        cmd = this.expect('STRING').value;
       } else if (key === 'every') {
-        pulse.everyMs = this.expect('DURATION').value.ms;
+        everyMs = this.expect('DURATION').value.ms;
       } else if (key === 'timeout') {
-        pulse.timeoutMs = this.expect('DURATION').value.ms;
+        timeoutMs = this.expect('DURATION').value.ms;
       } else if (key === 'quarantine_flakes') {
-        pulse.quarantineFlakes = true;
+        quarantineFlakes = true;
       } else if (key === 'error_hash') {
         this.expect('OP', '<=');
-        pulse.maxRepeatErrorHash = this.expect('NUMBER').value;
+        maxRepeatErrorHash = this.expect('NUMBER').value;
       } else {
         throw new FbwError('E_SYNTAX', `Unknown pulse field "${key}"`, this.loc());
       }
     }
     this.expect('OP', '}');
-    return pulse;
+    return {
+      kind: 'pulse',
+      name,
+      loc: this.loc(start),
+      cmd,
+      everyMs,
+      quarantineFlakes,
+      maxRepeatErrorHash,
+      timeoutMs,
+    };
   }
 
-  parseVote() {
+  private parseVote(): VoteAst {
     const start = this.expect('IDENT', 'vote');
     const name = this.expect('IDENT', undefined, 'vote name').value;
     this.expect('OP', '{');
-    const vote = {
-      kind: 'vote',
-      name,
-      loc: this.loc(start),
-      quorum: 'unanimous',
-      channels: [],
-    };
+    let quorum = 'unanimous';
+    const channels: VoteChannelAst[] = [];
+
     while (!this.is('OP', '}') && !this.is('EOF')) {
       const key = this.expect('IDENT').value;
       if (key === 'quorum') {
-        vote.quorum = this.expect('IDENT').value;
+        quorum = this.expect('IDENT').value;
       } else if (key === 'channel') {
         const chTok = this.peek();
         const chKind = this.expect('IDENT', undefined, 'channel kind').value;
         const cmd = this.expect('STRING', undefined, 'channel command').value;
-        const ch = { kind: chKind, cmd, beacon: null, minKillRate: null, blind: false, loc: this.loc(chTok) };
+        let beacon: string | null = null;
+        let minKillRate: number | null = null;
+        let blind = false;
+
         while (this.is('IDENT', 'beacon') || this.is('IDENT', 'min') || this.is('IDENT', 'blind')) {
           if (this.eat('IDENT', 'beacon')) {
-            if (ch.beacon !== null) {
+            if (beacon !== null) {
               throw new FbwError('E_DUPLICATE_DECL', `Duplicate "beacon" binding on channel "${chKind}"`, this.loc());
             }
-            ch.beacon = this.expect('IDENT', undefined, 'beacon name').value;
+            beacon = this.expect('IDENT', undefined, 'beacon name').value;
           } else if (this.eat('IDENT', 'min')) {
             const p = this.expect('PERCENT', undefined, 'percentage');
-            ch.minKillRate = p.value;
+            minKillRate = p.value;
           } else if (this.eat('IDENT', 'blind')) {
-            ch.blind = true;
+            blind = true;
           }
         }
-        vote.channels.push(ch);
+        channels.push({ kind: chKind, cmd, beacon, minKillRate, blind, loc: this.loc(chTok) });
       } else {
         throw new FbwError('E_SYNTAX', `Unknown vote field "${key}"`, this.loc());
       }
     }
     this.expect('OP', '}');
-    return vote;
+    return {
+      kind: 'vote',
+      name,
+      loc: this.loc(start),
+      quorum,
+      channels,
+    };
   }
 
-  parseSequence() {
+  private parseSequence(): BarAst[] {
     this.expect('IDENT', 'sequence');
     this.expect('OP', '{');
-    const bars = [];
+    const bars: BarAst[] = [];
     while (!this.is('OP', '}') && !this.is('EOF')) {
       bars.push(this.parseBar());
     }
@@ -615,16 +720,12 @@ class Parser {
     return bars;
   }
 
-  parseBar() {
+  private parseBar(): BarAst {
     const start = this.expect('IDENT', 'bar');
     const number = this.expect('NUMBER', undefined, 'bar number').value;
     this.expect('OP', ':');
 
-    let bar;
-    if (this.eat('IDENT', 'freeze')) {
-      const targets = [this.expect('IDENT', undefined, 'lane name').value];
-      bar = { kind: 'freeze', number, targets, loc: this.loc(start), window: null, pulse: null, handlers: [] };
-    } else if (this.eat('OP', '~')) {
+    if (this.eat('OP', '~')) {
       const fn = this.expect('IDENT').value;
       if (fn !== 'soak') {
         throw new FbwError('E_SYNTAX', `Expected "soak" after "~", got "${fn}"`, this.loc());
@@ -632,22 +733,15 @@ class Parser {
       this.expect('OP', '(');
       const dur = this.expect('DURATION', undefined, 'soak duration').value;
       this.expect('OP', ')');
-      bar = {
-        kind: 'cadence',
-        number,
-        loc: this.loc(start),
-        soakMs: dur.ms,
-        soakRaw: dur.raw,
-        land: null,
-        wake: null,
-        handlers: [],
-      };
+      let land: LandSpecAst | null = null;
+      let wake: WakeSpecAst | null = null;
+
       while (this.eat('OP', '>>')) {
         const stepTok = this.peek();
         const step = this.expect('IDENT').value;
         if (step === 'land') {
-          if (bar.land) {
-            throw new FbwError('E_DUPLICATE_DECL', `Duplicate ">> land" step in cadence bar ${bar.number}`, this.loc(stepTok));
+          if (land) {
+            throw new FbwError('E_DUPLICATE_DECL', `Duplicate ">> land" step in cadence bar ${number}`, this.loc(stepTok));
           }
           this.expect('OP', '(');
           const mode = this.expect('IDENT').value;
@@ -663,14 +757,14 @@ class Parser {
             }
           }
           this.expect('OP', ')');
-          bar.land = { mode, packet };
+          land = { mode, packet };
         } else if (step === 'wake') {
-          if (bar.wake) {
-            throw new FbwError('E_DUPLICATE_DECL', `Duplicate ">> wake" step in cadence bar ${bar.number}`, this.loc(stepTok));
+          if (wake) {
+            throw new FbwError('E_DUPLICATE_DECL', `Duplicate ">> wake" step in cadence bar ${number}`, this.loc(stepTok));
           }
           this.expect('OP', '(');
           let subtract = 'none';
-          let distill = null;
+          let distill: string | null = null;
           if (!this.is('OP', ')')) {
             do {
               const opt = this.expect('IDENT').value;
@@ -681,57 +775,92 @@ class Parser {
             } while (this.eat('OP', ','));
           }
           this.expect('OP', ')');
-          bar.wake = { subtract, distill };
+          wake = { subtract, distill };
         } else {
           throw new FbwError('E_SYNTAX', `Expected "land" or "wake" after ">>", got "${step}"`, this.loc(stepTok));
         }
       }
-      return bar;
+
+      const cadenceBar: CadenceBarAst = {
+        kind: 'cadence',
+        number,
+        loc: this.loc(start),
+        soakMs: dur.ms,
+        soakRaw: dur.raw,
+        land,
+        wake,
+        handlers: [],
+      };
+      return cadenceBar;
+    }
+
+    let kind: ActionBarAst['kind'];
+    let targets: string[];
+
+    if (this.eat('IDENT', 'freeze')) {
+      kind = 'freeze';
+      targets = [this.expect('IDENT', undefined, 'lane name').value];
     } else if (this.eat('OP', '(')) {
-      const targets = [this.expect('IDENT').value];
+      kind = 'parallel';
+      targets = [this.expect('IDENT').value];
       while (this.eat('OP', '||')) {
         targets.push(this.expect('IDENT').value);
       }
       this.expect('OP', ')');
-      bar = { kind: 'parallel', number, targets, loc: this.loc(start), window: null, pulse: null, handlers: [] };
     } else {
       const first = this.expect('IDENT', undefined, 'lane, group, or vote name').value;
       if (this.is('OP', '||')) {
-        const targets = [first];
+        kind = 'parallel';
+        targets = [first];
         while (this.eat('OP', '||')) {
           targets.push(this.expect('IDENT').value);
         }
-        bar = { kind: 'parallel', number, targets, loc: this.loc(start), window: null, pulse: null, handlers: [] };
       } else {
-        bar = { kind: 'single_or_vote', number, targets: [first], loc: this.loc(start), window: null, pulse: null, handlers: [] };
+        kind = 'single_or_vote';
+        targets = [first];
       }
     }
 
     // Optional modifiers: window <= K, under <pulse>
+    let window: number | null = null;
+    let pulse: string | null = null;
     if (this.eat('IDENT', 'window')) {
       this.expect('OP', '<=');
-      bar.window = this.expect('NUMBER', undefined, 'window size').value;
+      window = this.expect('NUMBER', undefined, 'window size').value;
     }
     if (this.eat('IDENT', 'under')) {
-      bar.pulse = this.expect('IDENT', undefined, 'pulse name').value;
+      pulse = this.expect('IDENT', undefined, 'pulse name').value;
     }
 
     // Optional volta handlers: on <event> -> <action>
+    const handlers: HandlerAst[] = [];
     while (this.eat('IDENT', 'on')) {
-      bar.handlers.push(this.parseHandler());
+      handlers.push(this.parseHandler());
     }
 
-    return bar;
+    return {
+      kind,
+      number,
+      targets,
+      loc: this.loc(start),
+      window,
+      pulse,
+      handlers,
+    };
   }
 
-  parseHandler() {
+  private parseHandler(): HandlerAst {
     const start = this.peek();
     const eventTok = this.expect('IDENT', undefined, 'handler event');
     const event = eventTok.value;
-    if (!['flutter', 'shock', 'clash', 'limit'].includes(event)) {
-      throw new FbwError('E_SYNTAX', `Unknown handler event "${event}" (expected flutter, shock, clash, or limit)`, this.loc(eventTok));
+    if (!isHandlerEvent(event)) {
+      throw new FbwError(
+        'E_SYNTAX',
+        `Unknown handler event "${event}" (expected flutter, shock, clash, or limit)`,
+        this.loc(eventTok)
+      );
     }
-    let limit = null;
+    let limit: number | null = null;
     if (event === 'limit') {
       this.expect('OP', '(');
       limit = this.expect('NUMBER', undefined, 'attempt limit').value;
@@ -740,40 +869,41 @@ class Parser {
     this.expect('OP', '->');
     const actionTok = this.peek();
     const action = this.expect('IDENT', undefined, 'handler action').value;
-
-    const handler = {
-      event,
-      limit,
-      action,
-      targetBar: null,
-      max: null,
-      splitLoc: null,
-      loc: this.loc(start),
-    };
-
-    if (action === 'reset' || action === 'back') {
-      this.expect('IDENT', 'bar');
-      handler.targetBar = this.expect('NUMBER', undefined, 'target bar number').value;
-      if (this.eat('IDENT', 'max')) {
-        handler.max = this.expect('NUMBER', undefined, 'max retries').value;
-      }
-    } else if (action === 'split') {
-      this.expect('OP', '<=');
-      handler.splitLoc = this.expect('NUMBER', undefined, 'split LOC threshold').value;
-      if (this.eat('IDENT', 'max')) {
-        handler.max = this.expect('NUMBER', undefined, 'max splits').value;
-      }
-    } else if (action === 'manual' || action === 'abort') {
-      // terminal actions
-    } else {
+    if (!isHandlerAction(action)) {
       throw new FbwError('E_SYNTAX', `Unknown handler action "${action}"`, this.loc(actionTok));
     }
 
-    return handler;
+    let targetBar: number | null = null;
+    let max: number | null = null;
+    let splitLoc: number | null = null;
+
+    if (action === 'reset' || action === 'back') {
+      this.expect('IDENT', 'bar');
+      targetBar = this.expect('NUMBER', undefined, 'target bar number').value;
+      if (this.eat('IDENT', 'max')) {
+        max = this.expect('NUMBER', undefined, 'max retries').value;
+      }
+    } else if (action === 'split') {
+      this.expect('OP', '<=');
+      splitLoc = this.expect('NUMBER', undefined, 'split LOC threshold').value;
+      if (this.eat('IDENT', 'max')) {
+        max = this.expect('NUMBER', undefined, 'max splits').value;
+      }
+    }
+
+    return {
+      event,
+      limit,
+      action,
+      targetBar,
+      max,
+      splitLoc,
+      loc: this.loc(start),
+    };
   }
 }
 
-export function parseSource(source, file = '<input>') {
+export function parseSource(source: string, file = '<input>'): ProgramAst {
   const tokens = tokenize(source, file);
   return new Parser(tokens, file).parseProgram();
 }

@@ -25,33 +25,37 @@
     "git-worktrees"
   ],
   "bin": {
-    "fbw": "./bin/fbw.mjs"
+    "fbw": "./bin/fbw.ts"
   },
   "exports": {
-    ".": "./src/index.mjs",
-    "./runtime": "./src/runtime.mjs",
-    "./trace": "./src/trace.mjs"
+    ".": "./src/index.ts",
+    "./runtime": "./src/runtime.ts",
+    "./trace": "./src/trace.ts"
   },
   "files": [
     "bin/",
     "src/",
     "examples/",
+    "tsconfig.json",
     "SPEC.md",
     "README.md",
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.18.0"
   },
   "packageManager": "pnpm@12.28.0",
   "scripts": {
-    "fbw": "node bin/fbw.mjs",
+    "fbw": "node bin/fbw.ts",
+    "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "map:check": "node bin/fbw.mjs map-check examples/repo.map.fbw --repo . --strict",
-    "prove:example": "node bin/fbw.mjs prove examples/proven-flight.fbw --envelope examples/repo.envelope.fbw --map examples/repo.map.fbw --repo . --strict-map",
-    "verify": "pnpm test && pnpm run map:check && pnpm run prove:example"
+    "map:check": "node bin/fbw.ts map-check examples/repo.map.fbw --repo . --strict",
+    "prove:example": "node bin/fbw.ts prove examples/proven-flight.fbw --envelope examples/repo.envelope.fbw --map examples/repo.map.fbw --repo . --strict-map",
+    "verify": "pnpm run typecheck && pnpm test && pnpm run map:check && pnpm run prove:example"
   },
   "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^7.1.2",
     "vitest": "^3.2.4"
   }
 }

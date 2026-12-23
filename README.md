@@ -3,7 +3,7 @@
 **A declarative progression language, grounded repository airspace mapper, exhaustive finite-state formal prover (with TLA+ & SMT-LIB2 exporters), and isolated Git worktree Conductor runtime for agentic software engineering.**
 
 Companion implementation to the interactive essay at [yneves.com/fly-by-wire](https://yneves.com/fly-by-wire).
-Zero runtime dependencies — pure Node.js ESM (`>= 20`).
+Zero runtime dependencies — strict erasable TypeScript executed natively by Node.js ESM (`>= 22.18`).
 
 ---
 
@@ -67,8 +67,9 @@ pnpm fbw run flight.ir.json \
   --adapter dry-run --no-soak
 ```
 
-### 5. Run the full test suite (46 tests, including real git worktree integration)
+### 5. Run the strict typecheck and full test suite (46 tests, including real git worktree integration)
 ```sh
+pnpm run typecheck
 pnpm test
 ```
 
@@ -106,10 +107,10 @@ fbw trace     <flight-log.ndjson>
 ## Project Layout
 
 - [`SPEC.md`](./SPEC.md) — Complete v1.1 EBNF grammar, static laws, diagnostic codes, IR/proof schemas, and runtime semantics.
-- [`bin/fbw.mjs`](./bin/fbw.mjs) — CLI entrypoint.
-- [`src/`](./src/) — Lexer, parser, Phase-1 expander, static Preflight checker, map grounder, finite-state prover, TLA+/SMT-LIB2 exporters, IR serializer/validator, git worktree sandbox, Conductor runtime, NDJSON Flight Data Recorder, and ASCII trace renderer.
+- [`bin/fbw.ts`](./bin/fbw.ts) — CLI entrypoint (native Node.js erasable TypeScript).
+- [`src/`](./src/) — Canonical domain types, lexer, parser, Phase-1 expander, static Preflight checker, map grounder, finite-state prover, TLA+/SMT-LIB2 exporters, IR serializer/validator, git worktree sandbox, Conductor runtime, NDJSON Flight Data Recorder, and ASCII trace renderer.
 - [`examples/`](./examples/) — Grounded repository envelope ([`repo.envelope.fbw`](./examples/repo.envelope.fbw)), self-grounded codebase map ([`repo.map.fbw`](./examples/repo.map.fbw)), formally proven destination flight ([`proven-flight.fbw`](./examples/proven-flight.fbw)), static flight ([`static-flight.fbw`](./examples/static-flight.fbw)), and generative fan-out flight ([`generative-flight.fbw`](./examples/generative-flight.fbw)).
-- [`tests/fbw-lang.test.mjs`](./tests/fbw-lang.test.mjs) — End-to-end unit, formal prover, exporter, CLI, anti-forgery, and real git worktree runtime tests.
+- [`tests/fbw-lang.test.ts`](./tests/fbw-lang.test.ts) — End-to-end unit, formal prover, exporter, CLI, anti-forgery, and real git worktree runtime tests.
 
 ## License
 

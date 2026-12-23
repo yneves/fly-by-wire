@@ -1,43 +1,85 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { checkFlight, unifyEnvelopes } from './checker.mjs';
-import { FbwError, makeDiagnostic } from './errors.mjs';
-import { expandFlight } from './expander.mjs';
-import { globsMayOverlap, isEmptyOrDotPath, isUnsafeRepoPath, normalizePosix } from './globs.mjs';
-import { checkMap, groundMapToRepo, verifyCompiledMap } from './map.mjs';
-import { parseSource } from './parser.mjs';
-import { proveFlight, verifyProofHash } from './prover.mjs';
+import { checkFlight, unifyEnvelopes } from './checker.ts';
+import { FbwError, makeDiagnostic } from './errors.ts';
+import { expandFlight } from './expander.ts';
+import { globsMayOverlap, isEmptyOrDotPath, isUnsafeRepoPath, normalizePosix } from './globs.ts';
+import { checkMap, groundMapToRepo, verifyCompiledMap } from './map.ts';
+import { parseSource } from './parser.ts';
+import { proveFlight, verifyProofHash } from './prover.ts';
+import type {
+  BarIr,
+  CompileFlightFileOptions,
+  CompileToIrOptions,
+  CompiledMap,
+  Diagnostic,
+  EnvelopeFieldsInput,
+  FlightAst,
+  FlightIr,
+  FlightIrCore,
+  FrameIr,
+  LandSpecIr,
+  LaneIr,
+  MapAst,
+  ProofTheoremId,
+  PulseIr,
+  SourceLoc,
+  VoteIr,
+  VoteQuorum,
+  WakeSpecIr,
+} from './types.ts';
 
-function stableStringify(obj) {
+function isPlainObj(v: unknown): v is Record<string, unknown> {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function isStringArray(v: unknown): v is string[] {
+  return Array.isArray(v) && v.every((x): x is string => typeof x === 'string');
+}
+
+function isValidKillRate(v: unknown): v is number | null | undefined {
+  return v === null || v === undefined || (typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= 100);
+}
+
+function stableStringify(obj: unknown): string {
   if (obj === null || typeof obj !== 'object') return JSON.stringify(obj);
-  if (Array.isArray(obj)) return `[${obj.map((v) => (v === undefined ? 'null' : stableStringify(v))).join(',')}]`;
-  const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort();
+  if (Array.isArray(obj)) {
+    return `[${obj.map((v) => (v === undefined ? 'null' : stableStringify(v))).join(',')}]`;
+  }
+  if (!isPlainObj(obj)) return JSON.stringify(obj);
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
   return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(',')}}`;
 }
 
-export function computeIrHash(ir) {
-  const { irHash: _ignored, ...core } = ir;
+export function computeIrHash(ir: FlightIrCore | FlightIr | Record<string, unknown>): string {
+  const core: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(ir)) {
+    if (k !== 'irHash') core[k] = v;
+  }
   return crypto.createHash('sha256').update(stableStringify(core)).digest('hex');
 }
 
-export function computePreProofIrHash(ir) {
-  const { irHash: _ignored, proof: _ignoredProof, ...core } = ir;
+export function computePreProofIrHash(ir: FlightIrCore | FlightIr | Record<string, unknown>): string {
+  const core: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(ir)) {
+    if (k !== 'irHash' && k !== 'proof') core[k] = v;
+  }
   return crypto.createHash('sha256').update(stableStringify(core)).digest('hex');
 }
 
 const SAFE_FLIGHT_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 const SAFE_LANE_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]*(?:\[\d+\])?$/;
-const VALID_ACTIONS_BY_EVENT = Object.freeze(
-  Object.assign(Object.create(null), {
-    flutter: new Set(['reset', 'manual', 'abort']),
-    shock: new Set(['split', 'manual', 'abort']),
-    clash: new Set(['back', 'manual', 'abort']),
-    limit: new Set(['manual', 'abort']),
-  })
-);
+const VALID_ACTIONS_BY_EVENT: ReadonlyMap<string, ReadonlySet<string>> = new Map<string, ReadonlySet<string>>([
+  ['flutter', new Set(['reset', 'manual', 'abort'])],
+  ['shock', new Set(['split', 'manual', 'abort'])],
+  ['clash', new Set(['back', 'manual', 'abort'])],
+  ['limit', new Set(['manual', 'abort'])],
+]);
 
-const REQUIRED_PROOF_THEOREMS = [
+const REQUIRED_PROOF_THEOREMS: readonly ProofTheoremId[] = [
   'T1_TERMINATION',
   'T2_WORST_CASE_BUDGET',
   'T3_NO_UNVERIFIED_LANDING',
@@ -46,131 +88,175 @@ const REQUIRED_PROOF_THEOREMS = [
   'T6_DESTINATION_REACHABLE_AND_DEADLOCK_FREE',
 ];
 
-function isPlainObj(v) {
-  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
-}
-
-function isStringArray(v) {
-  return Array.isArray(v) && v.every((x) => typeof x === 'string');
-}
-
-function isValidKillRate(v) {
-  return v === null || v === undefined || (typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= 100);
-}
-
-function assertIrShape(ir, loc = null) {
-  if (!isPlainObj(ir) || ir.schemaVersion !== 'flight-ir/v1') {
+function assertIrShape(ir: unknown, loc: SourceLoc | null = null): asserts ir is FlightIr {
+  if (!isPlainObj(ir) || ir['schemaVersion'] !== 'flight-ir/v1') {
     throw new FbwError('E_IR_INVALID', 'Invalid flight-ir/v1 object (missing or invalid schemaVersion)', loc);
   }
+  const env = ir['envelope'];
+  const frame = ir['frame'];
+  const lanes = ir['lanes'];
+  const pulses = ir['pulses'];
+  const votes = ir['votes'];
+  const bars = ir['bars'];
+  const name = ir['name'];
+
   if (
-    typeof ir.name !== 'string' ||
-    !SAFE_FLIGHT_NAME_RE.test(ir.name) ||
-    !isPlainObj(ir.envelope) ||
-    !isPlainObj(ir.frame) ||
-    !Array.isArray(ir.lanes) ||
-    !Array.isArray(ir.pulses) ||
-    !Array.isArray(ir.votes) ||
-    !Array.isArray(ir.bars)
+    typeof name !== 'string' ||
+    !SAFE_FLIGHT_NAME_RE.test(name) ||
+    !isPlainObj(env) ||
+    !isPlainObj(frame) ||
+    !Array.isArray(lanes) ||
+    !Array.isArray(pulses) ||
+    !Array.isArray(votes) ||
+    !Array.isArray(bars)
   ) {
-    throw new FbwError('E_IR_INVALID', 'Invalid flight-ir/v1 structure (invalid name or missing required envelope, frame, lanes, pulses, votes, or bars)', loc);
+    throw new FbwError(
+      'E_IR_INVALID',
+      'Invalid flight-ir/v1 structure (invalid name or missing required envelope, frame, lanes, pulses, votes, or bars)',
+      loc
+    );
   }
-  if (ir.envelope.locks !== undefined && !isStringArray(ir.envelope.locks)) {
+  if (env['locks'] !== undefined && !isStringArray(env['locks'])) {
     throw new FbwError('E_IR_INVALID', 'Invalid flight-ir/v1 envelope.locks (expected array of strings)', loc);
   }
   if (
-    ir.envelope.budgetUsd !== null &&
-    ir.envelope.budgetUsd !== undefined &&
-    (typeof ir.envelope.budgetUsd !== 'number' || !Number.isFinite(ir.envelope.budgetUsd))
+    env['budgetUsd'] !== null &&
+    env['budgetUsd'] !== undefined &&
+    (typeof env['budgetUsd'] !== 'number' || !Number.isFinite(env['budgetUsd']))
   ) {
     throw new FbwError('E_IR_INVALID', 'Invalid flight-ir/v1 envelope.budgetUsd (expected finite number or null)', loc);
   }
-  if (ir.destination !== undefined && ir.destination !== null) {
-    const d = ir.destination;
+  const dest = ir['destination'];
+  if (dest !== undefined && dest !== null) {
     if (
-      !isPlainObj(d) ||
-      typeof d.name !== 'string' ||
-      !SAFE_FLIGHT_NAME_RE.test(d.name) ||
-      typeof d.mapName !== 'string' ||
-      !SAFE_FLIGHT_NAME_RE.test(d.mapName) ||
-      !isStringArray(d.reach) ||
-      !isStringArray(d.preserve) ||
-      !isStringArray(d.requireBeacons)
+      !isPlainObj(dest) ||
+      typeof dest['name'] !== 'string' ||
+      !SAFE_FLIGHT_NAME_RE.test(dest['name']) ||
+      typeof dest['mapName'] !== 'string' ||
+      !SAFE_FLIGHT_NAME_RE.test(dest['mapName']) ||
+      !isStringArray(dest['reach']) ||
+      !isStringArray(dest['preserve']) ||
+      !isStringArray(dest['requireBeacons'])
     ) {
       throw new FbwError('E_IR_INVALID', 'Invalid flight-ir/v1 destination structure', loc);
     }
   }
-  for (let i = 0; i < ir.lanes.length; i += 1) {
-    const l = ir.lanes[i];
+  for (let i = 0; i < lanes.length; i += 1) {
+    const l = lanes[i];
     if (
       !isPlainObj(l) ||
-      typeof l.name !== 'string' ||
-      !SAFE_LANE_NAME_RE.test(l.name) ||
-      !isStringArray(l.owns) ||
-      !isStringArray(l.reads) ||
-      (l.cmd !== null && l.cmd !== undefined && typeof l.cmd !== 'string') ||
-      (l.budgetUsd !== null && l.budgetUsd !== undefined && (typeof l.budgetUsd !== 'number' || !Number.isFinite(l.budgetUsd)))
+      typeof l['name'] !== 'string' ||
+      !SAFE_LANE_NAME_RE.test(l['name']) ||
+      !isStringArray(l['owns']) ||
+      !isStringArray(l['reads']) ||
+      (l['cmd'] !== null && l['cmd'] !== undefined && typeof l['cmd'] !== 'string') ||
+      (l['budgetUsd'] !== null &&
+        l['budgetUsd'] !== undefined &&
+        (typeof l['budgetUsd'] !== 'number' || !Number.isFinite(l['budgetUsd'])))
     ) {
-      throw new FbwError('E_IR_INVALID', `Invalid flight-ir/v1 lane at index ${i} (expected valid lane identifier, string[] owns/reads, optional finite numeric budgetUsd, and optional string cmd)`, loc);
+      throw new FbwError(
+        'E_IR_INVALID',
+        `Invalid flight-ir/v1 lane at index ${i} (expected valid lane identifier, string[] owns/reads, optional finite numeric budgetUsd, and optional string cmd)`,
+        loc
+      );
     }
   }
-  for (let i = 0; i < ir.pulses.length; i += 1) {
-    const p = ir.pulses[i];
-    if (!isPlainObj(p) || typeof p.name !== 'string' || !SAFE_FLIGHT_NAME_RE.test(p.name) || typeof p.cmd !== 'string') {
-      throw new FbwError('E_IR_INVALID', `Invalid flight-ir/v1 pulse at index ${i} (expected valid pulse identifier and string cmd)`, loc);
+  for (let i = 0; i < pulses.length; i += 1) {
+    const p = pulses[i];
+    if (
+      !isPlainObj(p) ||
+      typeof p['name'] !== 'string' ||
+      !SAFE_FLIGHT_NAME_RE.test(p['name']) ||
+      typeof p['cmd'] !== 'string'
+    ) {
+      throw new FbwError(
+        'E_IR_INVALID',
+        `Invalid flight-ir/v1 pulse at index ${i} (expected valid pulse identifier and string cmd)`,
+        loc
+      );
     }
   }
-  for (let i = 0; i < ir.votes.length; i += 1) {
-    const v = ir.votes[i];
-    if (!isPlainObj(v) || typeof v.name !== 'string' || !SAFE_FLIGHT_NAME_RE.test(v.name) || !Array.isArray(v.channels)) {
-      throw new FbwError('E_IR_INVALID', `Invalid flight-ir/v1 vote at index ${i} (expected valid vote identifier and channels[])`, loc);
+  for (let i = 0; i < votes.length; i += 1) {
+    const v = votes[i];
+    if (
+      !isPlainObj(v) ||
+      typeof v['name'] !== 'string' ||
+      !SAFE_FLIGHT_NAME_RE.test(v['name']) ||
+      !Array.isArray(v['channels'])
+    ) {
+      throw new FbwError(
+        'E_IR_INVALID',
+        `Invalid flight-ir/v1 vote at index ${i} (expected valid vote identifier and channels[])`,
+        loc
+      );
     }
-    for (let ci = 0; ci < v.channels.length; ci += 1) {
-      const ch = v.channels[ci];
+    const channels = v['channels'];
+    for (let ci = 0; ci < channels.length; ci += 1) {
+      const ch = channels[ci];
       if (
         !isPlainObj(ch) ||
-        typeof ch.kind !== 'string' ||
-        !SAFE_FLIGHT_NAME_RE.test(ch.kind) ||
-        typeof ch.cmd !== 'string' ||
-        (ch.beacon !== null && ch.beacon !== undefined && (typeof ch.beacon !== 'string' || !SAFE_FLIGHT_NAME_RE.test(ch.beacon))) ||
-        !isValidKillRate(ch.minKillRate)
+        typeof ch['kind'] !== 'string' ||
+        !SAFE_FLIGHT_NAME_RE.test(ch['kind']) ||
+        typeof ch['cmd'] !== 'string' ||
+        (ch['beacon'] !== null &&
+          ch['beacon'] !== undefined &&
+          (typeof ch['beacon'] !== 'string' || !SAFE_FLIGHT_NAME_RE.test(ch['beacon']))) ||
+        !isValidKillRate(ch['minKillRate'])
       ) {
-        throw new FbwError('E_IR_INVALID', `Invalid flight-ir/v1 vote "${v.name}" channel at index ${ci} (expected valid identifier kind/beacon, string cmd, and numeric minKillRate in (0, 100])`, loc);
+        throw new FbwError(
+          'E_IR_INVALID',
+          `Invalid flight-ir/v1 vote "${v['name']}" channel at index ${ci} (expected valid identifier kind/beacon, string cmd, and numeric minKillRate in (0, 100])`,
+          loc
+        );
       }
     }
   }
-  for (let i = 0; i < ir.bars.length; i += 1) {
-    const b = ir.bars[i];
+  for (let i = 0; i < bars.length; i += 1) {
+    const b = bars[i];
+    const wake = isPlainObj(b) ? b['wake'] : undefined;
     if (
       !isPlainObj(b) ||
-      typeof b.kind !== 'string' ||
-      !isStringArray(b.targets) ||
-      !Array.isArray(b.handlers) ||
-      (b.pulse !== null && b.pulse !== undefined && (typeof b.pulse !== 'string' || !SAFE_FLIGHT_NAME_RE.test(b.pulse))) ||
-      (b.land !== null && b.land !== undefined && !isPlainObj(b.land)) ||
-      (b.wake !== null &&
-        b.wake !== undefined &&
-        (!isPlainObj(b.wake) || (b.wake.distill !== null && b.wake.distill !== undefined && typeof b.wake.distill !== 'string'))) ||
-      (b.soakMs !== null && b.soakMs !== undefined && (typeof b.soakMs !== 'number' || !Number.isFinite(b.soakMs) || b.soakMs < 0))
+      typeof b['kind'] !== 'string' ||
+      !isStringArray(b['targets']) ||
+      !Array.isArray(b['handlers']) ||
+      (b['pulse'] !== null &&
+        b['pulse'] !== undefined &&
+        (typeof b['pulse'] !== 'string' || !SAFE_FLIGHT_NAME_RE.test(b['pulse']))) ||
+      (b['land'] !== null && b['land'] !== undefined && !isPlainObj(b['land'])) ||
+      (wake !== null &&
+        wake !== undefined &&
+        (!isPlainObj(wake) || (wake['distill'] !== null && wake['distill'] !== undefined && typeof wake['distill'] !== 'string'))) ||
+      (b['soakMs'] !== null &&
+        b['soakMs'] !== undefined &&
+        (typeof b['soakMs'] !== 'number' || !Number.isFinite(b['soakMs']) || b['soakMs'] < 0))
     ) {
-      throw new FbwError('E_IR_INVALID', `Invalid flight-ir/v1 bar at index ${i} (invalid kind, targets, pulse, land, wake, soakMs, or handlers)`, loc);
+      throw new FbwError(
+        'E_IR_INVALID',
+        `Invalid flight-ir/v1 bar at index ${i} (invalid kind, targets, pulse, land, wake, soakMs, or handlers)`,
+        loc
+      );
     }
-    for (let hi = 0; hi < b.handlers.length; hi += 1) {
-      const h = b.handlers[hi];
-      if (!isPlainObj(h) || typeof h.event !== 'string' || typeof h.action !== 'string') {
-        throw new FbwError('E_IR_INVALID', `Invalid flight-ir/v1 bar ${b.number} handler at index ${hi}`, loc);
+    const handlers = b['handlers'];
+    for (let hi = 0; hi < handlers.length; hi += 1) {
+      const h = handlers[hi];
+      if (!isPlainObj(h) || typeof h['event'] !== 'string' || typeof h['action'] !== 'string') {
+        throw new FbwError('E_IR_INVALID', `Invalid flight-ir/v1 bar ${String(b['number'])} handler at index ${hi}`, loc);
       }
     }
   }
 }
 
-export function verifyIrHash(ir) {
-  if (!isPlainObj(ir) || ir.schemaVersion !== 'flight-ir/v1' || typeof ir.irHash !== 'string') {
+export function verifyIrHash(ir: unknown): ir is FlightIr {
+  if (!isPlainObj(ir) || ir['schemaVersion'] !== 'flight-ir/v1' || typeof ir['irHash'] !== 'string') {
     throw new FbwError('E_IR_INVALID', 'Invalid flight-ir/v1 object (missing schemaVersion or irHash)');
   }
   assertIrShape(ir);
   const actual = computeIrHash(ir);
   if (actual !== ir.irHash) {
-    throw new FbwError('E_IR_TAMPERED', `Flight IR checksum mismatch (expected ${ir.irHash.slice(0, 12)}, got ${actual.slice(0, 12)})`);
+    throw new FbwError(
+      'E_IR_TAMPERED',
+      `Flight IR checksum mismatch (expected ${ir.irHash.slice(0, 12)}, got ${actual.slice(0, 12)})`
+    );
   }
   if (ir.proof !== undefined && ir.proof !== null) {
     if (!verifyProofHash(ir.proof)) {
@@ -178,10 +264,16 @@ export function verifyIrHash(ir) {
     }
     const expectedPreHash = computePreProofIrHash(ir);
     if (ir.proof.irHash !== expectedPreHash) {
-      throw new FbwError('E_IR_TAMPERED', `Embedded flight-proof/v1 irHash mismatch (expected ${expectedPreHash.slice(0, 12)}, got ${String(ir.proof.irHash).slice(0, 12)})`);
+      throw new FbwError(
+        'E_IR_TAMPERED',
+        `Embedded flight-proof/v1 irHash mismatch (expected ${expectedPreHash.slice(0, 12)}, got ${String(ir.proof.irHash).slice(0, 12)})`
+      );
     }
     if (ir.proof.flight !== ir.name) {
-      throw new FbwError('E_IR_TAMPERED', `Embedded flight-proof/v1 flight "${ir.proof.flight}" does not match IR flight "${ir.name}"`);
+      throw new FbwError(
+        'E_IR_TAMPERED',
+        `Embedded flight-proof/v1 flight "${ir.proof.flight}" does not match IR flight "${ir.name}"`
+      );
     }
     const expectedMapHash = ir.map?.mapHash ?? null;
     if ((ir.proof.mapHash ?? null) !== expectedMapHash) {
@@ -224,13 +316,17 @@ export function verifyIrHash(ir) {
  * object (plus authoritative map constraints when supplied) so crafted or
  * stripped `.ir.json` files cannot bypass compile-time safety laws.
  */
-export function validateCompiledIr(ir, authoritativeMap = null, loc = null) {
+export function validateCompiledIr(
+  ir: unknown,
+  authoritativeMap: unknown = null,
+  loc: SourceLoc | null = null
+): ir is FlightIr {
   assertIrShape(ir, loc);
-  const diags = [];
-  const env = ir.envelope ?? {};
+  const diags: Diagnostic[] = [];
+  const env = ir.envelope;
 
   // Re-validate authoritativeMap when supplied programmatically (prevents poisoned downstream/locks)
-  let checkedAuthMap = null;
+  let checkedAuthMap: CompiledMap | null = null;
   if (authoritativeMap !== null && authoritativeMap !== undefined) {
     const authRes = verifyCompiledMap(authoritativeMap, loc);
     if (!authRes.ok) {
@@ -241,7 +337,7 @@ export function validateCompiledIr(ir, authoritativeMap = null, loc = null) {
   }
 
   // Re-validate embedded `ir.map` (catches poisoned upstream/downstream, tampered mapHash, invalid zones/beacons)
-  let recheckedMap = null;
+  let recheckedMap: CompiledMap | null = null;
   if (ir.map !== undefined && ir.map !== null) {
     const mapRes = verifyCompiledMap(ir.map, loc);
     if (!mapRes.ok) {
@@ -260,19 +356,23 @@ export function validateCompiledIr(ir, authoritativeMap = null, loc = null) {
     diags.push(makeDiagnostic('E_ENVELOPE_WEAKENED', `Compiled IR envelope measureLoc must be an integer >= 1 (got ${env.measureLoc})`, loc));
   }
   if (!Number.isInteger(env.minVoteChannels) || env.minVoteChannels < 2) {
-    diags.push(makeDiagnostic('E_SINGLE_SENSOR', `Compiled IR envelope minVoteChannels must be an integer >= 2 (got ${env.minVoteChannels})`, loc));
+    diags.push(
+      makeDiagnostic('E_SINGLE_SENSOR', `Compiled IR envelope minVoteChannels must be an integer >= 2 (got ${env.minVoteChannels})`, loc)
+    );
   }
   if (!Number.isFinite(env.staleFreezeMs) || env.staleFreezeMs < 1) {
-    diags.push(makeDiagnostic('E_ENVELOPE_WEAKENED', `Compiled IR envelope staleFreezeMs must be >= 1ms`, loc));
+    diags.push(makeDiagnostic('E_ENVELOPE_WEAKENED', 'Compiled IR envelope staleFreezeMs must be >= 1ms', loc));
   }
   if (env.budgetUsd !== null && env.budgetUsd !== undefined && (!Number.isFinite(env.budgetUsd) || env.budgetUsd < 0)) {
-    diags.push(makeDiagnostic('E_ENVELOPE_WEAKENED', `Compiled IR envelope budgetUsd must be >= 0`, loc));
+    diags.push(makeDiagnostic('E_ENVELOPE_WEAKENED', 'Compiled IR envelope budgetUsd must be >= 0', loc));
   }
 
   const rawLocks = Array.isArray(env.locks) ? env.locks : [];
   for (const lk of rawLocks) {
     if (isEmptyOrDotPath(lk) || isUnsafeRepoPath(lk)) {
-      diags.push(makeDiagnostic('E_LOCK_VIOLATION', `Compiled IR lock path "${lk}" is empty, bare ".", absolute, or escapes repository root`, loc));
+      diags.push(
+        makeDiagnostic('E_LOCK_VIOLATION', `Compiled IR lock path "${lk}" is empty, bare ".", absolute, or escapes repository root`, loc)
+      );
     }
   }
   const irLocks = rawLocks.map(normalizePosix).filter(Boolean);
@@ -299,7 +399,9 @@ export function validateCompiledIr(ir, authoritativeMap = null, loc = null) {
   if (checkedAuthMap) {
     if (ir.destination || ir.proof || ir.map) {
       if (!ir.map?.mapHash) {
-        diags.push(makeDiagnostic('E_MAP_DRIFT', `Compiled IR is missing embedded mapHash required by authoritative map "${checkedAuthMap.name}"`, loc));
+        diags.push(
+          makeDiagnostic('E_MAP_DRIFT', `Compiled IR is missing embedded mapHash required by authoritative map "${checkedAuthMap.name}"`, loc)
+        );
       } else if (ir.map.mapHash !== checkedAuthMap.mapHash) {
         diags.push(
           makeDiagnostic(
@@ -318,7 +420,9 @@ export function validateCompiledIr(ir, authoritativeMap = null, loc = null) {
           const n = normalizePosix(zg);
           effectiveRequiredLocks.add(n);
           if (!irLocks.includes(n)) {
-            diags.push(makeDiagnostic('E_ENVELOPE_WEAKENED', `Compiled IR is missing restricted zone lock "${n}" from map "${map.name}"`, loc));
+            diags.push(
+              makeDiagnostic('E_ENVELOPE_WEAKENED', `Compiled IR is missing restricted zone lock "${n}" from map "${map.name}"`, loc)
+            );
           }
         }
       }
@@ -328,13 +432,19 @@ export function validateCompiledIr(ir, authoritativeMap = null, loc = null) {
   if (ir.destination) {
     const dest = ir.destination;
     if (!map || map.name !== dest.mapName) {
-      diags.push(makeDiagnostic('E_UNKNOWN_REF', `Compiled IR destination "${dest.name}" references map "${dest.mapName}" which is missing or mismatched`, loc));
+      diags.push(
+        makeDiagnostic(
+          'E_UNKNOWN_REF',
+          `Compiled IR destination "${dest.name}" references map "${dest.mapName}" which is missing or mismatched`,
+          loc
+        )
+      );
     } else {
       if (!Array.isArray(dest.reach) || dest.reach.length === 0) {
         diags.push(makeDiagnostic('E_SYNTAX', `Compiled IR destination "${dest.name}" requires non-empty reach`, loc));
       }
-      const reqKinds = new Set();
-      const coveredByReq = new Set();
+      const reqKinds = new Set<string>();
+      const coveredByReq = new Set<string>();
       for (const bName of dest.requireBeacons ?? []) {
         const b = mapBeaconByName.get(bName);
         if (!b) diags.push(makeDiagnostic('E_UNKNOWN_REF', `Compiled IR destination requires unknown beacon "${bName}"`, loc));
@@ -344,17 +454,31 @@ export function validateCompiledIr(ir, authoritativeMap = null, loc = null) {
         }
       }
       if (reqKinds.size < (env.minVoteChannels ?? 2)) {
-        diags.push(makeDiagnostic('E_SINGLE_SENSOR', `Compiled IR destination required beacons span fewer than ${env.minVoteChannels ?? 2} dissimilar kinds`, loc));
+        diags.push(
+          makeDiagnostic(
+            'E_SINGLE_SENSOR',
+            `Compiled IR destination required beacons span fewer than ${env.minVoteChannels ?? 2} dissimilar kinds`,
+            loc
+          )
+        );
       }
       const preserveSet = new Set(dest.preserve ?? []);
       for (const zName of dest.reach ?? []) {
         const z = mapZoneByName.get(zName);
         if (!z) diags.push(makeDiagnostic('E_UNKNOWN_REF', `Compiled IR destination reach references unknown zone "${zName}"`, loc));
         else {
-          if (z.restricted) diags.push(makeDiagnostic('E_LOCK_VIOLATION', `Compiled IR destination cannot reach restricted zone "${zName}"`, loc));
-          if (!coveredByReq.has(zName)) diags.push(makeDiagnostic('E_SINGLE_SENSOR', `Compiled IR destination reach zone "${zName}" is not covered by required beacons`, loc));
+          if (z.restricted) {
+            diags.push(makeDiagnostic('E_LOCK_VIOLATION', `Compiled IR destination cannot reach restricted zone "${zName}"`, loc));
+          }
+          if (!coveredByReq.has(zName)) {
+            diags.push(
+              makeDiagnostic('E_SINGLE_SENSOR', `Compiled IR destination reach zone "${zName}" is not covered by required beacons`, loc)
+            );
+          }
         }
-        if (preserveSet.has(zName)) diags.push(makeDiagnostic('E_LOCK_VIOLATION', `Compiled IR destination lists "${zName}" in both reach and preserve`, loc));
+        if (preserveSet.has(zName)) {
+          diags.push(makeDiagnostic('E_LOCK_VIOLATION', `Compiled IR destination lists "${zName}" in both reach and preserve`, loc));
+        }
       }
       for (const zName of dest.preserve ?? []) {
         const z = mapZoneByName.get(zName);
@@ -373,7 +497,7 @@ export function validateCompiledIr(ir, authoritativeMap = null, loc = null) {
   }
 
   // 4. Lanes: unsafe paths, lock overlap, budget accounting
-  const laneMap = new Map();
+  const laneMap = new Map<string, LaneIr>();
   let totalBudget = 0;
   let hasAnyBudget = false;
   for (const lane of ir.lanes) {
@@ -391,7 +515,13 @@ export function validateCompiledIr(ir, authoritativeMap = null, loc = null) {
     }
     for (const ref of [...(lane.owns ?? []), ...(lane.reads ?? [])]) {
       if (isEmptyOrDotPath(ref) || isUnsafeRepoPath(ref)) {
-        diags.push(makeDiagnostic('E_LOCK_VIOLATION', `Compiled IR lane "${lane.name}" path "${ref}" is empty, bare ".", absolute, or escapes repository root`, loc));
+        diags.push(
+          makeDiagnostic(
+            'E_LOCK_VIOLATION',
+            `Compiled IR lane "${lane.name}" path "${ref}" is empty, bare ".", absolute, or escapes repository root`,
+            loc
+          )
+        );
       }
     }
     for (const owned of lane.owns ?? []) {
@@ -404,32 +534,46 @@ export function validateCompiledIr(ir, authoritativeMap = null, loc = null) {
     }
   }
   if (typeof env.budgetUsd === 'number' && Number.isFinite(env.budgetUsd) && hasAnyBudget && totalBudget > env.budgetUsd + 1e-9) {
-    diags.push(makeDiagnostic('E_ENVELOPE_WEAKENED', `Compiled IR lane budgets ($${totalBudget.toFixed(2)}) exceed envelope budget <= $${env.budgetUsd.toFixed(2)}`, loc));
+    diags.push(
+      makeDiagnostic(
+        'E_ENVELOPE_WEAKENED',
+        `Compiled IR lane budgets ($${totalBudget.toFixed(2)}) exceed envelope budget <= $${env.budgetUsd.toFixed(2)}`,
+        loc
+      )
+    );
   }
 
   // 5. Pulses & Votes (unique names, dissimilar quorum + beacon kind/minKillRate against map)
-  const pulseMap = new Map();
+  const pulseMap = new Map<string, PulseIr>();
   for (const p of ir.pulses) {
     if (pulseMap.has(p.name) || laneMap.has(p.name)) {
       diags.push(makeDiagnostic('E_DUPLICATE_DECL', `Compiled IR has duplicate/colliding pulse name "${p.name}"`, loc));
     }
-    if (!p.cmd?.trim() || !Number.isFinite(p.everyMs) || p.everyMs < 1 || !Number.isFinite(p.timeoutMs) || p.timeoutMs < 1 || !Number.isInteger(p.maxRepeatErrorHash) || p.maxRepeatErrorHash < 1) {
+    if (
+      !p.cmd?.trim() ||
+      !Number.isFinite(p.everyMs) ||
+      p.everyMs < 1 ||
+      !Number.isFinite(p.timeoutMs) ||
+      p.timeoutMs < 1 ||
+      !Number.isInteger(p.maxRepeatErrorHash) ||
+      p.maxRepeatErrorHash < 1
+    ) {
       diags.push(makeDiagnostic('E_SYNTAX', `Compiled IR pulse "${p.name}" has invalid cmd, duration, or error_hash`, loc));
     }
     pulseMap.set(p.name, p);
   }
-  const voteMap = new Map();
+  const voteMap = new Map<string, VoteIr>();
   for (const v of ir.votes) {
     if (voteMap.has(v.name) || laneMap.has(v.name) || pulseMap.has(v.name)) {
       diags.push(makeDiagnostic('E_DUPLICATE_DECL', `Compiled IR has duplicate/colliding vote name "${v.name}"`, loc));
     }
     if (v.quorum !== 'unanimous' && v.quorum !== 'majority') {
-      diags.push(makeDiagnostic('E_SYNTAX', `Compiled IR vote "${v.name}" has invalid quorum "${v.quorum}"`, loc));
+      diags.push(makeDiagnostic('E_SYNTAX', `Compiled IR vote "${v.name}" has invalid quorum "${String(v.quorum)}"`, loc));
     }
     if (v.quorum === 'majority' && (v.channels?.length ?? 0) > 12) {
       diags.push(makeDiagnostic('E_SYNTAX', `Compiled IR vote "${v.name}" with quorum "majority" exceeds 12 channel limit`, loc));
     }
-    const kinds = new Set();
+    const kinds = new Set<string>();
     for (const ch of v.channels ?? []) {
       kinds.add(ch.kind);
       if (!ch.cmd?.trim()) {
@@ -445,22 +589,38 @@ export function validateCompiledIr(ir, authoritativeMap = null, loc = null) {
       if (ch.beacon) {
         const b = mapBeaconByName.get(ch.beacon);
         if (!b) {
-          diags.push(makeDiagnostic('E_UNKNOWN_REF', `Compiled IR vote "${v.name}" channel "${ch.kind}" references unknown beacon "${ch.beacon}"`, loc));
+          diags.push(
+            makeDiagnostic('E_UNKNOWN_REF', `Compiled IR vote "${v.name}" channel "${ch.kind}" references unknown beacon "${ch.beacon}"`, loc)
+          );
         } else {
           if (b.kind !== ch.kind) {
-            diags.push(makeDiagnostic('E_SYNTAX', `Compiled IR vote "${v.name}" channel kind "${ch.kind}" mismatches beacon "${b.name}" kind "${b.kind}"`, loc));
+            diags.push(
+              makeDiagnostic(
+                'E_SYNTAX',
+                `Compiled IR vote "${v.name}" channel kind "${ch.kind}" mismatches beacon "${b.name}" kind "${b.kind}"`,
+                loc
+              )
+            );
           }
           if (
             b.minKillRate !== null &&
             (typeof ch.minKillRate !== 'number' || !Number.isFinite(ch.minKillRate) || ch.minKillRate < b.minKillRate)
           ) {
-            diags.push(makeDiagnostic('E_ENVELOPE_WEAKENED', `Compiled IR vote "${v.name}" channel "${ch.kind}" weakens beacon "${b.name}" threshold (requires min ${b.minKillRate}%)`, loc));
+            diags.push(
+              makeDiagnostic(
+                'E_ENVELOPE_WEAKENED',
+                `Compiled IR vote "${v.name}" channel "${ch.kind}" weakens beacon "${b.name}" threshold (requires min ${b.minKillRate}%)`,
+                loc
+              )
+            );
           }
         }
       }
     }
     if (kinds.size < (env.minVoteChannels ?? 2)) {
-      diags.push(makeDiagnostic('E_SINGLE_SENSOR', `Compiled IR vote "${v.name}" has fewer than ${env.minVoteChannels ?? 2} dissimilar channels`, loc));
+      diags.push(
+        makeDiagnostic('E_SINGLE_SENSOR', `Compiled IR vote "${v.name}" has fewer than ${env.minVoteChannels ?? 2} dissimilar channels`, loc)
+      );
     }
     voteMap.set(v.name, v);
   }
@@ -475,6 +635,7 @@ export function validateCompiledIr(ir, authoritativeMap = null, loc = null) {
 
   for (let i = 0; i < ir.bars.length; i += 1) {
     const bar = ir.bars[i];
+    if (!bar) continue;
     if (!Number.isInteger(bar.number) || bar.number < 1 || bar.number <= prevNum) {
       diags.push(makeDiagnostic('E_UNBOUNDED_LOOP', `Compiled IR bar ${bar.number} is non-integer or not strictly increasing`, loc));
     }
@@ -485,21 +646,33 @@ export function validateCompiledIr(ir, authoritativeMap = null, loc = null) {
       if (cadenceCount > 1 || i !== ir.bars.length - 1) {
         diags.push(makeDiagnostic('E_SYNTAX', `Compiled IR cadence bar ${bar.number} must appear at most once as final bar`, loc));
       }
-      if (bar.land && (bar.land.mode !== 'serial' || !['diff', 'ast'].includes(bar.land.packet))) {
+      if (bar.land && (bar.land.mode !== 'serial' || (bar.land.packet !== 'diff' && bar.land.packet !== 'ast'))) {
         diags.push(makeDiagnostic('E_SYNTAX', `Compiled IR bar ${bar.number} has invalid land options`, loc));
       }
       if (bar.wake) {
-        if (!['none', 'unused'].includes(bar.wake.subtract)) {
+        if (bar.wake.subtract !== 'none' && bar.wake.subtract !== 'unused') {
           diags.push(makeDiagnostic('E_SYNTAX', `Compiled IR bar ${bar.number} has invalid wake subtract`, loc));
         }
         if (bar.wake.distill !== null && bar.wake.distill !== undefined) {
           if (isEmptyOrDotPath(bar.wake.distill) || isUnsafeRepoPath(bar.wake.distill)) {
-            diags.push(makeDiagnostic('E_LOCK_VIOLATION', `Compiled IR bar ${bar.number} wake distill path "${bar.wake.distill}" is invalid or escapes repo`, loc));
+            diags.push(
+              makeDiagnostic(
+                'E_LOCK_VIOLATION',
+                `Compiled IR bar ${bar.number} wake distill path "${bar.wake.distill}" is invalid or escapes repo`,
+                loc
+              )
+            );
           } else {
             const nd = normalizePosix(bar.wake.distill);
             for (const lk of effectiveRequiredLocks) {
               if (globsMayOverlap(nd, lk) || globsMayOverlap(`${nd}/**`, lk)) {
-                diags.push(makeDiagnostic('E_LOCK_VIOLATION', `Compiled IR bar ${bar.number} wake distill path "${bar.wake.distill}" overlaps lock "${lk}"`, loc));
+                diags.push(
+                  makeDiagnostic(
+                    'E_LOCK_VIOLATION',
+                    `Compiled IR bar ${bar.number} wake distill path "${bar.wake.distill}" overlaps lock "${lk}"`,
+                    loc
+                  )
+                );
               }
             }
           }
@@ -515,7 +688,8 @@ export function validateCompiledIr(ir, authoritativeMap = null, loc = null) {
       diags.push(makeDiagnostic('E_UNKNOWN_REF', `Compiled IR bar ${bar.number} references unknown pulse "${bar.pulse}"`, loc));
     }
     if (bar.kind === 'vote') {
-      if (bar.targets.length !== 1 || !voteMap.has(bar.targets[0])) {
+      const voteTarget = bar.targets[0];
+      if (bar.targets.length !== 1 || voteTarget === undefined || !voteMap.has(voteTarget)) {
         diags.push(makeDiagnostic('E_UNKNOWN_REF', `Compiled IR vote bar ${bar.number} references unknown vote`, loc));
       }
       if (bar.window !== null && bar.window !== undefined) {
@@ -525,29 +699,38 @@ export function validateCompiledIr(ir, authoritativeMap = null, loc = null) {
         diags.push(makeDiagnostic('E_SYNTAX', `Compiled IR vote bar ${bar.number} cannot attach a pulse`, loc));
       }
     } else if (bar.kind === 'freeze') {
-      if (bar.targets.length !== 1 || !laneMap.has(bar.targets[0])) {
+      const laneTarget = bar.targets[0];
+      if (bar.targets.length !== 1 || laneTarget === undefined || !laneMap.has(laneTarget)) {
         diags.push(makeDiagnostic('E_UNKNOWN_REF', `Compiled IR freeze bar ${bar.number} references unknown lane`, loc));
       }
       if (bar.window !== null && bar.window !== undefined) {
         diags.push(makeDiagnostic('E_SYNTAX', `Compiled IR freeze bar ${bar.number} cannot specify window`, loc));
       }
     } else if (bar.kind === 'parallel') {
-      const seenTargets = new Set();
+      const seenTargets = new Set<string>();
       for (const t of bar.targets) {
         if (seenTargets.has(t)) diags.push(makeDiagnostic('E_DUPLICATE_DECL', `Compiled IR bar ${bar.number} lists duplicate lane "${t}"`, loc));
         seenTargets.add(t);
         if (!laneMap.has(t)) diags.push(makeDiagnostic('E_UNKNOWN_REF', `Compiled IR bar ${bar.number} references unknown lane "${t}"`, loc));
       }
       for (let a = 0; a < bar.targets.length; a += 1) {
-        const la = laneMap.get(bar.targets[a]);
+        const ta = bar.targets[a];
+        const la = ta !== undefined ? laneMap.get(ta) : undefined;
         if (!la) continue;
         for (let b = a + 1; b < bar.targets.length; b += 1) {
-          const lb = laneMap.get(bar.targets[b]);
+          const tb = bar.targets[b];
+          const lb = tb !== undefined ? laneMap.get(tb) : undefined;
           if (!lb) continue;
           for (const oa of la.owns ?? []) {
             for (const ob of lb.owns ?? []) {
               if (globsMayOverlap(oa, ob)) {
-                diags.push(makeDiagnostic('E_OWNERSHIP_COLLISION', `Compiled IR bar ${bar.number} runs "${la.name}" (${oa}) concurrently with "${lb.name}" (${ob})`, loc));
+                diags.push(
+                  makeDiagnostic(
+                    'E_OWNERSHIP_COLLISION',
+                    `Compiled IR bar ${bar.number} runs "${la.name}" (${oa}) concurrently with "${lb.name}" (${ob})`,
+                    loc
+                  )
+                );
               }
             }
           }
@@ -558,13 +741,15 @@ export function validateCompiledIr(ir, authoritativeMap = null, loc = null) {
       }
       const eff = bar.window ?? bar.targets.length;
       if (eff > (env.tension ?? 1)) {
-        diags.push(makeDiagnostic('E_TENSION_EXCEEDED', `Compiled IR bar ${bar.number} concurrency (${eff}) exceeds tension <= ${env.tension}`, loc));
+        diags.push(
+          makeDiagnostic('E_TENSION_EXCEEDED', `Compiled IR bar ${bar.number} concurrency (${eff}) exceeds tension <= ${env.tension}`, loc)
+        );
       }
     } else {
-      diags.push(makeDiagnostic('E_SYNTAX', `Compiled IR bar ${bar.number} has unknown kind "${bar.kind}"`, loc));
+      diags.push(makeDiagnostic('E_SYNTAX', `Compiled IR bar ${bar.number} has unknown kind "${String(bar.kind)}"`, loc));
     }
 
-    const seenEv = new Set();
+    const seenEv = new Set<string>();
     for (const h of bar.handlers ?? []) {
       if (seenEv.has(h.event)) diags.push(makeDiagnostic('E_DUPLICATE_DECL', `Compiled IR bar ${bar.number} has duplicate handler "${h.event}"`, loc));
       seenEv.add(h.event);
@@ -574,19 +759,26 @@ export function validateCompiledIr(ir, authoritativeMap = null, loc = null) {
       if ((bar.kind === 'freeze' || bar.kind === 'parallel') && h.event === 'clash') {
         diags.push(makeDiagnostic('E_SYNTAX', `Compiled IR ${bar.kind} bar ${bar.number} cannot declare "on clash" handler`, loc));
       }
-      if (!Object.hasOwn(VALID_ACTIONS_BY_EVENT, h.event) || !VALID_ACTIONS_BY_EVENT[h.event].has(h.action)) {
+      const allowed = VALID_ACTIONS_BY_EVENT.get(h.event);
+      if (!allowed || !allowed.has(h.action)) {
         diags.push(makeDiagnostic('E_SYNTAX', `Compiled IR bar ${bar.number} has invalid handler ${h.event} -> ${h.action}`, loc));
       }
-      if (h.action === 'reset' && (h.targetBar !== bar.number || !Number.isInteger(h.max) || h.max < 1)) {
+      if (h.action === 'reset' && (h.targetBar !== bar.number || h.max === null || !Number.isInteger(h.max) || h.max < 1)) {
         diags.push(makeDiagnostic('E_UNBOUNDED_LOOP', `Compiled IR bar ${bar.number} has invalid reset handler`, loc));
       }
-      if (h.action === 'back' && (!barNums.has(h.targetBar) || h.targetBar >= bar.number || !Number.isInteger(h.max) || h.max < 1)) {
+      if (
+        h.action === 'back' &&
+        (h.targetBar === null || !barNums.has(h.targetBar) || h.targetBar >= bar.number || h.max === null || !Number.isInteger(h.max) || h.max < 1)
+      ) {
         diags.push(makeDiagnostic('E_UNBOUNDED_LOOP', `Compiled IR bar ${bar.number} has invalid back handler`, loc));
       }
-      if (h.action === 'split' && (!Number.isInteger(h.splitLoc) || h.splitLoc < 1 || h.splitLoc > (env.measureLoc ?? 1) || !Number.isInteger(h.max) || h.max < 1)) {
+      if (
+        h.action === 'split' &&
+        (h.splitLoc === null || !Number.isInteger(h.splitLoc) || h.splitLoc < 1 || h.splitLoc > (env.measureLoc ?? 1) || h.max === null || !Number.isInteger(h.max) || h.max < 1)
+      ) {
         diags.push(makeDiagnostic('E_ENVELOPE_WEAKENED', `Compiled IR bar ${bar.number} has invalid split handler`, loc));
       }
-      if (h.event === 'limit' && (!Number.isInteger(h.limit) || h.limit < 1)) {
+      if (h.event === 'limit' && (h.limit === null || !Number.isInteger(h.limit) || h.limit < 1)) {
         diags.push(makeDiagnostic('E_UNBOUNDED_LOOP', `Compiled IR bar ${bar.number} has invalid limit handler`, loc));
       }
     }
@@ -604,18 +796,25 @@ export function validateCompiledIr(ir, authoritativeMap = null, loc = null) {
     }
   }
 
-  if (diags.length > 0) {
-    throw new FbwError(diags[0].code, diags[0].message, diags[0], diags);
+  const firstDiag = diags[0];
+  if (firstDiag) {
+    throw new FbwError(firstDiag.code, firstDiag.message, firstDiag, diags);
   }
   return true;
 }
 
-export function compileToIr(flightAst, envelopeAst, repoRoot, opts = {}) {
-  let compiledMap = opts.compiledMap ?? null;
+export function compileToIr(
+  flightAst: FlightAst,
+  envelopeAst: EnvelopeFieldsInput | null,
+  repoRoot: string,
+  opts: CompileToIrOptions = {}
+): FlightIr {
+  let compiledMap: CompiledMap | null = opts.compiledMap ?? null;
   if (!compiledMap && opts.mapAst) {
     const mapRes = checkMap(opts.mapAst);
     if (!mapRes.ok) {
-      throw new FbwError(mapRes.diagnostics[0].code, mapRes.diagnostics[0].message, mapRes.diagnostics[0], mapRes.diagnostics);
+      const first = mapRes.diagnostics[0];
+      throw new FbwError(first?.code ?? 'E_SYNTAX', first?.message ?? 'Invalid map', first ?? null, mapRes.diagnostics);
     }
     compiledMap = mapRes.compiledMap;
   }
@@ -623,14 +822,16 @@ export function compileToIr(flightAst, envelopeAst, repoRoot, opts = {}) {
   const { flight: expanded, diagnostics: expDiags } = expandFlight(flightAst, repoRoot);
   const check = checkFlight(expanded, envelopeAst, expDiags, compiledMap);
   if (!check.ok) {
-    throw new FbwError(check.diagnostics[0].code, check.diagnostics[0].message, check.diagnostics[0], check.diagnostics);
+    const first = check.diagnostics[0];
+    throw new FbwError(first?.code ?? 'E_SYNTAX', first?.message ?? 'Preflight check failed', first ?? null, check.diagnostics);
   }
 
   // Always ground the map against on-disk files/imports whenever a map is supplied (even without destination!)
   if (compiledMap && opts.groundMap !== false && !expanded.destination && !opts.prove) {
     const ground = groundMapToRepo(compiledMap, repoRoot, { strict: Boolean(opts.strictMap) });
     if (!ground.ok && !opts.allowRefuted) {
-      throw new FbwError(ground.diagnostics[0].code, ground.diagnostics[0].message, ground.diagnostics[0], ground.diagnostics);
+      const first = ground.diagnostics[0];
+      throw new FbwError(first?.code ?? 'E_MAP_DRIFT', first?.message ?? 'Map grounding failed', first ?? null, ground.diagnostics);
     }
   }
 
@@ -639,20 +840,20 @@ export function compileToIr(flightAst, envelopeAst, repoRoot, opts = {}) {
     : (expanded.destination?.intent ?? '');
   const frameExclude =
     (expanded.frame?.exclude?.length ?? 0) > 0
-      ? [...expanded.frame.exclude]
+      ? [...(expanded.frame?.exclude ?? [])]
       : [...(expanded.destination?.exclude ?? [])];
   const frameDisprove = expanded.frame?.disprove?.trim()
     ? expanded.frame.disprove
     : (expanded.destination?.disprove?.trim()
       ? expanded.destination.disprove
       : (expanded.destination ? `required beacons: [${expanded.destination.requireBeacons.join(', ')}]` : ''));
-  const frameObj = {
+  const frameObj: FrameIr = {
     intent: frameIntent,
     exclude: frameExclude,
     disprove: frameDisprove,
   };
 
-  const baseCore = {
+  const baseCore: FlightIrCore = {
     schemaVersion: 'flight-ir/v1',
     name: expanded.name,
     envelope: check.envelope,
@@ -681,7 +882,10 @@ export function compileToIr(flightAst, envelopeAst, repoRoot, opts = {}) {
       boundPath: l.boundPath,
     })),
     expansions: Object.fromEntries(
-      [...expanded.groupMembers.entries()].map(([k, v]) => [k, { matchedCount: v.matchedCount, members: v.members, source: v.source }])
+      [...expanded.groupMembers.entries()].map(([k, v]) => [
+        k,
+        { matchedCount: v.matchedCount, members: v.members, source: v.source },
+      ])
     ),
     pulses: expanded.pulses.map((p) => ({
       name: p.name,
@@ -691,39 +895,69 @@ export function compileToIr(flightAst, envelopeAst, repoRoot, opts = {}) {
       quarantineFlakes: p.quarantineFlakes,
       maxRepeatErrorHash: p.maxRepeatErrorHash,
     })),
-    votes: expanded.votes.map((v) => ({
-      name: v.name,
-      quorum: v.quorum,
-      channels: v.channels.map((c) => ({
-        kind: c.kind,
-        cmd: c.cmd,
-        ...(c.beacon ? { beacon: c.beacon } : {}),
-        minKillRate: c.minKillRate,
-        blind: c.blind,
-      })),
-    })),
-    bars: check.resolvedBars.map((b) => ({
-      number: b.number,
-      kind: b.kind,
-      targets: b.resolvedTargets,
-      window: b.window,
-      pulse: b.pulse,
-      soakMs: b.soakMs ?? 0,
-      soakRaw: b.soakRaw ?? null,
-      land: b.land ?? null,
-      wake: b.wake ?? null,
-      handlers: b.handlers.map((h) => ({
+    votes: expanded.votes.map((v) => {
+      const quorum: VoteQuorum = v.quorum === 'majority' ? 'majority' : 'unanimous';
+      return {
+        name: v.name,
+        quorum,
+        channels: v.channels.map((c) => ({
+          kind: c.kind,
+          cmd: c.cmd,
+          ...(c.beacon ? { beacon: c.beacon } : {}),
+          minKillRate: c.minKillRate,
+          blind: c.blind,
+        })),
+      };
+    }),
+    bars: check.resolvedBars.map((b): BarIr => {
+      const handlers = b.handlers.map((h) => ({
         event: h.event,
         limit: h.limit,
         action: h.action,
         targetBar: h.targetBar,
         max: h.max,
         splitLoc: h.splitLoc,
-      })),
-    })),
+      }));
+      if (b.kind === 'cadence') {
+        const land: LandSpecIr | null = b.land
+          ? {
+              mode: 'serial',
+              packet: b.land.packet === 'ast' ? 'ast' : 'diff',
+            }
+          : null;
+        const wake: WakeSpecIr | null = b.wake
+          ? {
+              subtract: b.wake.subtract === 'unused' ? 'unused' : 'none',
+              distill: b.wake.distill,
+            }
+          : null;
+        return {
+          number: b.number,
+          kind: b.kind,
+          targets: b.resolvedTargets,
+          soakMs: b.soakMs,
+          soakRaw: b.soakRaw,
+          land,
+          wake,
+          handlers,
+        };
+      }
+      return {
+        number: b.number,
+        kind: b.kind,
+        targets: b.resolvedTargets,
+        window: b.window,
+        pulse: b.pulse,
+        soakMs: 0,
+        soakRaw: null,
+        land: null,
+        wake: null,
+        handlers,
+      };
+    }),
   };
 
-  const preProofIr = { ...baseCore, irHash: computeIrHash(baseCore) };
+  const preProofIr: FlightIr = { ...baseCore, irHash: computeIrHash(baseCore) };
 
   const shouldProve = Boolean(expanded.destination || opts.prove);
   if (!shouldProve) {
@@ -747,11 +981,12 @@ export function compileToIr(flightAst, envelopeAst, repoRoot, opts = {}) {
         counterexample: cx ?? null,
       });
     });
-    throw new FbwError(diags[0].code, diags[0].message, diags[0], diags);
+    const first = diags[0];
+    throw new FbwError(first?.code ?? code, first?.message ?? 'Flight proof failed', first ?? null, diags);
   }
 
   // Embed the complete flight-proof/v1 certificate verbatim so verifyProofHash(ir.proof) === true!
-  const finalCore = {
+  const finalCore: FlightIrCore = {
     ...baseCore,
     proof,
   };
@@ -759,7 +994,7 @@ export function compileToIr(flightAst, envelopeAst, repoRoot, opts = {}) {
 }
 
 export function compileFlightFile(
-  flightPath,
+  flightPath: string,
   {
     envelopePath = null,
     mapPath = null,
@@ -768,13 +1003,14 @@ export function compileFlightFile(
     allowRefuted = false,
     strictMap = false,
     groundMap = true,
-  } = {}
-) {
+  }: CompileFlightFileOptions = {}
+): FlightIr {
   const absFlight = path.resolve(flightPath);
   const flightSrc = fs.readFileSync(absFlight, 'utf8');
   const parsedFlight = parseSource(flightSrc, absFlight);
 
-  if (parsedFlight.flights.length !== 1) {
+  const flightAst = parsedFlight.flights[0];
+  if (parsedFlight.flights.length !== 1 || !flightAst) {
     throw new FbwError(
       'E_SYNTAX',
       `Expected exactly 1 flight block in ${absFlight}, found ${parsedFlight.flights.length}`,
@@ -782,44 +1018,48 @@ export function compileFlightFile(
     );
   }
 
-  const flightAst = parsedFlight.flights[0];
-  let envAst = null;
+  let envAst: EnvelopeFieldsInput | null = null;
 
   if (envelopePath) {
     const absEnv = path.resolve(envelopePath);
     const envSrc = fs.readFileSync(absEnv, 'utf8');
     const parsedEnv = parseSource(envSrc, absEnv);
-    if (parsedEnv.envelopes.length === 0) {
+    const firstEnv = parsedEnv.envelopes[0];
+    if (!firstEnv) {
       throw new FbwError('E_SYNTAX', `Expected at least 1 envelope block in ${absEnv}`, { file: absEnv, line: 1, col: 1 });
     }
+    let resolvedBaseEnv: EnvelopeFieldsInput;
     if (flightAst.baseEnvelope) {
-      envAst = parsedEnv.envelopes.find((e) => e.name === flightAst.baseEnvelope) ?? null;
-      if (!envAst) {
+      const found = parsedEnv.envelopes.find((e) => e.name === flightAst.baseEnvelope) ?? null;
+      if (!found) {
         throw new FbwError(
           'E_UNKNOWN_REF',
           `Flight "${flightAst.name}" references envelope "${flightAst.baseEnvelope}" which was not found in authoritative ${absEnv}`,
           flightAst.loc
         );
       }
+      resolvedBaseEnv = found;
     } else {
-      envAst = parsedEnv.envelopes[0];
+      resolvedBaseEnv = firstEnv;
     }
+    envAst = resolvedBaseEnv;
 
     // In-file envelope blocks may only tighten the authoritative --envelope, never shadow/weaken it.
     if (parsedFlight.envelopes.length > 0) {
       const inFile = flightAst.baseEnvelope
-        ? parsedFlight.envelopes.find((e) => e.name === envAst.name)
-        : (parsedFlight.envelopes.find((e) => e.name === envAst.name) ?? parsedFlight.envelopes[0]);
+        ? parsedFlight.envelopes.find((e) => e.name === resolvedBaseEnv.name)
+        : (parsedFlight.envelopes.find((e) => e.name === resolvedBaseEnv.name) ?? parsedFlight.envelopes[0]);
       if (inFile) {
-        const diags = [];
-        const merged = unifyEnvelopesForIr(envAst, inFile, diags, inFile.loc);
-        if (diags.length > 0) {
-          throw new FbwError(diags[0].code, diags[0].message, diags[0], diags);
+        const diags: Diagnostic[] = [];
+        const merged = unifyEnvelopesForIr(resolvedBaseEnv, inFile, diags, inFile.loc);
+        const firstMergeDiag = diags[0];
+        if (firstMergeDiag) {
+          throw new FbwError(firstMergeDiag.code, firstMergeDiag.message, firstMergeDiag, diags);
         }
         envAst = {
           ...merged,
           staleFreezeMs: merged.staleExplicit ? merged.staleFreezeMs : null,
-          loc: envAst.loc,
+          loc: resolvedBaseEnv.loc ?? null,
         };
       }
     }
@@ -833,10 +1073,10 @@ export function compileFlightFile(
       );
     }
   } else if (parsedFlight.envelopes.length > 0) {
-    envAst = parsedFlight.envelopes[0];
+    envAst = parsedFlight.envelopes[0] ?? null;
   }
 
-  let mapAst = null;
+  let mapAst: MapAst | null = null;
   if (mapPath) {
     const absMap = path.resolve(mapPath);
     const mapSrc = fs.readFileSync(absMap, 'utf8');
@@ -845,28 +1085,30 @@ export function compileFlightFile(
       throw new FbwError('E_SYNTAX', `Expected at least 1 map block in ${absMap}`, { file: absMap, line: 1, col: 1 });
     }
     if (flightAst.destination) {
-      mapAst = parsedMap.maps.find((m) => m.name === flightAst.destination.mapName) ?? null;
+      const targetMapName = flightAst.destination.mapName;
+      mapAst = parsedMap.maps.find((m) => m.name === targetMapName) ?? null;
       if (!mapAst) {
         throw new FbwError(
           'E_UNKNOWN_REF',
-          `Destination "${flightAst.destination.name}" references map "${flightAst.destination.mapName}" which was not found in authoritative ${absMap}`,
+          `Destination "${flightAst.destination.name}" references map "${targetMapName}" which was not found in authoritative ${absMap}`,
           flightAst.destination.loc
         );
       }
     } else {
-      mapAst = parsedMap.maps[0];
+      mapAst = parsedMap.maps[0] ?? null;
     }
   } else if (flightAst.destination) {
-    mapAst = parsedFlight.maps.find((m) => m.name === flightAst.destination.mapName) ?? null;
+    const targetMapName = flightAst.destination.mapName;
+    mapAst = parsedFlight.maps.find((m) => m.name === targetMapName) ?? null;
     if (!mapAst) {
       throw new FbwError(
         'E_UNKNOWN_REF',
-        `Destination "${flightAst.destination.name}" references map "${flightAst.destination.mapName}" which was not found`,
+        `Destination "${flightAst.destination.name}" references map "${targetMapName}" which was not found`,
         flightAst.destination.loc
       );
     }
   } else if (parsedFlight.maps.length > 0) {
-    mapAst = parsedFlight.maps[0];
+    mapAst = parsedFlight.maps[0] ?? null;
   }
 
   return compileToIr(flightAst, envAst, path.resolve(repoRoot), {
@@ -878,6 +1120,11 @@ export function compileFlightFile(
   });
 }
 
-function unifyEnvelopesForIr(base, inFile, diags, loc) {
+function unifyEnvelopesForIr(
+  base: EnvelopeFieldsInput,
+  inFile: EnvelopeFieldsInput,
+  diags: Diagnostic[],
+  loc: SourceLoc | null
+) {
   return unifyEnvelopes(base, inFile, diags, loc);
 }

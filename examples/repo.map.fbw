@@ -1,43 +1,44 @@
 # Grounded airspace map of the @yneves/fbw compiler, prover, and runtime.
-# Checked directly against real on-disk files and ES module imports via `fbw map-check`.
+# Checked directly against real on-disk files and TypeScript/ESM imports via `fbw map-check`.
 map fbw_core {
   zone foundation [
-    "src/errors.mjs",
-    "src/globs.mjs",
-    "src/recorder.mjs",
-    "src/trace.mjs"
+    "src/types.ts",
+    "src/errors.ts",
+    "src/globs.ts",
+    "src/recorder.ts",
+    "src/trace.ts"
   ] tier contract
 
   zone frontend [
-    "src/lexer.mjs",
-    "src/parser.mjs",
-    "src/expander.mjs",
-    "src/checker.mjs"
+    "src/lexer.ts",
+    "src/parser.ts",
+    "src/expander.ts",
+    "src/checker.ts"
   ] tier internal depends [foundation]
 
   zone formal [
-    "src/map.mjs",
-    "src/prover.mjs",
-    "src/exporters.mjs"
+    "src/map.ts",
+    "src/prover.ts",
+    "src/exporters.ts"
   ] tier security depends [foundation]
 
-  zone ir ["src/ir.mjs"]
+  zone ir ["src/ir.ts"]
     tier contract depends [foundation, frontend, formal]
 
   zone runtime [
-    "src/sandbox.mjs",
-    "src/adapters.mjs",
-    "src/runtime.mjs"
+    "src/sandbox.ts",
+    "src/adapters.ts",
+    "src/runtime.ts"
   ] tier security depends [foundation, formal, ir]
 
   zone entry [
-    "src/cli.mjs",
-    "src/index.mjs",
-    "bin/fbw.mjs"
+    "src/cli.ts",
+    "src/index.ts",
+    "bin/fbw.ts"
   ] tier internal depends [foundation, frontend, formal, ir, runtime]
 
   zone specs [
-    "tests/fbw-lang.test.mjs",
+    "tests/fbw-lang.test.ts",
     "SPEC.md"
   ] tier contract depends [foundation, frontend, formal, ir, runtime, entry] restricted
 

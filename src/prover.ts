@@ -1,48 +1,118 @@
 import crypto from 'node:crypto';
-import { FbwError } from './errors.mjs';
-import { globCoversGlob, globsMayOverlap, listRepoFiles, matchGlob, normalizePosix } from './globs.mjs';
-import { groundMapToRepo, verifyCompiledMap } from './map.mjs';
+import { FbwError } from './errors.ts';
+import { globCoversGlob, globsMayOverlap, listRepoFiles, matchGlob, normalizePosix } from './globs.ts';
+import { groundMapToRepo, verifyCompiledMap } from './map.ts';
+import type {
+  BarIr,
+  BarModelSpec,
+  CompiledMap,
+  CompiledMapBeacon,
+  FlightIr,
+  FlightIrCore,
+  FlightModel,
+  FlightProof,
+  FlightProofCore,
+  MapGroundingResult,
+  ProgramCounter,
+  ProofCounterexample,
+  ProofStatus,
+  ProofTheorem,
+  ProveFlightOptions,
+  PulseIr,
+  TerminalPc,
+  VoteBackBarSpec,
+  VoteChannelIr,
+  VoteIr,
+  VoteSubsetSpec,
+} from './types.ts';
 
 const MICRO_PER_USD = 1_000_000;
 const SYNTHETIC_VOTE_BEACON = '__dissimilar_vote__';
+const SAFE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 
-function stableStringify(obj) {
+type Checkpoint = readonly [coveredMask: bigint, freshMask: bigint];
+
+interface ModelState {
+  readonly pc: ProgramCounter;
+  readonly backCounts: number[];
+  readonly coveredMask: bigint;
+  readonly freshMask: bigint;
+  readonly repoMutated: boolean;
+  readonly ckpts: Checkpoint[];
+}
+
+interface TransitionEdge {
+  readonly to: number;
+  readonly label: string;
+  readonly costMicro: number;
+  readonly attempts: number;
+}
+
+interface ParentEdge {
+  readonly fromId: number;
+  readonly label: string;
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function stableStringify(obj: unknown): string {
   if (obj === null || typeof obj !== 'object') return JSON.stringify(obj);
-  if (Array.isArray(obj)) return `[${obj.map((v) => (v === undefined ? 'null' : stableStringify(v))).join(',')}]`;
-  const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort();
+  if (Array.isArray(obj)) {
+    return `[${obj.map((v) => (v === undefined ? 'null' : stableStringify(v))).join(',')}]`;
+  }
+  if (!isRecord(obj)) return JSON.stringify(obj);
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
   return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(',')}}`;
 }
 
-export function computeProofHash(proof) {
-  const { proofHash: _ignored, ...core } = proof;
+export function computeProofHash(proof: FlightProofCore | FlightProof): string {
+  const core: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(proof)) {
+    if (k !== 'proofHash') core[k] = v;
+  }
   return crypto.createHash('sha256').update(stableStringify(core)).digest('hex');
 }
 
-export function computePreProofIrHashForProof(ir) {
-  const { irHash: _ignored, proof: _ignoredProof, ...core } = ir;
+export function computePreProofIrHashForProof(ir: FlightIrCore | FlightIr): string {
+  const core: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(ir)) {
+    if (k !== 'irHash' && k !== 'proof') core[k] = v;
+  }
   return crypto.createHash('sha256').update(stableStringify(core)).digest('hex');
 }
 
-export function verifyProofHash(proof) {
-  if (!proof || proof.schemaVersion !== 'flight-proof/v1' || typeof proof.proofHash !== 'string') {
+export function verifyProofHash(proof: unknown): proof is FlightProof {
+  if (!isRecord(proof) || proof['schemaVersion'] !== 'flight-proof/v1' || typeof proof['proofHash'] !== 'string') {
     return false;
   }
-  return computeProofHash(proof) === proof.proofHash;
+  const core: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(proof)) {
+    if (k !== 'proofHash') core[k] = v;
+  }
+  const computed = crypto.createHash('sha256').update(stableStringify(core)).digest('hex');
+  return computed === proof['proofHash'];
 }
 
-export function usdToMicro(usd) {
+export function usdToMicro(usd: number): number {
   return Math.round(Number(usd) * MICRO_PER_USD);
 }
 
-export function microToUsd(micro) {
+export function microToUsd(micro: number): number {
   return Number((micro / MICRO_PER_USD).toFixed(6));
 }
 
 /**
- * Exact formula matching Conductor runtime (`runtime.mjs`) for maximum lane
+ * Exact formula matching Conductor runtime (`runtime.ts`) for maximum lane
  * attempts per bar visit.
  */
-export function computeBarMaxAttempts(bar, pulseMap) {
+export function computeBarMaxAttempts(
+  bar: Pick<BarIr, 'handlers' | 'pulse'>,
+  pulseMap: ReadonlyMap<string, PulseIr>
+): number {
   const flutterH = (bar.handlers ?? []).find((h) => h.event === 'flutter');
   const shockH = (bar.handlers ?? []).find((h) => h.event === 'shock');
   const limitH = (bar.handlers ?? []).find((h) => h.event === 'limit');
@@ -60,16 +130,14 @@ export function computeBarMaxAttempts(bar, pulseMap) {
  * Enumerate inclusion-minimal passing subsets for a `vote` bar (plus the full set)
  * so safety checking over `quorum majority` is sound and complete with zero silent truncation.
  */
-const SAFE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
-
-export function computeVotePassingSubsets(vote, minVoteChannels) {
+export function computeVotePassingSubsets(vote: VoteIr, minVoteChannels: number): VoteChannelIr[][] {
   const channels = vote.channels ?? [];
   const n = channels.length;
   if (n === 0) return [];
   const reqKinds = Math.max(2, Number.isInteger(minVoteChannels) ? minVoteChannels : 2);
 
-  const isPassing = (subset) => {
-    const distinctKinds = new Set();
+  const isPassing = (subset: readonly VoteChannelIr[]): boolean => {
+    const distinctKinds = new Set<string>();
     for (const c of subset) {
       if (typeof c?.kind !== 'string' || !SAFE_IDENT_RE.test(c.kind)) return false;
       distinctKinds.add(c.kind);
@@ -90,12 +158,13 @@ export function computeVotePassingSubsets(vote, minVoteChannels) {
     );
   }
 
-  const passing = [];
+  const passing: Array<{ readonly mask: number; readonly subset: VoteChannelIr[] }> = [];
   const totalMasks = 1 << n;
   for (let mask = 1; mask < totalMasks; mask += 1) {
-    const subset = [];
+    const subset: VoteChannelIr[] = [];
     for (let i = 0; i < n; i += 1) {
-      if ((mask & (1 << i)) !== 0) subset.push(channels[i]);
+      const ch = channels[i];
+      if (ch !== undefined && (mask & (1 << i)) !== 0) subset.push(ch);
     }
     if (isPassing(subset)) {
       passing.push({ mask, subset });
@@ -118,17 +187,23 @@ export function computeVotePassingSubsets(vote, minVoteChannels) {
  * over an optional Map + Destination. Shared identically by the built-in model
  * checker and both TLA+ and SMT-LIB2 formal exporters.
  */
-export function buildFlightModel(ir, compiledMap = undefined) {
-  const resolvedMap = compiledMap === undefined ? (ir.map ?? null) : compiledMap;
-  if (resolvedMap) {
-    const mapRes = verifyCompiledMap(resolvedMap);
+export function buildFlightModel(ir: FlightIr, compiledMapInput?: CompiledMap | null): FlightModel {
+  const rawMap: CompiledMap | null = compiledMapInput === undefined ? (ir.map ?? null) : compiledMapInput;
+  let compiledMap: CompiledMap | null = null;
+  if (rawMap) {
+    const mapRes = verifyCompiledMap(rawMap);
     if (!mapRes.ok) {
-      throw new FbwError(mapRes.diagnostics[0].code, mapRes.diagnostics[0].message, mapRes.diagnostics[0], mapRes.diagnostics);
+      const firstDiag = mapRes.diagnostics[0];
+      throw new FbwError(
+        firstDiag?.code ?? 'E_IR_TAMPERED',
+        firstDiag?.message ?? 'Invalid compiled map',
+        firstDiag ?? null,
+        mapRes.diagnostics
+      );
     }
     compiledMap = mapRes.compiledMap;
-  } else {
-    compiledMap = null;
   }
+
   const laneMap = new Map(ir.lanes.map((l) => [l.name, l]));
   const pulseMap = new Map(ir.pulses.map((p) => [p.name, p]));
   const voteMap = new Map(ir.votes.map((v) => [v.name, v]));
@@ -142,7 +217,7 @@ export function buildFlightModel(ir, compiledMap = undefined) {
   // When a flight does NOT declare a map destination, ALWAYS include the synthetic
   // `__dissimilar_vote__` beacon so map-without-destination and map-less flights
   // verify dissimilar vote freshness consistently across prover, TLA+, and SMT-LIB2.
-  const beacons = hasDestinationOnMap
+  const beacons: CompiledMapBeacon[] = hasDestinationOnMap && compiledMap
     ? compiledMap.beacons.map((b) => ({ ...b }))
     : [
         ...(compiledMap ? compiledMap.beacons.map((b) => ({ ...b })) : []),
@@ -154,15 +229,14 @@ export function buildFlightModel(ir, compiledMap = undefined) {
         },
       ];
   const beaconIndex = new Map(beacons.map((b, i) => [b.name, i]));
-  const syntheticBeaconBit = beaconIndex.has(SYNTHETIC_VOTE_BEACON)
-    ? 1n << BigInt(beaconIndex.get(SYNTHETIC_VOTE_BEACON))
-    : 0n;
+  const syntheticIdx = beaconIndex.get(SYNTHETIC_VOTE_BEACON);
+  const syntheticBeaconBit = syntheticIdx !== undefined ? 1n << BigInt(syntheticIdx) : 0n;
 
   const reachZones = destination ? (destination.reach ?? []) : [];
   const preserveZones = destination ? (destination.preserve ?? []) : [];
   const restrictedZones = zones.filter((z) => z.restricted).map((z) => z.name);
   const hasMutatingBars = ir.bars.some((b) => b.kind === 'freeze' || b.kind === 'parallel');
-  const requiredBeacons = hasDestinationOnMap
+  const requiredBeacons = hasDestinationOnMap && destination
     ? (destination.requireBeacons ?? [])
     : (destination ? (destination.requireBeacons ?? []) : (hasMutatingBars ? [SYNTHETIC_VOTE_BEACON] : []));
 
@@ -174,10 +248,13 @@ export function buildFlightModel(ir, compiledMap = undefined) {
   const missingRequiredBeacons = destination ? (destination.requireBeacons ?? []).filter((b) => !beaconIndex.has(b)) : [];
 
   const minKindsRequired = Math.max(2, Number.isInteger(ir.envelope?.minVoteChannels) ? ir.envelope.minVoteChannels : 2);
-  const validReqBeacons = hasDestinationOnMap
+  const validReqBeacons: CompiledMapBeacon[] = hasDestinationOnMap && destination
     ? (destination.requireBeacons ?? [])
-        .map((bName) => (beaconIndex.has(bName) ? beacons[beaconIndex.get(bName)] : null))
-        .filter(Boolean)
+        .map((bName) => {
+          const idx = beaconIndex.get(bName);
+          return idx !== undefined ? beacons[idx] : undefined;
+        })
+        .filter((b): b is CompiledMapBeacon => b !== undefined)
     : [];
   const reqBeaconKinds = new Set(validReqBeacons.map((b) => b.kind));
   const insufficientReqBeaconKinds = Boolean(hasDestinationOnMap && reqBeaconKinds.size < minKindsRequired);
@@ -186,15 +263,15 @@ export function buildFlightModel(ir, compiledMap = undefined) {
     ? reachZones.filter((z) => zoneIndex.has(z) && !reqCoveredZones.has(z))
     : [];
 
-  const destinationT3Errors = [];
-  const destinationT4Errors = [];
-  const destinationMapErrors = [];
-  if (mapMissingOrMismatched) {
+  const destinationT3Errors: string[] = [];
+  const destinationT4Errors: string[] = [];
+  const destinationMapErrors: string[] = [];
+  if (destination && mapMissingOrMismatched) {
     const msg = `Destination "${destination.name}" requires map "${destination.mapName}", but ${compiledMap ? `mismatched map "${compiledMap.name}" was supplied` : 'no map was supplied'}`;
     destinationT3Errors.push(msg);
     destinationT4Errors.push(msg);
     destinationMapErrors.push(msg);
-  } else if (destination) {
+  } else if (destination && compiledMap) {
     if (emptyReach) {
       const msg = `Destination "${destination.name}" declares an empty reach zone list`;
       destinationT4Errors.push(msg);
@@ -232,27 +309,28 @@ export function buildFlightModel(ir, compiledMap = undefined) {
     }
   }
 
-  const reachMask = reachZones.reduce(
-    (acc, zName) => (zoneIndex.has(zName) ? acc | (1n << BigInt(zoneIndex.get(zName))) : acc),
-    0n
-  );
-  const requiredBeaconsMask = requiredBeacons.reduce(
-    (acc, bName) => (beaconIndex.has(bName) ? acc | (1n << BigInt(beaconIndex.get(bName))) : acc),
-    0n
-  );
+  const reachMask = reachZones.reduce((acc, zName) => {
+    const zi = zoneIndex.get(zName);
+    return zi !== undefined ? acc | (1n << BigInt(zi)) : acc;
+  }, 0n);
+
+  const requiredBeaconsMask = requiredBeacons.reduce((acc, bName) => {
+    const bi = beaconIndex.get(bName);
+    return bi !== undefined ? acc | (1n << BigInt(bi)) : acc;
+  }, 0n);
 
   // Precompute bitmask of zones covered by each beacon
   const beaconCoversMasks = beacons.map((b) =>
-    (b.covers ?? []).reduce(
-      (acc, zName) => (zoneIndex.has(zName) ? acc | (1n << BigInt(zoneIndex.get(zName))) : acc),
-      0n
-    )
+    (b.covers ?? []).reduce((acc, zName) => {
+      const zi = zoneIndex.get(zName);
+      return zi !== undefined ? acc | (1n << BigInt(zi)) : acc;
+    }, 0n)
   );
 
   // Map each lane to all map zones whose globs overlap its owns globs
-  const laneZones = new Map();
+  const laneZones = new Map<string, string[]>();
   for (const lane of ir.lanes) {
-    const matched = [];
+    const matched: string[] = [];
     for (const z of zones) {
       const overlaps = z.globs.some((zg) => lane.owns.some((lo) => globsMayOverlap(lo, zg)));
       if (overlaps) matched.push(z.name);
@@ -261,11 +339,11 @@ export function buildFlightModel(ir, compiledMap = undefined) {
   }
 
   // Precompute per-bar metadata: mutated zones, invalidated beacons, worst-case micro-dollar cost/attempts, vote subsets
-  const voteBackBars = [];
-  const backTargetBarIndices = new Set();
+  const voteBackBars: VoteBackBarSpec[] = [];
+  const backTargetBarIndices = new Set<number>();
   const barIndexByNumber = new Map(ir.bars.map((b, i) => [b.number, i]));
 
-  const barSpecs = ir.bars.map((bar, idx) => {
+  const barSpecs: BarModelSpec[] = ir.bars.map((bar, idx) => {
     const clashH = (bar.handlers ?? []).find((h) => h.event === 'clash');
     const limitH = (bar.handlers ?? []).find((h) => h.event === 'limit');
     const flutterH = (bar.handlers ?? []).find((h) => h.event === 'flutter');
@@ -274,16 +352,16 @@ export function buildFlightModel(ir, compiledMap = undefined) {
     const isMutating = bar.kind === 'freeze' || bar.kind === 'parallel';
     const maxAttempts = isMutating ? computeBarMaxAttempts(bar, pulseMap) : 1;
 
-    let mutatedZones = [];
-    let affectedZones = [];
+    let mutatedZones: string[] = [];
+    let affectedZones: string[] = [];
     let mutatedMask = 0n;
     let invalidatedBeaconsMask = 0n;
     let maxBarCostMicro = 0;
     let maxBarAttempts = 0;
-    const unboundedBudgetLanes = [];
+    const unboundedBudgetLanes: string[] = [];
 
     if (isMutating) {
-      const zSet = new Set();
+      const zSet = new Set<string>();
       for (const tName of bar.targets) {
         const lane = laneMap.get(tName);
         if (!lane) continue;
@@ -297,11 +375,12 @@ export function buildFlightModel(ir, compiledMap = undefined) {
       }
       mutatedZones = [...zSet].sort();
       for (const zName of mutatedZones) {
-        if (zoneIndex.has(zName)) mutatedMask |= 1n << BigInt(zoneIndex.get(zName));
+        const zi = zoneIndex.get(zName);
+        if (zi !== undefined) mutatedMask |= 1n << BigInt(zi);
       }
 
       if (compiledMap) {
-        const aff = new Set();
+        const aff = new Set<string>();
         for (const zName of mutatedZones) {
           aff.add(zName);
           for (const d of compiledMap.downstream[zName] ?? []) aff.add(d);
@@ -311,7 +390,8 @@ export function buildFlightModel(ir, compiledMap = undefined) {
           if (b.name === SYNTHETIC_VOTE_BEACON) {
             invalidatedBeaconsMask |= syntheticBeaconBit;
           } else if (b.covers.some((cz) => aff.has(cz))) {
-            invalidatedBeaconsMask |= 1n << BigInt(beaconIndex.get(b.name));
+            const bi = beaconIndex.get(b.name);
+            if (bi !== undefined) invalidatedBeaconsMask |= 1n << BigInt(bi);
           }
         }
       } else {
@@ -319,33 +399,37 @@ export function buildFlightModel(ir, compiledMap = undefined) {
       }
     }
 
-    let voteSubsets = [];
+    let voteSubsets: VoteSubsetSpec[] = [];
     let backSlot = -1;
     let backTargetIdx = -1;
     let backMax = 0;
 
     if (bar.kind === 'vote') {
-      const vote = voteMap.get(bar.targets[0]);
+      const voteTarget = bar.targets[0];
+      const vote = voteTarget !== undefined ? voteMap.get(voteTarget) : undefined;
       if (vote) {
         const subsets = computeVotePassingSubsets(vote, ir.envelope.minVoteChannels);
         voteSubsets = subsets.map((sub) => {
           let verifiedMask = 0n;
-          const verifiedBeacons = [];
+          const verifiedBeacons: string[] = [];
           if (compiledMap) {
             for (const ch of sub) {
-              if (ch.beacon && beaconIndex.has(ch.beacon)) {
+              if (ch.beacon) {
                 const bi = beaconIndex.get(ch.beacon);
-                const b = beacons[bi];
-                const kindOk = b && b.kind === ch.kind;
-                const rateOk =
-                  b &&
-                  (b.minKillRate === null ||
-                    (typeof ch.minKillRate === 'number' &&
-                      Number.isFinite(ch.minKillRate) &&
-                      ch.minKillRate >= b.minKillRate));
-                if (kindOk && rateOk) {
-                  verifiedMask |= 1n << BigInt(bi);
-                  verifiedBeacons.push(ch.beacon);
+                if (bi !== undefined) {
+                  const b = beacons[bi];
+                  const kindOk = Boolean(b && b.kind === ch.kind);
+                  const rateOk = Boolean(
+                    b &&
+                      (b.minKillRate === null ||
+                        (typeof ch.minKillRate === 'number' &&
+                          Number.isFinite(ch.minKillRate) &&
+                          ch.minKillRate >= b.minKillRate))
+                  );
+                  if (kindOk && rateOk) {
+                    verifiedMask |= 1n << BigInt(bi);
+                    verifiedBeacons.push(ch.beacon);
+                  }
                 }
               }
             }
@@ -361,12 +445,26 @@ export function buildFlightModel(ir, compiledMap = undefined) {
           };
         });
       }
-      if (clashH?.action === 'back' && clashH.max >= 1 && barIndexByNumber.has(clashH.targetBar)) {
-        backSlot = voteBackBars.length;
-        backTargetIdx = barIndexByNumber.get(clashH.targetBar);
-        backMax = clashH.max;
-        voteBackBars.push({ barIdx: idx, barNumber: bar.number, targetIdx: backTargetIdx, targetBar: clashH.targetBar, max: backMax });
-        backTargetBarIndices.add(backTargetIdx);
+      if (
+        clashH?.action === 'back' &&
+        clashH.max !== null &&
+        clashH.max >= 1 &&
+        clashH.targetBar !== null
+      ) {
+        const resolvedTargetIdx = barIndexByNumber.get(clashH.targetBar);
+        if (resolvedTargetIdx !== undefined) {
+          backSlot = voteBackBars.length;
+          backTargetIdx = resolvedTargetIdx;
+          backMax = clashH.max;
+          voteBackBars.push({
+            barIdx: idx,
+            barNumber: bar.number,
+            targetIdx: backTargetIdx,
+            targetBar: clashH.targetBar,
+            max: backMax,
+          });
+          backTargetBarIndices.add(backTargetIdx);
+        }
       }
     }
 
@@ -431,19 +529,21 @@ export function buildFlightModel(ir, compiledMap = undefined) {
   };
 }
 
-function maskToNames(mask, list) {
-  const out = [];
+function maskToNames(mask: bigint, list: ReadonlyArray<{ readonly name: string }>): string[] {
+  const out: string[] = [];
   for (let i = 0; i < list.length; i += 1) {
-    if ((mask & (1n << BigInt(i))) !== 0n) out.push(list[i].name);
+    const item = list[i];
+    if (item !== undefined && (mask & (1n << BigInt(i))) !== 0n) out.push(item.name);
   }
   return out;
 }
 
-function computeFreshCoveredZonesMask(freshMask, beaconCoversMasks) {
+function computeFreshCoveredZonesMask(freshMask: bigint, beaconCoversMasks: readonly bigint[]): bigint {
   let covered = 0n;
   for (let i = 0; i < beaconCoversMasks.length; i += 1) {
-    if ((freshMask & (1n << BigInt(i))) !== 0n) {
-      covered |= beaconCoversMasks[i];
+    const coverMask = beaconCoversMasks[i];
+    if (coverMask !== undefined && (freshMask & (1n << BigInt(i))) !== 0n) {
+      covered |= coverMask;
     }
   }
   return covered;
@@ -453,9 +553,9 @@ function computeFreshCoveredZonesMask(freshMask, beaconCoversMasks) {
  * Compute all static T5 airspace & concurrent dependency violations for a model.
  * Shared by both `proveFlight` and formal exporters (`exportTlaPlus`, `exportSmtLib2`).
  */
-export function evaluateAirspaceSafety(model, repoRoot = null) {
+export function evaluateAirspaceSafety(model: FlightModel, repoRoot: string | null = null): string[] {
   const { ir, compiledMap, zones, barSpecs } = model;
-  const violations = [...(model.destinationMapErrors ?? [])];
+  const violations: string[] = [...model.destinationMapErrors];
   if (!compiledMap) return [...new Set(violations)];
 
   const protectedZones = new Set([...model.restrictedZones, ...model.preserveZones]);
@@ -513,9 +613,11 @@ export function evaluateAirspaceSafety(model, repoRoot = null) {
   for (const bs of barSpecs) {
     if (bs.kind !== 'parallel' || bs.targets.length < 2) continue;
     for (let i = 0; i < bs.targets.length; i += 1) {
+      const l1 = bs.targets[i];
+      if (l1 === undefined) continue;
       for (let j = i + 1; j < bs.targets.length; j += 1) {
-        const l1 = bs.targets[i];
         const l2 = bs.targets[j];
+        if (l2 === undefined) continue;
         const lane1 = laneMap.get(l1);
         const lane2 = laneMap.get(l2);
         if (lane1 && lane2) {
@@ -552,20 +654,24 @@ export function evaluateAirspaceSafety(model, repoRoot = null) {
  * Exhaustive finite-state model checker proving 6 formal airworthiness theorems
  * (plus T0 map repo grounding when `repoRoot` is supplied).
  */
-export function proveFlight(ir, compiledMap = undefined, opts = {}) {
+export function proveFlight(
+  ir: FlightIr,
+  compiledMap?: CompiledMap | null,
+  opts: ProveFlightOptions = {}
+): FlightProof {
   const maxStates = opts.maxStates ?? 50_000;
   const strictMap = Boolean(opts.strictMap);
   const model = buildFlightModel(ir, compiledMap);
   const resolvedMap = model.compiledMap;
   const { barSpecs, voteBackBars, backTargets, zones, beacons } = model;
 
-  const theorems = [];
-  const counterexamples = [];
+  const theorems: ProofTheorem[] = [];
+  const counterexamples: ProofCounterexample[] = [];
 
   // ---------------------------------------------------------------------------
   // T0: Map Grounding against real repository files & imports (when map + repoRoot supplied)
   // ---------------------------------------------------------------------------
-  let mapGrounding = null;
+  let mapGrounding: MapGroundingResult | null = null;
   if (resolvedMap && opts.repoRoot) {
     mapGrounding = groundMapToRepo(resolvedMap, opts.repoRoot, { strict: strictMap });
     if (mapGrounding.ok) {
@@ -584,10 +690,13 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
       });
       counterexamples.push({
         theorem: 'T0_MAP_GROUNDING',
-        reason: mapGrounding.diagnostics[0].message,
-        trace: mapGrounding.undeclaredEdges.length > 0
-          ? mapGrounding.undeclaredEdges.map((e) => `${e.fromFile}:${e.line} (${e.fromZone}) imports ${e.toFile} (${e.toZone})`)
-          : mapGrounding.diagnostics.map((d) => d.message),
+        reason: mapGrounding.diagnostics[0]?.message ?? 'Map grounding failed',
+        trace:
+          mapGrounding.undeclaredEdges.length > 0
+            ? mapGrounding.undeclaredEdges.map(
+                (e) => `${e.fromFile}:${e.line} (${e.fromZone}) imports ${e.toFile} (${e.toZone})`
+              )
+            : mapGrounding.diagnostics.map((d) => d.message),
       });
     }
   }
@@ -603,14 +712,19 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
     for (const bs of barSpecs) {
       if (bs.kind !== 'parallel' || bs.targets.length < 2) continue;
       for (let i = 0; i < bs.targets.length; i += 1) {
+        const t1 = bs.targets[i];
+        const lane1 = t1 !== undefined ? laneMap.get(t1) : undefined;
+        if (!lane1) continue;
         for (let j = i + 1; j < bs.targets.length; j += 1) {
-          const lane1 = laneMap.get(bs.targets[i]);
-          const lane2 = laneMap.get(bs.targets[j]);
-          if (!lane1 || !lane2) continue;
+          const t2 = bs.targets[j];
+          const lane2 = t2 !== undefined ? laneMap.get(t2) : undefined;
+          if (!lane2) continue;
           for (const o1 of lane1.owns ?? []) {
             for (const o2 of lane2.owns ?? []) {
               if (globsMayOverlap(o1, o2)) {
-                airspaceViolations.push(`Bar ${bs.number} runs "${lane1.name}" (${o1}) concurrently with "${lane2.name}" (${o2}) with overlapping ownership`);
+                airspaceViolations.push(
+                  `Bar ${bs.number} runs "${lane1.name}" (${o1}) concurrently with "${lane2.name}" (${o2}) with overlapping ownership`
+                );
               }
             }
           }
@@ -623,14 +737,14 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
   // Exhaustive BFS state-space construction of the finite-state Kripke structure
   // ---------------------------------------------------------------------------
   const initBackCounts = voteBackBars.map(() => 0);
-  const initCkpts = backTargets.map(() => [0n, 0n]); // [coveredMask, freshMask] at each back target
+  const initCkpts: Checkpoint[] = backTargets.map(() => [0n, 0n] as const);
 
-  function makeStateKey(s) {
+  function makeStateKey(s: ModelState): string {
     const ck = s.ckpts.map(([c, f]) => `${c.toString(16)}:${f.toString(16)}`).join(';');
     return `${s.pc}|${s.backCounts.join(',')}|${s.coveredMask.toString(16)}|${s.freshMask.toString(16)}|${s.repoMutated ? 1 : 0}|${ck}`;
   }
 
-  const startState = {
+  const startState: ModelState = {
     pc: barSpecs.length > 0 ? 0 : (model.destination ? 'ABORTED' : 'LANDED'),
     backCounts: initBackCounts,
     coveredMask: 0n,
@@ -639,20 +753,21 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
     ckpts: initCkpts,
   };
 
-  const stateIdByKey = new Map();
-  const states = [];
-  const adj = []; // adj[id] = [{ to, label, costMicro, attempts }]
-  const parentEdge = [];
-  const queue = [];
+  const stateIdByKey = new Map<string, number>();
+  const states: ModelState[] = [];
+  const adj: TransitionEdge[][] = [];
+  const parentEdge: Array<ParentEdge | null> = [];
+  const queue: number[] = [];
 
-  function internState(s, fromId = -1, edgeLabel = null) {
+  function internState(s: ModelState, fromId = -1, edgeLabel: string | null = null): number {
     const key = makeStateKey(s);
-    if (stateIdByKey.has(key)) return stateIdByKey.get(key);
+    const existing = stateIdByKey.get(key);
+    if (existing !== undefined) return existing;
     const id = states.length;
     stateIdByKey.set(key, id);
     states.push(s);
     adj.push([]);
-    parentEdge.push(fromId >= 0 ? { fromId, label: edgeLabel } : null);
+    parentEdge.push(fromId >= 0 && edgeLabel !== null ? { fromId, label: edgeLabel } : null);
     queue.push(id);
     return id;
   }
@@ -662,13 +777,13 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
 
   const backTargetSlotByBarIdx = new Map(backTargets.map((bIdx, slot) => [bIdx, slot]));
 
-  function isTerminalPc(pc) {
+  function isTerminalPc(pc: ProgramCounter): pc is TerminalPc {
     return pc === 'LANDED' || pc === 'ABORTED' || pc === 'MANUAL_HANDOFF';
   }
 
   // For flights declaring a `destination`, only a cadence bar with `>> land(...)` can transition to LANDED;
   // falling off the end of sequence without `>> land` ends in ABORTED (nothing landed).
-  function nextPcAfter(idx, isLandingStep = false) {
+  function nextPcAfter(idx: number, isLandingStep = false): ProgramCounter {
     if (idx + 1 < barSpecs.length) return idx + 1;
     if (model.destination && !isLandingStep) return 'ABORTED';
     return 'LANDED';
@@ -678,23 +793,26 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
   while (qHead < queue.length) {
     const sid = queue[qHead];
     qHead += 1;
+    if (sid === undefined) break;
     if (states.length > maxStates) {
       stateLimitExceeded = true;
       break;
     }
 
     const s = states[sid];
-    if (isTerminalPc(s.pc)) continue;
+    if (!s || isTerminalPc(s.pc)) continue;
 
     const bs = barSpecs[s.pc];
-    const ckptsHere = s.ckpts.map(([c, f]) => [c, f]);
-    if (backTargetSlotByBarIdx.has(s.pc)) {
-      ckptsHere[backTargetSlotByBarIdx.get(s.pc)] = [s.coveredMask, s.freshMask];
+    if (!bs) continue;
+    const ckptsHere: Checkpoint[] = s.ckpts.map(([c, f]) => [c, f] as const);
+    const ckptSlot = backTargetSlotByBarIdx.get(s.pc);
+    if (ckptSlot !== undefined) {
+      ckptsHere[ckptSlot] = [s.coveredMask, s.freshMask];
     }
 
-    const addEdge = (nextState, label, costMicro = 0, attempts = 0) => {
+    const addEdge = (nextState: ModelState, label: string, costMicro = 0, attempts = 0): void => {
       const to = internState(nextState, sid, label);
-      adj[sid].push({ to, label, costMicro, attempts });
+      adj[sid]?.push({ to, label, costMicro, attempts });
     };
 
     if (bs.kind === 'freeze' || bs.kind === 'parallel') {
@@ -754,17 +872,20 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
             repoMutated: s.repoMutated,
             ckpts: ckptsHere,
           },
-          `bar ${bs.number} [vote] ${bs.targets[0]} -> PASS [${sub.channels.join(', ')}]`,
+          `bar ${bs.number} [vote] ${bs.targets[0] ?? ''} -> PASS [${sub.channels.join(', ')}]`,
           0,
           0
         );
       }
 
-      if (bs.backSlot >= 0 && s.backCounts[bs.backSlot] < bs.backMax) {
+      const curBackCount = bs.backSlot >= 0 ? (s.backCounts[bs.backSlot] ?? 0) : 0;
+      if (bs.backSlot >= 0 && curBackCount < bs.backMax) {
         const nextBacks = [...s.backCounts];
-        nextBacks[bs.backSlot] += 1;
+        nextBacks[bs.backSlot] = curBackCount + 1;
         const tSlot = backTargetSlotByBarIdx.get(bs.backTargetIdx);
-        const [restoredCovered, restoredFresh] = ckptsHere[tSlot] ?? [0n, 0n];
+        const restored = tSlot !== undefined ? ckptsHere[tSlot] : undefined;
+        const [restoredCovered, restoredFresh] = restored ?? [0n, 0n];
+        const targetBarNum = barSpecs[bs.backTargetIdx]?.number ?? bs.backTargetIdx;
         addEdge(
           {
             pc: bs.backTargetIdx,
@@ -774,12 +895,12 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
             repoMutated: s.repoMutated,
             ckpts: ckptsHere,
           },
-          `bar ${bs.number} [vote] ${bs.targets[0]} -> CLASH back bar ${barSpecs[bs.backTargetIdx].number} (${nextBacks[bs.backSlot]}/${bs.backMax})`,
+          `bar ${bs.number} [vote] ${bs.targets[0] ?? ''} -> CLASH back bar ${targetBarNum} (${nextBacks[bs.backSlot]}/${bs.backMax})`,
           0,
           0
         );
       } else {
-        const term = bs.clashAction === 'manual' ? 'MANUAL_HANDOFF' : 'ABORTED';
+        const term: TerminalPc = bs.clashAction === 'manual' ? 'MANUAL_HANDOFF' : 'ABORTED';
         addEdge(
           {
             pc: term,
@@ -789,7 +910,7 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
             repoMutated: s.repoMutated,
             ckpts: ckptsHere,
           },
-          `bar ${bs.number} [vote] ${bs.targets[0]} -> CLASH ${term}`,
+          `bar ${bs.number} [vote] ${bs.targets[0] ?? ''} -> CLASH ${term}`,
           0,
           0
         );
@@ -826,12 +947,14 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
     }
   }
 
-  function reconstructTrace(targetSid) {
-    const steps = [];
+  function reconstructTrace(targetSid: number): string[] {
+    const steps: string[] = [];
     let cur = targetSid;
-    while (cur >= 0 && parentEdge[cur]) {
-      steps.push(parentEdge[cur].label);
-      cur = parentEdge[cur].fromId;
+    while (cur >= 0) {
+      const pe = parentEdge[cur];
+      if (!pe) break;
+      steps.push(pe.label);
+      cur = pe.fromId;
     }
     return steps.reverse();
   }
@@ -840,37 +963,39 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
   // T1: Termination (3-color DFS cycle detection + exact worst-case step/cost DP)
   // ---------------------------------------------------------------------------
   let hasCycle = false;
-  let cycleTrace = [];
+  let cycleTrace: string[] = [];
   const color = new Uint8Array(states.length);
   const dpSteps = new Int32Array(states.length);
   const dpAttempts = new Int32Array(states.length);
   const dpCostMicro = new Float64Array(states.length);
-  const bestCostNext = new Array(states.length).fill(null);
+  const bestCostNext: Array<TransitionEdge | null> = new Array<TransitionEdge | null>(states.length).fill(null);
 
-  function dfs(u, pathStack) {
+  function dfs(u: number, pathStack: string[]): void {
     color[u] = 1;
     let maxSt = 0;
     let maxAtt = 0;
     let maxCost = 0;
-    let bestEdge = null;
+    let bestEdge: TransitionEdge | null = null;
+    const stateU = states[u];
 
-    for (const edge of adj[u]) {
-      if (color[edge.to] === 1) {
+    for (const edge of adj[u] ?? []) {
+      const c = color[edge.to] ?? 0;
+      if (c === 1) {
         hasCycle = true;
         cycleTrace = [...pathStack, edge.label];
         continue;
       }
-      if (color[edge.to] === 0) {
+      if (c === 0) {
         pathStack.push(edge.label);
         dfs(edge.to, pathStack);
         pathStack.pop();
       }
-      const candSt = 1 + dpSteps[edge.to];
-      const candAtt = edge.attempts + dpAttempts[edge.to];
-      const candCost = edge.costMicro + dpCostMicro[edge.to];
+      const candSt = 1 + (dpSteps[edge.to] ?? 0);
+      const candAtt = edge.attempts + (dpAttempts[edge.to] ?? 0);
+      const candCost = edge.costMicro + (dpCostMicro[edge.to] ?? 0);
       if (candSt > maxSt) maxSt = candSt;
       if (candAtt > maxAtt) maxAtt = candAtt;
-      if (candCost > maxCost || (candCost === maxCost && bestEdge === null && !isTerminalPc(states[u].pc))) {
+      if (candCost > maxCost || (candCost === maxCost && bestEdge === null && stateU !== undefined && !isTerminalPc(stateU.pc))) {
         maxCost = candCost;
         bestEdge = edge;
       }
@@ -887,18 +1012,19 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
     dfs(startId, []);
   }
 
-  const maxSteps = stateLimitExceeded ? null : dpSteps[startId];
-  const maxLaneAttempts = stateLimitExceeded ? null : dpAttempts[startId];
-  const worstCaseCostMicro = stateLimitExceeded ? null : Math.round(dpCostMicro[startId]);
+  const maxSteps = stateLimitExceeded ? null : (dpSteps[startId] ?? 0);
+  const maxLaneAttempts = stateLimitExceeded ? null : (dpAttempts[startId] ?? 0);
+  const worstCaseCostMicro = stateLimitExceeded ? null : Math.round(dpCostMicro[startId] ?? 0);
   const worstCaseCostUsd = worstCaseCostMicro === null ? null : microToUsd(worstCaseCostMicro);
 
-  function reconstructWorstCostTrace() {
-    const out = [];
+  function reconstructWorstCostTrace(): string[] {
+    const out: string[] = [];
     let cur = startId;
-    const seen = new Set();
-    while (cur >= 0 && !seen.has(cur) && bestCostNext[cur]) {
-      seen.add(cur);
+    const seen = new Set<number>();
+    while (cur >= 0 && !seen.has(cur)) {
       const e = bestCostNext[cur];
+      if (!e) break;
+      seen.add(cur);
       out.push(e.costMicro > 0 ? `${e.label} (+$${microToUsd(e.costMicro)} worst-case)` : e.label);
       cur = e.to;
     }
@@ -940,7 +1066,7 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
     ),
   ];
 
-  if (stateLimitExceeded) {
+  if (stateLimitExceeded || worstCaseCostMicro === null || worstCaseCostUsd === null) {
     theorems.push({
       id: 'T2_WORST_CASE_BUDGET',
       formula: 'AG (accumulated_cost <= envelope.budget)',
@@ -1004,6 +1130,7 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
 
   for (let sid = 0; sid < states.length; sid += 1) {
     const s = states[sid];
+    if (!s) continue;
     if (s.pc === 'LANDED') {
       if (firstLandSid < 0) firstLandSid = sid;
       if (unverifiedLandSid < 0) {
@@ -1030,7 +1157,7 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
       if (dirtyAbortSid < 0 && s.repoMutated) dirtyAbortSid = sid;
     } else {
       if (dirtyAbortSid < 0 && s.repoMutated) dirtyAbortSid = sid;
-      if (deadlockSid < 0 && adj[sid].length === 0) deadlockSid = sid;
+      if (deadlockSid < 0 && (adj[sid]?.length ?? 0) === 0) deadlockSid = sid;
     }
   }
 
@@ -1052,7 +1179,7 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
     });
     counterexamples.push({
       theorem: 'T3_NO_UNVERIFIED_LANDING',
-      reason: model.destinationT3Errors[0],
+      reason: model.destinationT3Errors[0] ?? reason,
       trace: model.destinationT3Errors,
     });
   } else if (unverifiedLandSid >= 0) {
@@ -1094,11 +1221,12 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
     });
     counterexamples.push({
       theorem: 'T4_DESTINATION_COVERAGE',
-      reason: model.destinationT4Errors[0],
+      reason: model.destinationT4Errors[0] ?? reason,
       trace: model.destinationT4Errors,
     });
   } else if (uncoveredLandSid >= 0) {
-    const missingMask = model.reachMask & ~states[uncoveredLandSid].coveredMask;
+    const uncovState = states[uncoveredLandSid];
+    const missingMask = model.reachMask & ~(uncovState?.coveredMask ?? 0n);
     const missingZones = maskToNames(missingMask, zones);
     const reason = `Flight reaches LANDED without covering destination.reach zone(s): [${missingZones.join(', ')}]`;
     theorems.push({
@@ -1117,9 +1245,10 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
       id: 'T4_DESTINATION_COVERAGE',
       formula: 'AG (LANDED -> destination_reach_covered)',
       status: 'PROVEN',
-      evidence: model.reachZones.length > 0
-        ? `Every reachable LANDED state covers all destination.reach zone(s): [${model.reachZones.join(', ')}]`
-        : 'No map destination.reach zones declared (vacuously satisfied)',
+      evidence:
+        model.reachZones.length > 0
+          ? `Every reachable LANDED state covers all destination.reach zone(s): [${model.reachZones.join(', ')}]`
+          : 'No map destination.reach zones declared (vacuously satisfied)',
     });
   }
 
@@ -1142,7 +1271,7 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
     });
     counterexamples.push({
       theorem: 'T5_AIRSPACE_AND_DEPENDENCY_SAFETY',
-      reason: reasons[0],
+      reason: reasons[0] ?? 'Airspace safety violation',
       trace: dirtyAbortSid >= 0 ? reconstructTrace(dirtyAbortSid) : reasons,
     });
   } else {
@@ -1150,7 +1279,8 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
       id: 'T5_AIRSPACE_AND_DEPENDENCY_SAFETY',
       formula: 'AG (no_protected_touch & no_uncharted_owns & no_dep_race & (!LANDED -> repo_unmutated))',
       status: 'PROVEN',
-      evidence: 'Zero restricted/preserve touches, zero uncharted owns, zero concurrent ownership/dependency races, and zero repo mutation on non-LANDED paths',
+      evidence:
+        'Zero restricted/preserve touches, zero uncharted owns, zero concurrent ownership/dependency races, and zero repo mutation on non-LANDED paths',
     });
   }
 
@@ -1190,9 +1320,9 @@ export function proveFlight(ir, compiledMap = undefined, opts = {}) {
 
   const anyRefuted = theorems.some((t) => t.status === 'REFUTED');
   const anyInconclusive = theorems.some((t) => t.status === 'INCONCLUSIVE');
-  const status = anyRefuted ? 'REFUTED' : anyInconclusive ? 'INCONCLUSIVE' : 'PROVEN';
+  const status: ProofStatus = anyRefuted ? 'REFUTED' : anyInconclusive ? 'INCONCLUSIVE' : 'PROVEN';
 
-  const core = {
+  const core: FlightProofCore = {
     schemaVersion: 'flight-proof/v1',
     flight: ir.name,
     irHash: computePreProofIrHashForProof(ir),

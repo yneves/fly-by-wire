@@ -1,17 +1,33 @@
-export function renderTrace(events) {
-  if (!Array.isArray(events) || events.length === 0) {
+import type { FlightEvent, FlightEventByType } from './types.ts';
+
+function assertNever(value: never): never {
+  throw new Error(`Unhandled flight event: ${JSON.stringify(value)}`);
+}
+
+function isReadonlyArray(value: unknown): value is readonly unknown[] {
+  return Array.isArray(value);
+}
+
+export function renderTrace(events: readonly FlightEvent[]): string {
+  if (!isReadonlyArray(events) || events.length === 0) {
     return '(empty flight log)';
   }
-  const pre = events.find((e) => e.type === 'PREFLIGHT');
-  const lines = [];
-  lines.push(`FLIGHT ${pre?.flight ?? 'unknown'}  ir=${String(pre?.irHash ?? '').slice(0, 12)}  tension<=${pre?.tension ?? '?'}  measure<=${pre?.measureLoc ?? '?'}loc`);
+  const pre = events.find((e): e is FlightEventByType<'PREFLIGHT'> => e.type === 'PREFLIGHT');
+  const lines: string[] = [];
+  lines.push(
+    `FLIGHT ${pre?.flight ?? 'unknown'}  ir=${String(pre?.irHash ?? '').slice(0, 12)}  tension<=${pre?.tension ?? '?'}  measure<=${pre?.measureLoc ?? '?'}loc`
+  );
   lines.push('------------------------------------------------------------------------');
 
   for (const e of events) {
     const seq = String(e.seq ?? 0).padStart(3, '0');
     switch (e.type) {
+      case 'PREFLIGHT':
+        break;
       case 'BAR_START':
-        lines.push(`${seq}  | BAR ${e.bar} [${e.kind}]${e.targets?.length ? ` ${e.targets.join(' || ')}` : ''}${e.pulse ? ` under ${e.pulse}` : ''}`);
+        lines.push(
+          `${seq}  | BAR ${e.bar} [${e.kind}]${e.targets.length ? ` ${e.targets.join(' || ')}` : ''}${e.pulse ? ` under ${e.pulse}` : ''}`
+        );
         break;
       case 'LANE_START':
         lines.push(`${seq}  |   > lane ${e.lane} (attempt ${e.attempt}, tension ${e.tension}/${e.maxTension})`);
@@ -41,7 +57,9 @@ export function renderTrace(events) {
         lines.push(`${seq}  |   < lane ${e.lane}: ${e.status}${e.loc !== undefined ? ` (${e.loc} LOC)` : ''}`);
         break;
       case 'VOTE_CHANNEL':
-        lines.push(`${seq}  |   v vote[${e.channel}] (${e.kind}): ${e.ok ? 'PASS' : 'FAIL'}${e.durationMs !== undefined ? ` (${e.durationMs}ms)` : ''}`);
+        lines.push(
+          `${seq}  |   v vote[${e.channel}] (${e.kind}): ${e.ok ? 'PASS' : 'FAIL'}${e.durationMs !== undefined ? ` (${e.durationMs}ms)` : ''}`
+        );
         break;
       case 'VOTE_CLASH':
         lines.push(`${seq}  |   ! VOTE_CLASH on ${e.vote}: -> ${e.action}`);
@@ -66,10 +84,12 @@ export function renderTrace(events) {
         break;
       case 'COMPLETE':
         lines.push('------------------------------------------------------------------------');
-        lines.push(`${seq}  || ${e.status}  merged=${e.mergedCount ?? 0}  maxTension=${e.maxTensionObserved ?? 0}  flutters=${e.flutters ?? 0}  shocks=${e.shocks ?? 0}  clashes=${e.clashes ?? 0}`);
+        lines.push(
+          `${seq}  || ${e.status}  merged=${e.mergedCount ?? 0}  maxTension=${e.maxTensionObserved ?? 0}  flutters=${e.flutters ?? 0}  shocks=${e.shocks ?? 0}  clashes=${e.clashes ?? 0}`
+        );
         break;
       default:
-        break;
+        assertNever(e);
     }
   }
   return lines.join('\n');

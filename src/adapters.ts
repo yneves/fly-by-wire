@@ -1,6 +1,7 @@
-import { runCleanCommand } from './sandbox.mjs';
+import { runCleanCommand } from './sandbox.ts';
+import type { ExecutionAdapter, HumanAdapter } from './types.ts';
 
-export function createDryRunAdapter() {
+export function createDryRunAdapter(): ExecutionAdapter {
   return {
     name: 'dry-run',
     async runLane({ lane }) {
@@ -33,7 +34,7 @@ export function createDryRunAdapter() {
   };
 }
 
-export function createShellAdapter() {
+export function createShellAdapter(): ExecutionAdapter {
   return {
     name: 'shell',
     async runLane({ lane, worktree, attempt, feedback, stage, maxLoc }) {
@@ -84,7 +85,7 @@ export function createShellAdapter() {
   };
 }
 
-export function createHumanAdapter() {
+export function createHumanAdapter(): HumanAdapter {
   return {
     name: 'human',
     async handoff({ reason, bar, lane }) {

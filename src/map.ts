@@ -1,30 +1,119 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { makeDiagnostic } from './errors.mjs';
-import { globsMayOverlap, isEmptyOrDotPath, isUnsafeRepoPath, listRepoFiles, matchGlob, normalizePosix } from './globs.mjs';
+import { makeDiagnostic } from './errors.ts';
+import { globsMayOverlap, isEmptyOrDotPath, isUnsafeRepoPath, listRepoFiles, matchGlob, normalizePosix } from './globs.ts';
+import type {
+  CheckMapResult,
+  CompiledMap,
+  CompiledMapBeacon,
+  CompiledMapCore,
+  CompiledMapZone,
+  Diagnostic,
+  GroundMapOptions,
+  MapGroundingResult,
+  ObservedZoneEdge,
+  RelativeImport,
+  SourceLoc,
+  VerifyCompiledMapResult,
+  ZoneTier,
+} from './types.ts';
 
-const VALID_TIERS = new Set(['docs', 'internal', 'contract', 'security']);
+const VALID_TIERS = new Set<string>(['docs', 'internal', 'contract', 'security']);
 const SAFE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 const CODE_FILE_RE = /\.(?:m?js|cjs|tsx?|jsx?|mts|cts)$/i;
 
-function stableStringify(obj) {
+type JsTokenType =
+  | 'NUMBER'
+  | 'STRING'
+  | 'TEMPLATE'
+  | 'REGEX'
+  | 'POSTFIX_BANG'
+  | 'IDENT'
+  | 'PUNCT'
+  | 'TEMPLATE_OPEN'
+  | 'TEMPLATE_CLOSE';
+
+interface JsToken {
+  readonly type: JsTokenType;
+  readonly value: string;
+  readonly line: number;
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function isZoneTier(v: unknown): v is ZoneTier {
+  return typeof v === 'string' && VALID_TIERS.has(v);
+}
+
+function asSourceLoc(v: unknown): SourceLoc | null {
+  if (!isRecord(v)) return null;
+  const file = v['file'];
+  const line = v['line'];
+  const col = v['col'];
+  if ((file === null || typeof file === 'string') && typeof line === 'number' && typeof col === 'number') {
+    return { file, line, col };
+  }
+  return null;
+}
+
+function stableStringify(obj: unknown): string {
   if (obj === null || typeof obj !== 'object') return JSON.stringify(obj);
-  if (Array.isArray(obj)) return `[${obj.map((v) => (v === undefined ? 'null' : stableStringify(v))).join(',')}]`;
-  const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort();
+  if (Array.isArray(obj)) {
+    return `[${obj.map((v) => (v === undefined ? 'null' : stableStringify(v))).join(',')}]`;
+  }
+  if (!isRecord(obj)) return JSON.stringify(obj);
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
   return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(',')}}`;
 }
 
-export function computeMapHash(compiledMap) {
-  const { mapHash: _ignored, ...core } = compiledMap;
+export function computeMapHash(compiledMap: CompiledMapCore | CompiledMap): string {
+  const core: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(compiledMap)) {
+    if (k !== 'mapHash') core[k] = v;
+  }
   return crypto.createHash('sha256').update(stableStringify(core)).digest('hex');
 }
 
-const REGEX_PREV_KEYWORDS = new Set([
-  'return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete', 'new', 'await', 'yield', 'else', 'do',
+const REGEX_PREV_KEYWORDS = new Set<string>([
+  'return',
+  'case',
+  'throw',
+  'in',
+  'of',
+  'typeof',
+  'void',
+  'delete',
+  'new',
+  'await',
+  'yield',
+  'else',
+  'do',
 ]);
-const REGEX_PREV_PUNCTS = new Set([
-  '(', '[', '{', ',', ';', ':', '=', '!', '&', '|', '?', '+', '-', '*', '%', '^', '~', '>', '=>',
+const REGEX_PREV_PUNCTS = new Set<string>([
+  '(',
+  '[',
+  '{',
+  ',',
+  ';',
+  ':',
+  '=',
+  '!',
+  '&',
+  '|',
+  '?',
+  '+',
+  '-',
+  '*',
+  '%',
+  '^',
+  '~',
+  '>',
+  '=>',
 ]);
 
 /**
@@ -32,15 +121,21 @@ const REGEX_PREV_PUNCTS = new Set([
  * isolating string/template/regex literals so comment/string contents never
  * produce false imports and multi-line imports/exports are captured accurately.
  */
-function tokenizeJsForImports(src) {
-  const tokens = [];
+function tokenizeJsForImports(src: string): JsToken[] {
+  const tokens: JsToken[] = [];
   let i = 0;
   let line = 1;
 
-  const prevEndsExpression = () => {
-    if (tokens.length === 0) return false;
-    const prev = tokens[tokens.length - 1];
-    if (prev.type === 'NUMBER' || prev.type === 'STRING' || prev.type === 'TEMPLATE' || prev.type === 'REGEX' || prev.type === 'POSTFIX_BANG') {
+  const prevEndsExpression = (): boolean => {
+    const prev = tokens.at(-1);
+    if (!prev) return false;
+    if (
+      prev.type === 'NUMBER' ||
+      prev.type === 'STRING' ||
+      prev.type === 'TEMPLATE' ||
+      prev.type === 'REGEX' ||
+      prev.type === 'POSTFIX_BANG'
+    ) {
       return true;
     }
     if (prev.type === 'IDENT') return !REGEX_PREV_KEYWORDS.has(prev.value);
@@ -48,19 +143,20 @@ function tokenizeJsForImports(src) {
     return false;
   };
 
-  const prevCanPrecedeRegex = () => {
-    if (tokens.length === 0) return true;
-    const prev = tokens[tokens.length - 1];
+  const prevCanPrecedeRegex = (): boolean => {
+    const prev = tokens.at(-1);
+    if (!prev) return true;
     if (prev.type === 'PUNCT') return REGEX_PREV_PUNCTS.has(prev.value);
     if (prev.type === 'IDENT') return REGEX_PREV_KEYWORDS.has(prev.value);
     if (prev.type === 'TEMPLATE_OPEN') return true;
     return false;
   };
 
-  function scanTokens(stopAtClosingBrace = false) {
+  function scanTokens(stopAtClosingBrace = false): void {
     let braceDepth = 0;
     while (i < src.length) {
       const ch = src[i];
+      if (ch === undefined) break;
       const next = src[i + 1];
 
       if (ch === '\n') {
@@ -116,19 +212,24 @@ function tokenizeJsForImports(src) {
         i += 1;
         let inClass = false;
         while (i < src.length && src[i] !== '\n') {
-          if (src[i] === '\\') {
+          const cur = src[i];
+          if (cur === '\\') {
             if (src[i + 1] === '\n') break;
             i += 2;
             continue;
           }
-          if (src[i] === '[') inClass = true;
-          else if (src[i] === ']') inClass = false;
-          else if (!inClass && src[i] === '/' && (src[i + 1] === '/' || src[i + 1] === '*')) {
+          if (cur === '[') inClass = true;
+          else if (cur === ']') inClass = false;
+          else if (!inClass && cur === '/' && (src[i + 1] === '/' || src[i + 1] === '*')) {
             // Stop without consuming `/` so real `//` or `/*` comment delimiters stay intact
             break;
-          } else if (src[i] === '/' && !inClass) {
+          } else if (cur === '/' && !inClass) {
             i += 1;
-            while (i < src.length && /[a-z]/i.test(src[i])) i += 1;
+            while (i < src.length) {
+              const flagCh = src[i];
+              if (flagCh === undefined || !/[a-z]/i.test(flagCh)) break;
+              i += 1;
+            }
             break;
           }
           i += 1;
@@ -146,14 +247,19 @@ function tokenizeJsForImports(src) {
         let closed = false;
         while (i < src.length) {
           const c = src[i];
-          if (c === '\n') {
+          if (c === undefined || c === '\n') {
             // Unescaped newline ends malformed/JSX-apostrophe string safely without swallowing next line
             break;
           }
           if (c === '\\') {
             if (src[i + 1] === '\n') line += 1;
-            else if (src[i + 1] === '\r' && src[i + 2] === '\n') { line += 1; i += 3; continue; }
-            else val += src[i + 1] ?? '';
+            else if (src[i + 1] === '\r' && src[i + 2] === '\n') {
+              line += 1;
+              i += 3;
+              continue;
+            } else {
+              val += src[i + 1] ?? '';
+            }
             i += 2;
             continue;
           }
@@ -179,10 +285,16 @@ function tokenizeJsForImports(src) {
         let hasExpr = false;
         while (i < src.length) {
           const c = src[i];
+          if (c === undefined) break;
           if (c === '\\') {
             if (src[i + 1] === '\n') line += 1;
-            else if (src[i + 1] === '\r' && src[i + 2] === '\n') { line += 1; i += 3; continue; }
-            else val += src[i + 1] ?? '';
+            else if (src[i + 1] === '\r' && src[i + 2] === '\n') {
+              line += 1;
+              i += 3;
+              continue;
+            } else {
+              val += src[i + 1] ?? '';
+            }
             i += 2;
             continue;
           }
@@ -209,7 +321,11 @@ function tokenizeJsForImports(src) {
       if (/\d/.test(ch)) {
         const startLine = line;
         let end = i + 1;
-        while (end < src.length && /[0-9a-zA-Z_.]/.test(src[end])) end += 1;
+        while (end < src.length) {
+          const numCh = src[end];
+          if (numCh === undefined || !/[0-9a-zA-Z_.]/.test(numCh)) break;
+          end += 1;
+        }
         tokens.push({ type: 'NUMBER', value: src.slice(i, end), line: startLine });
         i = end;
         continue;
@@ -219,7 +335,11 @@ function tokenizeJsForImports(src) {
       if (/[A-Za-z_$]/.test(ch)) {
         const startLine = line;
         let end = i + 1;
-        while (end < src.length && /[A-Za-z0-9_$]/.test(src[end])) end += 1;
+        while (end < src.length) {
+          const idCh = src[end];
+          if (idCh === undefined || !/[A-Za-z0-9_$]/.test(idCh)) break;
+          end += 1;
+        }
         tokens.push({ type: 'IDENT', value: src.slice(i, end), line: startLine });
         i = end;
         continue;
@@ -259,21 +379,19 @@ function tokenizeJsForImports(src) {
  * multi-line statements (including inside `${...}`, TSX/JSX, `import x = require(...)`,
  * `.`/`..` directory specs, and `from`-named bindings) with 1-indexed line numbers.
  */
-export function extractRelativeImports(source) {
+export function extractRelativeImports(source: string): RelativeImport[] {
   const tokens = tokenizeJsForImports(source);
-  const results = [];
-  const pushIfRel = (spec, line) => {
-    if (
-      typeof spec === 'string' &&
-      (spec === '.' || spec === '..' || spec.startsWith('./') || spec.startsWith('../'))
-    ) {
+  const results: RelativeImport[] = [];
+  const pushIfRel = (spec: string, line: number): void => {
+    if (spec === '.' || spec === '..' || spec.startsWith('./') || spec.startsWith('../')) {
       results.push({ spec, line });
     }
   };
 
   for (let idx = 0; idx < tokens.length; idx += 1) {
     const t = tokens[idx];
-    const prev = idx > 0 ? tokens[idx - 1] : null;
+    if (!t) continue;
+    const prev = idx > 0 ? tokens[idx - 1] : undefined;
     const isMember = prev?.type === 'PUNCT' && prev.value === '.';
     if (t.type !== 'IDENT' || isMember) continue;
 
@@ -306,14 +424,18 @@ export function extractRelativeImports(source) {
       let braceDepth = 0;
       for (let j = idx + 1; j < tokens.length; j += 1) {
         const tj = tokens[j];
+        if (!tj) break;
         if (tj.type === 'PUNCT' && tj.value === '{') braceDepth += 1;
         else if (tj.type === 'PUNCT' && tj.value === '}') braceDepth = Math.max(0, braceDepth - 1);
         else if (braceDepth === 0 && tj.type === 'PUNCT' && (tj.value === ';' || tj.value === '=')) break;
         else if (braceDepth === 0 && tj.type === 'IDENT' && (tj.value === 'import' || tj.value === 'export')) break;
-        else if (braceDepth === 0 && tj.type === 'IDENT' && tj.value === 'from' && tokens[j + 1]?.type === 'STRING') {
-          pushIfRel(tokens[j + 1].value, tokens[j + 1].line);
-          idx = j + 1;
-          break;
+        else if (braceDepth === 0 && tj.type === 'IDENT' && tj.value === 'from') {
+          const specTok = tokens[j + 1];
+          if (specTok?.type === 'STRING') {
+            pushIfRel(specTok.value, specTok.line);
+            idx = j + 1;
+            break;
+          }
         }
       }
       continue;
@@ -322,30 +444,37 @@ export function extractRelativeImports(source) {
     // export { ... } from './...' | export * [as ns] from './...' | export type { ... } from './...'
     if (t.value === 'export') {
       let j = idx + 1;
-      if (tokens[j]?.type === 'IDENT' && tokens[j].value === 'type') j += 1;
+      const maybeType = tokens[j];
+      if (maybeType?.type === 'IDENT' && maybeType.value === 'type') j += 1;
       const first = tokens[j];
       if (!first) continue;
       if (first.type === 'PUNCT' && (first.value === '{' || first.value === '*')) {
         let braceDepth = 0;
         for (let k = j; k < tokens.length; k += 1) {
           const tk = tokens[k];
+          if (!tk) break;
           if (tk.type === 'PUNCT' && tk.value === '{') braceDepth += 1;
           else if (tk.type === 'PUNCT' && tk.value === '}') braceDepth = Math.max(0, braceDepth - 1);
           else if (braceDepth === 0 && tk.type === 'PUNCT' && tk.value === ';') break;
           else if (braceDepth === 0 && tk.type === 'IDENT' && (tk.value === 'import' || tk.value === 'export')) break;
-          else if (braceDepth === 0 && tk.type === 'IDENT' && tk.value === 'from' && tokens[k + 1]?.type === 'STRING') {
-            pushIfRel(tokens[k + 1].value, tokens[k + 1].line);
-            idx = k + 1;
-            break;
+          else if (braceDepth === 0 && tk.type === 'IDENT' && tk.value === 'from') {
+            const specTok = tokens[k + 1];
+            if (specTok?.type === 'STRING') {
+              pushIfRel(specTok.value, specTok.line);
+              idx = k + 1;
+              break;
+            }
           }
           // Stop if export { a, b } without `from <STRING>` hits next token after closing brace
+          const prevTok = tokens[k - 1];
+          const nextTok = tokens[k + 1];
           if (
             braceDepth === 0 &&
             k > j &&
             first.value === '{' &&
-            tokens[k - 1]?.type === 'PUNCT' &&
-            tokens[k - 1]?.value === '}' &&
-            !(tk.type === 'IDENT' && tk.value === 'from' && tokens[k + 1]?.type === 'STRING')
+            prevTok?.type === 'PUNCT' &&
+            prevTok.value === '}' &&
+            !(tk.type === 'IDENT' && tk.value === 'from' && nextTok?.type === 'STRING')
           ) {
             break;
           }
@@ -357,12 +486,12 @@ export function extractRelativeImports(source) {
   return results;
 }
 
-function resolveRelativeImport(fromFile, spec, repoFileSet) {
+function resolveRelativeImport(fromFile: string, spec: string, repoFileSet: ReadonlySet<string>): string | null {
   const baseDir = path.posix.dirname(fromFile);
   const joined = path.posix.normalize(baseDir === '.' ? spec : `${baseDir}/${spec}`);
   if (joined === '..' || joined.startsWith('../') || joined.startsWith('/')) return null;
 
-  const candidates = joined === '.' ? [] : [joined];
+  const candidates: string[] = joined === '.' ? [] : [joined];
   const exts = ['.mjs', '.js', '.cjs', '.ts', '.tsx', '.jsx', '.mts', '.cts'];
   if (joined !== '.') {
     for (const ext of exts) candidates.push(`${joined}${ext}`);
@@ -391,72 +520,102 @@ function resolveRelativeImport(fromFile, spec, repoFileSet) {
   return null;
 }
 
+interface NormalizedZoneInternal extends CompiledMapZone {
+  readonly loc: SourceLoc | null;
+}
+
 /**
- * Statically validate a parsed `map` AST and compute its dependency DAG closures.
+ * Statically validate a parsed `map` AST (or untrusted deserialized map payload)
+ * and compute its dependency DAG closures.
  */
-export function checkMap(mapAst) {
-  const diagnostics = [];
-  const zoneMap = new Map();
-  const beaconMap = new Map();
+export function checkMap(mapAst: unknown): CheckMapResult {
+  const diagnostics: Diagnostic[] = [];
+  const zoneMap = new Map<string, NormalizedZoneInternal>();
+  const beaconMap = new Map<string, CompiledMapBeacon>();
 
-  if (!mapAst || mapAst.kind !== 'map' || typeof mapAst.name !== 'string' || !SAFE_IDENT_RE.test(mapAst.name) || !Array.isArray(mapAst.zones)) {
-    diagnostics.push(makeDiagnostic('E_SYNTAX', 'Expected a valid map declaration', mapAst?.loc ?? null));
+  const rootLoc = isRecord(mapAst) ? asSourceLoc(mapAst['loc']) : null;
+  if (
+    !isRecord(mapAst) ||
+    mapAst['kind'] !== 'map' ||
+    typeof mapAst['name'] !== 'string' ||
+    !SAFE_IDENT_RE.test(mapAst['name']) ||
+    !Array.isArray(mapAst['zones'])
+  ) {
+    diagnostics.push(makeDiagnostic('E_SYNTAX', 'Expected a valid map declaration', rootLoc));
     return { ok: false, diagnostics, compiledMap: null };
   }
-  if (mapAst.beacons !== undefined && !Array.isArray(mapAst.beacons)) {
-    diagnostics.push(makeDiagnostic('E_SYNTAX', `Map "${mapAst.name}" beacons must be an array`, mapAst.loc));
+  const mapName = mapAst['name'];
+  const rawZones = mapAst['zones'];
+  const rawBeacons = mapAst['beacons'];
+
+  if (rawBeacons !== undefined && !Array.isArray(rawBeacons)) {
+    diagnostics.push(makeDiagnostic('E_SYNTAX', `Map "${mapName}" beacons must be an array`, rootLoc));
     return { ok: false, diagnostics, compiledMap: null };
   }
 
-  if (mapAst.zones.length === 0) {
-    diagnostics.push(makeDiagnostic('E_SYNTAX', `Map "${mapAst.name}" must declare at least 1 zone`, mapAst.loc));
+  if (rawZones.length === 0) {
+    diagnostics.push(makeDiagnostic('E_SYNTAX', `Map "${mapName}" must declare at least 1 zone`, rootLoc));
   }
 
-  const normalizedZones = [];
-  for (const z of mapAst.zones) {
-    if (!z || typeof z !== 'object' || typeof z.name !== 'string' || !SAFE_IDENT_RE.test(z.name)) {
-      diagnostics.push(makeDiagnostic('E_SYNTAX', `Map "${mapAst.name}" contains a malformed zone entry`, mapAst.loc));
+  const normalizedZones: NormalizedZoneInternal[] = [];
+  for (const z of rawZones) {
+    if (!isRecord(z) || typeof z['name'] !== 'string' || !SAFE_IDENT_RE.test(z['name'])) {
+      diagnostics.push(makeDiagnostic('E_SYNTAX', `Map "${mapName}" contains a malformed zone entry`, rootLoc));
       continue;
     }
-    if (!Array.isArray(z.globs) || !z.globs.every((g) => typeof g === 'string')) {
-      diagnostics.push(makeDiagnostic('E_SYNTAX', `Zone "${z.name}" globs must be an array of strings`, z.loc ?? mapAst.loc));
+    const zName = z['name'];
+    const zLoc = asSourceLoc(z['loc']) ?? rootLoc;
+    const zGlobs = z['globs'];
+    const zDepends = z['depends'];
+    const zTier = z['tier'];
+
+    if (!Array.isArray(zGlobs) || !zGlobs.every((g): g is string => typeof g === 'string')) {
+      diagnostics.push(makeDiagnostic('E_SYNTAX', `Zone "${zName}" globs must be an array of strings`, zLoc));
       continue;
     }
-    if (z.depends !== undefined && (!Array.isArray(z.depends) || !z.depends.every((d) => typeof d === 'string'))) {
-      diagnostics.push(makeDiagnostic('E_SYNTAX', `Zone "${z.name}" depends must be an array of strings`, z.loc ?? mapAst.loc));
+    if (zDepends !== undefined && (!Array.isArray(zDepends) || !zDepends.every((d): d is string => typeof d === 'string'))) {
+      diagnostics.push(makeDiagnostic('E_SYNTAX', `Zone "${zName}" depends must be an array of strings`, zLoc));
       continue;
     }
-    if (zoneMap.has(z.name)) {
-      diagnostics.push(makeDiagnostic('E_DUPLICATE_DECL', `Duplicate zone "${z.name}" in map "${mapAst.name}"`, z.loc));
+    if (zoneMap.has(zName)) {
+      diagnostics.push(makeDiagnostic('E_DUPLICATE_DECL', `Duplicate zone "${zName}" in map "${mapName}"`, zLoc));
       continue;
     }
-    if (!VALID_TIERS.has(z.tier)) {
+    if (!isZoneTier(zTier)) {
       diagnostics.push(
-        makeDiagnostic('E_SYNTAX', `Zone "${z.name}" has invalid tier "${z.tier}" (expected docs, internal, contract, or security)`, z.loc)
+        makeDiagnostic(
+          'E_SYNTAX',
+          `Zone "${zName}" has invalid tier "${String(zTier)}" (expected docs, internal, contract, or security)`,
+          zLoc
+        )
       );
     }
-    if (!z.globs || z.globs.length === 0) {
-      diagnostics.push(makeDiagnostic('E_SYNTAX', `Zone "${z.name}" must declare at least 1 path glob`, z.loc));
+    if (zGlobs.length === 0) {
+      diagnostics.push(makeDiagnostic('E_SYNTAX', `Zone "${zName}" must declare at least 1 path glob`, zLoc));
     }
-    const cleanGlobs = [];
-    for (const g of z.globs ?? []) {
+    const cleanGlobs: string[] = [];
+    for (const g of zGlobs) {
       if (isEmptyOrDotPath(g) || isUnsafeRepoPath(g)) {
         diagnostics.push(
-          makeDiagnostic('E_LOCK_VIOLATION', `Zone "${z.name}" glob "${g}" is empty, bare ".", absolute, or escapes repository root`, z.loc)
+          makeDiagnostic(
+            'E_LOCK_VIOLATION',
+            `Zone "${zName}" glob "${g}" is empty, bare ".", absolute, or escapes repository root`,
+            zLoc
+          )
         );
       } else {
         cleanGlobs.push(normalizePosix(g));
       }
     }
-    const entry = {
-      name: z.name,
+    const entry: NormalizedZoneInternal = {
+      name: zName,
       globs: [...new Set(cleanGlobs)],
-      tier: z.tier,
-      depends: [...new Set(z.depends ?? [])],
-      restricted: Boolean(z.restricted),
-      loc: z.loc,
+      tier: isZoneTier(zTier) ? zTier : 'internal',
+      depends: [...new Set(zDepends ?? [])],
+      restricted: Boolean(z['restricted']),
+      loc: zLoc,
     };
-    zoneMap.set(z.name, entry);
+    zoneMap.set(zName, entry);
     normalizedZones.push(entry);
   }
 
@@ -465,11 +624,11 @@ export function checkMap(mapAst) {
     for (const dep of z.depends) {
       if (!zoneMap.has(dep)) {
         diagnostics.push(
-          makeDiagnostic('E_UNKNOWN_REF', `Zone "${z.name}" depends on unknown zone "${dep}" in map "${mapAst.name}"`, z.loc)
+          makeDiagnostic('E_UNKNOWN_REF', `Zone "${z.name}" depends on unknown zone "${dep}" in map "${mapName}"`, z.loc)
         );
       } else if (dep === z.name) {
         diagnostics.push(
-          makeDiagnostic('E_MAP_CYCLE', `Zone "${z.name}" cannot depend on itself in map "${mapAst.name}"`, z.loc)
+          makeDiagnostic('E_MAP_CYCLE', `Zone "${z.name}" cannot depend on itself in map "${mapName}"`, z.loc)
         );
       }
     }
@@ -477,10 +636,11 @@ export function checkMap(mapAst) {
 
   // Check static glob overlap between restricted and non-restricted zones
   for (let i = 0; i < normalizedZones.length; i += 1) {
+    const a = normalizedZones[i];
+    if (!a) continue;
     for (let j = i + 1; j < normalizedZones.length; j += 1) {
-      const a = normalizedZones[i];
       const b = normalizedZones[j];
-      if (a.restricted === b.restricted) continue;
+      if (!b || a.restricted === b.restricted) continue;
       for (const ga of a.globs) {
         for (const gb of b.globs) {
           if (globsMayOverlap(ga, gb)) {
@@ -498,25 +658,30 @@ export function checkMap(mapAst) {
   }
 
   // Compute transitive upstream & downstream closures with DFS cycle detection
-  const upstreamOf = new Map();
-  const downstreamOf = new Map();
+  const upstreamOf = new Map<string, Set<string>>();
+  const downstreamOf = new Map<string, Set<string>>();
   for (const z of normalizedZones) downstreamOf.set(z.name, new Set([z.name]));
 
-  const visiting = new Set();
-  const cycleReported = new Set();
-  function computeUpstream(name) {
-    if (upstreamOf.has(name)) return upstreamOf.get(name);
+  const visiting = new Set<string>();
+  const cycleReported = new Set<string>();
+  function computeUpstream(name: string): Set<string> {
+    const cached = upstreamOf.get(name);
+    if (cached !== undefined) return cached;
     if (visiting.has(name)) {
       if (!cycleReported.has(name)) {
         cycleReported.add(name);
         diagnostics.push(
-          makeDiagnostic('E_MAP_CYCLE', `Cyclic dependency detected in map "${mapAst.name}" involving zone "${name}"`, zoneMap.get(name)?.loc ?? mapAst.loc)
+          makeDiagnostic(
+            'E_MAP_CYCLE',
+            `Cyclic dependency detected in map "${mapName}" involving zone "${name}"`,
+            zoneMap.get(name)?.loc ?? rootLoc
+          )
         );
       }
-      return new Set();
+      return new Set<string>();
     }
     visiting.add(name);
-    const up = new Set();
+    const up = new Set<string>();
     const z = zoneMap.get(name);
     if (z) {
       for (const dep of z.depends) {
@@ -538,55 +703,65 @@ export function checkMap(mapAst) {
   }
 
   // Validate beacons
-  const normalizedBeacons = [];
-  for (const b of mapAst.beacons ?? []) {
+  const normalizedBeacons: CompiledMapBeacon[] = [];
+  for (const b of rawBeacons ?? []) {
     if (
-      !b ||
-      typeof b !== 'object' ||
-      typeof b.name !== 'string' ||
-      !SAFE_IDENT_RE.test(b.name) ||
-      typeof b.kind !== 'string' ||
-      !SAFE_IDENT_RE.test(b.kind)
+      !isRecord(b) ||
+      typeof b['name'] !== 'string' ||
+      !SAFE_IDENT_RE.test(b['name']) ||
+      typeof b['kind'] !== 'string' ||
+      !SAFE_IDENT_RE.test(b['kind'])
     ) {
-      diagnostics.push(makeDiagnostic('E_SYNTAX', `Map "${mapAst.name}" contains a malformed beacon entry`, mapAst.loc));
+      diagnostics.push(makeDiagnostic('E_SYNTAX', `Map "${mapName}" contains a malformed beacon entry`, rootLoc));
       continue;
     }
-    if (beaconMap.has(b.name)) {
-      diagnostics.push(makeDiagnostic('E_DUPLICATE_DECL', `Duplicate beacon "${b.name}" in map "${mapAst.name}"`, b.loc));
+    const bName = b['name'];
+    const bKind = b['kind'];
+    const bLoc = asSourceLoc(b['loc']) ?? rootLoc;
+    const bCovers = b['covers'];
+    const bMinKillRate = b['minKillRate'];
+
+    if (beaconMap.has(bName)) {
+      diagnostics.push(makeDiagnostic('E_DUPLICATE_DECL', `Duplicate beacon "${bName}" in map "${mapName}"`, bLoc));
       continue;
     }
-    if (!Array.isArray(b.covers) || b.covers.length === 0 || !b.covers.every((zName) => typeof zName === 'string')) {
-      diagnostics.push(makeDiagnostic('E_SYNTAX', `Beacon "${b.name}" must cover at least 1 zone`, b.loc));
+    if (!Array.isArray(bCovers) || bCovers.length === 0 || !bCovers.every((zName): zName is string => typeof zName === 'string')) {
+      diagnostics.push(makeDiagnostic('E_SYNTAX', `Beacon "${bName}" must cover at least 1 zone`, bLoc));
       continue;
     }
-    for (const zName of b.covers) {
+    for (const zName of bCovers) {
       if (!zoneMap.has(zName)) {
         diagnostics.push(
-          makeDiagnostic('E_UNKNOWN_REF', `Beacon "${b.name}" covers unknown zone "${zName}" in map "${mapAst.name}"`, b.loc)
+          makeDiagnostic('E_UNKNOWN_REF', `Beacon "${bName}" covers unknown zone "${zName}" in map "${mapName}"`, bLoc)
         );
       }
     }
-    if (
-      b.minKillRate !== null &&
-      b.minKillRate !== undefined &&
-      (typeof b.minKillRate !== 'number' || !Number.isFinite(b.minKillRate) || b.minKillRate <= 0 || b.minKillRate > 100)
-    ) {
-      diagnostics.push(
-        makeDiagnostic('E_SYNTAX', `Beacon "${b.name}" min percentage must be a finite number in (0, 100] (got ${String(b.minKillRate)})`, b.loc)
-      );
+    let validMinKillRate: number | null = null;
+    if (bMinKillRate !== null && bMinKillRate !== undefined) {
+      if (typeof bMinKillRate !== 'number' || !Number.isFinite(bMinKillRate) || bMinKillRate <= 0 || bMinKillRate > 100) {
+        diagnostics.push(
+          makeDiagnostic(
+            'E_SYNTAX',
+            `Beacon "${bName}" min percentage must be a finite number in (0, 100] (got ${String(bMinKillRate)})`,
+            bLoc
+          )
+        );
+      } else {
+        validMinKillRate = bMinKillRate;
+      }
     }
-    const entry = {
-      name: b.name,
-      kind: b.kind,
-      covers: [...new Set(b.covers ?? [])],
-      minKillRate: b.minKillRate ?? null,
+    const entry: CompiledMapBeacon = {
+      name: bName,
+      kind: bKind,
+      covers: [...new Set(bCovers)],
+      minKillRate: validMinKillRate,
     };
-    beaconMap.set(b.name, entry);
+    beaconMap.set(bName, entry);
     normalizedBeacons.push(entry);
   }
 
-  const core = {
-    name: mapAst.name,
+  const core: CompiledMapCore = {
+    name: mapName,
     zones: normalizedZones.map((z) => ({
       name: z.name,
       globs: z.globs,
@@ -599,16 +774,15 @@ export function checkMap(mapAst) {
     downstream: Object.fromEntries(normalizedZones.map((z) => [z.name, [...(downstreamOf.get(z.name) ?? [])].sort()])),
   };
 
-  const compiledMap = {
+  const compiledMap: CompiledMap = {
     ...core,
     mapHash: computeMapHash(core),
   };
 
-  return {
-    ok: diagnostics.length === 0,
-    diagnostics,
-    compiledMap,
-  };
+  if (diagnostics.length === 0) {
+    return { ok: true, diagnostics, compiledMap };
+  }
+  return { ok: false, diagnostics, compiledMap };
 }
 
 /**
@@ -616,14 +790,12 @@ export function checkMap(mapAst) {
  * verify its canonical `mapHash`, `upstream`, and `downstream` closures match
  * exactly, preventing poisoned `ir.map` payloads from bypassing T3/T5/locks.
  */
-export function verifyCompiledMap(compiledMap, loc = null) {
+export function verifyCompiledMap(compiledMap: unknown, loc: SourceLoc | null = null): VerifyCompiledMapResult {
   if (
-    !compiledMap ||
-    typeof compiledMap !== 'object' ||
-    Array.isArray(compiledMap) ||
-    typeof compiledMap.name !== 'string' ||
-    !Array.isArray(compiledMap.zones) ||
-    !Array.isArray(compiledMap.beacons)
+    !isRecord(compiledMap) ||
+    typeof compiledMap['name'] !== 'string' ||
+    !Array.isArray(compiledMap['zones']) ||
+    !Array.isArray(compiledMap['beacons'])
   ) {
     return {
       ok: false,
@@ -633,27 +805,34 @@ export function verifyCompiledMap(compiledMap, loc = null) {
   }
   const checked = checkMap({
     kind: 'map',
-    name: compiledMap.name,
-    zones: compiledMap.zones,
-    beacons: compiledMap.beacons,
+    name: compiledMap['name'],
+    zones: compiledMap['zones'],
+    beacons: compiledMap['beacons'],
     loc,
   });
   if (!checked.ok) {
     return { ok: false, diagnostics: checked.diagnostics, compiledMap: null };
   }
   const expected = checked.compiledMap;
+  const rawHash = compiledMap['mapHash'];
+  const rawCore: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(compiledMap)) {
+    if (k !== 'mapHash') rawCore[k] = v;
+  }
+  const recomputedRawHash = crypto.createHash('sha256').update(stableStringify(rawCore)).digest('hex');
+
   const tampered =
-    compiledMap.mapHash !== expected.mapHash ||
-    computeMapHash(compiledMap) !== expected.mapHash ||
-    stableStringify(compiledMap.upstream) !== stableStringify(expected.upstream) ||
-    stableStringify(compiledMap.downstream) !== stableStringify(expected.downstream);
+    rawHash !== expected.mapHash ||
+    recomputedRawHash !== expected.mapHash ||
+    stableStringify(compiledMap['upstream']) !== stableStringify(expected.upstream) ||
+    stableStringify(compiledMap['downstream']) !== stableStringify(expected.downstream);
   if (tampered) {
     return {
       ok: false,
       diagnostics: [
         makeDiagnostic(
           'E_IR_TAMPERED',
-          `Compiled map "${compiledMap.name}" failed canonical hash/topology re-verification (expected ${expected.mapHash.slice(0, 12)}, got ${String(compiledMap.mapHash).slice(0, 12)})`,
+          `Compiled map "${expected.name}" failed canonical hash/topology re-verification (expected ${expected.mapHash.slice(0, 12)}, got ${String(rawHash).slice(0, 12)})`,
           loc
         ),
       ],
@@ -668,27 +847,31 @@ export function verifyCompiledMap(compiledMap, loc = null) {
  * Detects undeclared cross-zone import dependencies (E_MAP_DRIFT) and optionally
  * empty zones (E_MAP_EMPTY_ZONE when `strict: true`).
  */
-export function groundMapToRepo(compiledMap, repoRoot, { strict = false } = {}) {
-  const diagnostics = [];
+export function groundMapToRepo(
+  compiledMap: CompiledMap,
+  repoRoot: string,
+  { strict = false }: GroundMapOptions = {}
+): MapGroundingResult {
+  const diagnostics: Diagnostic[] = [];
   const absRoot = path.resolve(repoRoot);
   const repoFiles = listRepoFiles(absRoot);
   const repoFileSet = new Set(repoFiles);
 
-  const zoneFiles = new Map(compiledMap.zones.map((z) => [z.name, []]));
-  const fileZones = new Map();
+  const zoneFiles = new Map<string, string[]>(compiledMap.zones.map((z) => [z.name, []]));
+  const fileZones = new Map<string, string[]>();
 
   for (const rel of repoFiles) {
-    const matched = [];
+    const matched: string[] = [];
     for (const z of compiledMap.zones) {
       if (z.globs.some((g) => matchGlob(g, rel))) {
-        zoneFiles.get(z.name).push(rel);
+        zoneFiles.get(z.name)?.push(rel);
         matched.push(z.name);
       }
     }
     if (matched.length > 0) fileZones.set(rel, matched);
   }
 
-  const emptyZones = [];
+  const emptyZones: string[] = [];
   for (const z of compiledMap.zones) {
     if ((zoneFiles.get(z.name)?.length ?? 0) === 0) {
       emptyZones.push(z.name);
@@ -706,14 +889,14 @@ export function groundMapToRepo(compiledMap, repoRoot, { strict = false } = {}) 
   }
 
   // Parse real relative imports across matched source files to detect undeclared zone dependencies
-  const observedEdges = [];
-  const undeclaredEdges = [];
-  const seenObserved = new Set();
-  const seenUndeclared = new Set();
+  const observedEdges: ObservedZoneEdge[] = [];
+  const undeclaredEdges: ObservedZoneEdge[] = [];
+  const seenObserved = new Set<string>();
+  const seenUndeclared = new Set<string>();
 
   for (const [rel, srcZones] of fileZones.entries()) {
     if (!CODE_FILE_RE.test(rel)) continue;
-    let src;
+    let src: string;
     try {
       src = fs.readFileSync(path.join(absRoot, rel), 'utf8');
     } catch {

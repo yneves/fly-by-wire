@@ -1,21 +1,72 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { unifyEnvelopes } from './checker.mjs';
-import { FbwError, formatDiagnostics } from './errors.mjs';
-import { exportSmtLib2, exportTlaPlus } from './exporters.mjs';
-import { globsMayOverlap, isEmptyOrDotPath, isUnsafeRepoPath, normalizePosix } from './globs.mjs';
-import { compileFlightFile, validateCompiledIr, verifyIrHash } from './ir.mjs';
-import { checkMap, groundMapToRepo } from './map.mjs';
-import { parseSource } from './parser.mjs';
-import { proveFlight } from './prover.mjs';
-import { readFlightLog } from './recorder.mjs';
-import { runFlight } from './runtime.mjs';
-import { renderTrace } from './trace.mjs';
+import { unifyEnvelopes } from './checker.ts';
+import { FbwError, formatDiagnostics } from './errors.ts';
+import { exportSmtLib2, exportTlaPlus } from './exporters.ts';
+import { globsMayOverlap, isEmptyOrDotPath, isUnsafeRepoPath, normalizePosix } from './globs.ts';
+import { compileFlightFile, validateCompiledIr, verifyIrHash } from './ir.ts';
+import { checkMap, groundMapToRepo } from './map.ts';
+import { parseSource } from './parser.ts';
+import { proveFlight } from './prover.ts';
+import { readFlightLog } from './recorder.ts';
+import { runFlight } from './runtime.ts';
+import { renderTrace } from './trace.ts';
+import type {
+  AdapterName,
+  CompiledMap,
+  Diagnostic,
+  EnvelopeAst,
+  FlightIr,
+  FlightProof,
+  MapGroundingResult,
+  SourceLoc,
+} from './types.ts';
 
-function parseCliArgs(argv) {
+interface CliOptions {
+  envelope: string | null;
+  map: string | null;
+  repo: string;
+  out: string | null;
+  tlaDir: string | null;
+  smtOut: string | null;
+  adapter: AdapterName;
+  logDir: string | null;
+  noSoak: boolean;
+  applyToRepo: boolean;
+  enforceStale: boolean;
+  strictMap: boolean;
+  requireProof: boolean;
+  json: boolean;
+  prove?: boolean;
+  allowRefuted?: boolean;
+}
+
+interface ParsedCliArgs {
+  readonly cmd: string;
+  readonly positional: string[];
+  readonly opts: CliOptions;
+}
+
+type MapCheckEntry =
+  | {
+      readonly ok: boolean;
+      readonly map: string;
+      readonly mapHash: string;
+      readonly zones: number;
+      readonly beacons: number;
+      readonly grounding: MapGroundingResult;
+    }
+  | {
+      readonly ok: false;
+      readonly map: string;
+      readonly diagnostics: Diagnostic[];
+    };
+
+function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   const cmd = argv[2] ?? 'help';
-  const positional = [];
-  const opts = {
+  const positional: string[] = [];
+  let rawAdapter = 'shell';
+  const opts: CliOptions = {
     envelope: null,
     map: null,
     repo: process.cwd(),
@@ -32,7 +83,7 @@ function parseCliArgs(argv) {
     json: false,
   };
 
-  const requireValue = (flag, idx) => {
+  const requireValue = (flag: string, idx: number): string => {
     const v = argv[idx + 1];
     if (v === undefined || v.startsWith('-')) {
       throw new FbwError('E_CLI', `Flag "${flag}" requires a value`);
@@ -42,15 +93,32 @@ function parseCliArgs(argv) {
 
   for (let i = 3; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === '--envelope' || a === '-e') { opts.envelope = requireValue(a, i); i += 1; }
-    else if (a === '--map' || a === '-m') { opts.map = requireValue(a, i); i += 1; }
-    else if (a === '--repo' || a === '-r') { opts.repo = requireValue(a, i); i += 1; }
-    else if (a === '--out' || a === '-o') { opts.out = requireValue(a, i); i += 1; }
-    else if (a === '--tla') { opts.tlaDir = requireValue(a, i); i += 1; }
-    else if (a === '--smt') { opts.smtOut = requireValue(a, i); i += 1; }
-    else if (a === '--adapter' || a === '-a') { opts.adapter = requireValue(a, i); i += 1; }
-    else if (a === '--log') { opts.logDir = requireValue(a, i); i += 1; }
-    else if (a === '--no-soak') opts.noSoak = true;
+    if (a === undefined) continue;
+    if (a === '--envelope' || a === '-e') {
+      opts.envelope = requireValue(a, i);
+      i += 1;
+    } else if (a === '--map' || a === '-m') {
+      opts.map = requireValue(a, i);
+      i += 1;
+    } else if (a === '--repo' || a === '-r') {
+      opts.repo = requireValue(a, i);
+      i += 1;
+    } else if (a === '--out' || a === '-o') {
+      opts.out = requireValue(a, i);
+      i += 1;
+    } else if (a === '--tla') {
+      opts.tlaDir = requireValue(a, i);
+      i += 1;
+    } else if (a === '--smt') {
+      opts.smtOut = requireValue(a, i);
+      i += 1;
+    } else if (a === '--adapter' || a === '-a') {
+      rawAdapter = requireValue(a, i);
+      i += 1;
+    } else if (a === '--log') {
+      opts.logDir = requireValue(a, i);
+      i += 1;
+    } else if (a === '--no-soak') opts.noSoak = true;
     else if (a === '--apply') opts.applyToRepo = true;
     else if (a === '--enforce-stale') opts.enforceStale = true;
     else if (a === '--strict-map' || a === '--strict') opts.strictMap = true;
@@ -61,14 +129,19 @@ function parseCliArgs(argv) {
     else positional.push(a);
   }
 
-  if (opts.adapter !== 'shell' && opts.adapter !== 'dry-run') {
-    throw new FbwError('E_CLI', `Unknown adapter "${opts.adapter}" (expected "shell" or "dry-run")`);
+  if (rawAdapter !== 'shell' && rawAdapter !== 'dry-run') {
+    throw new FbwError('E_CLI', `Unknown adapter "${rawAdapter}" (expected "shell" or "dry-run")`);
   }
+  opts.adapter = rawAdapter;
 
   return { cmd, positional, opts };
 }
 
-function loadAuthoritativeMap(mapPath, expectedName = null, loc = null) {
+function loadAuthoritativeMap(
+  mapPath: string,
+  expectedName: string | null = null,
+  loc: SourceLoc | null = null
+): CompiledMap {
   const absMap = path.resolve(mapPath);
   const parsedMap = parseSource(fs.readFileSync(absMap, 'utf8'), absMap);
   if (parsedMap.maps.length === 0) {
@@ -76,7 +149,7 @@ function loadAuthoritativeMap(mapPath, expectedName = null, loc = null) {
   }
   const mapAst = expectedName
     ? (parsedMap.maps.find((m) => m.name === expectedName) ?? null)
-    : parsedMap.maps[0];
+    : (parsedMap.maps[0] ?? null);
   if (!mapAst) {
     throw new FbwError(
       'E_UNKNOWN_REF',
@@ -86,48 +159,76 @@ function loadAuthoritativeMap(mapPath, expectedName = null, loc = null) {
   }
   const checked = checkMap(mapAst);
   if (!checked.ok) {
-    throw new FbwError(checked.diagnostics[0].code, checked.diagnostics[0].message, checked.diagnostics[0], checked.diagnostics);
+    const first = checked.diagnostics[0];
+    throw new FbwError(first?.code ?? 'E_SYNTAX', first?.message ?? 'Invalid map', first ?? null, checked.diagnostics);
   }
   return checked.compiledMap;
 }
 
-function loadFlightOrIr(targetPath, opts) {
+function loadFlightOrIr(
+  targetPath: string,
+  opts: CliOptions
+): { readonly ir: FlightIr; readonly compiledMap: CompiledMap | null } {
   const abs = path.resolve(targetPath);
   const raw = fs.readFileSync(abs, 'utf8');
   if (abs.endsWith('.json') || raw.trimStart().startsWith('{')) {
-    const ir = JSON.parse(raw);
-    verifyIrHash(ir);
-    const irDiags = [];
-    const loc = { file: abs, line: 1, col: 1 };
+    const parsedIr: unknown = JSON.parse(raw);
+    if (!verifyIrHash(parsedIr)) {
+      throw new FbwError('E_IR_INVALID', 'Invalid flight-ir/v1 object');
+    }
+    const ir = parsedIr;
+    const irDiags: Diagnostic[] = [];
+    const loc: SourceLoc = { file: abs, line: 1, col: 1 };
     for (const lk of ir.envelope?.locks ?? []) {
       if (isEmptyOrDotPath(lk) || isUnsafeRepoPath(lk)) {
-        irDiags.push({ code: 'E_LOCK_VIOLATION', severity: 'error', message: `Compiled IR lock path "${lk}" is empty, bare ".", absolute, or escapes repository root`, ...loc });
+        irDiags.push({
+          code: 'E_LOCK_VIOLATION',
+          severity: 'error',
+          message: `Compiled IR lock path "${lk}" is empty, bare ".", absolute, or escapes repository root`,
+          ...loc,
+        });
       }
     }
     for (const lane of ir.lanes) {
       for (const ref of [...(lane.owns ?? []), ...(lane.reads ?? [])]) {
         if (isEmptyOrDotPath(ref) || isUnsafeRepoPath(ref)) {
-          irDiags.push({ code: 'E_LOCK_VIOLATION', severity: 'error', message: `Compiled IR lane "${lane.name}" path "${ref}" is empty, bare ".", absolute, or escapes repository root`, ...loc });
+          irDiags.push({
+            code: 'E_LOCK_VIOLATION',
+            severity: 'error',
+            message: `Compiled IR lane "${lane.name}" path "${ref}" is empty, bare ".", absolute, or escapes repository root`,
+            ...loc,
+          });
         }
       }
     }
     for (const bar of ir.bars) {
       if (bar.wake?.distill !== null && bar.wake?.distill !== undefined) {
         if (isEmptyOrDotPath(bar.wake.distill) || isUnsafeRepoPath(bar.wake.distill)) {
-          irDiags.push({ code: 'E_LOCK_VIOLATION', severity: 'error', message: `Compiled IR bar ${bar.number} wake distill path "${bar.wake.distill}" is empty, bare ".", absolute, or escapes repository root`, ...loc });
+          irDiags.push({
+            code: 'E_LOCK_VIOLATION',
+            severity: 'error',
+            message: `Compiled IR bar ${bar.number} wake distill path "${bar.wake.distill}" is empty, bare ".", absolute, or escapes repository root`,
+            ...loc,
+          });
         } else {
           const normDistill = normalizePosix(bar.wake.distill);
           for (const lk of ir.envelope?.locks ?? []) {
             const normLk = normalizePosix(lk);
             if (normLk && (globsMayOverlap(normDistill, normLk) || globsMayOverlap(`${normDistill}/**`, normLk))) {
-              irDiags.push({ code: 'E_LOCK_VIOLATION', severity: 'error', message: `Compiled IR bar ${bar.number} wake distill path "${bar.wake.distill}" overlaps locked path "${normLk}"`, ...loc });
+              irDiags.push({
+                code: 'E_LOCK_VIOLATION',
+                severity: 'error',
+                message: `Compiled IR bar ${bar.number} wake distill path "${bar.wake.distill}" overlaps locked path "${normLk}"`,
+                ...loc,
+              });
             }
           }
         }
       }
     }
-    if (irDiags.length > 0) {
-      throw new FbwError(irDiags[0].code, irDiags[0].message, irDiags[0], irDiags);
+    const firstIrDiag = irDiags[0];
+    if (firstIrDiag) {
+      throw new FbwError(firstIrDiag.code, firstIrDiag.message, firstIrDiag, irDiags);
     }
     if (opts.envelope) {
       const absEnv = path.resolve(opts.envelope);
@@ -135,7 +236,7 @@ function loadFlightOrIr(targetPath, opts) {
       if (parsedEnv.envelopes.length === 0) {
         throw new FbwError('E_SYNTAX', `Expected at least 1 envelope block in ${absEnv}`, { file: absEnv, line: 1, col: 1 });
       }
-      let repoEnv;
+      let repoEnv: EnvelopeAst | null;
       if (ir.envelope?.name && ir.envelope.name !== 'default') {
         repoEnv = parsedEnv.envelopes.find((e) => e.name === ir.envelope.name) ?? null;
         if (!repoEnv) {
@@ -146,9 +247,12 @@ function loadFlightOrIr(targetPath, opts) {
           );
         }
       } else {
-        repoEnv = parsedEnv.envelopes[0];
+        repoEnv = parsedEnv.envelopes[0] ?? null;
       }
-      const diags = [];
+      if (!repoEnv) {
+        throw new FbwError('E_SYNTAX', `Expected at least 1 envelope block in ${absEnv}`, { file: absEnv, line: 1, col: 1 });
+      }
+      const diags: Diagnostic[] = [];
       unifyEnvelopes(repoEnv, ir.envelope, diags, loc);
 
       if (repoEnv.budgetUsd !== null && repoEnv.budgetUsd !== undefined) {
@@ -184,7 +288,12 @@ function loadFlightOrIr(targetPath, opts) {
       const irLocks = (ir.envelope?.locks ?? []).map(normalizePosix);
       for (const lk of requiredLocks) {
         if (!irLocks.includes(lk)) {
-          diags.push({ code: 'E_ENVELOPE_WEAKENED', severity: 'error', message: `Compiled IR is missing required envelope lock "${lk}"`, ...loc });
+          diags.push({
+            code: 'E_ENVELOPE_WEAKENED',
+            severity: 'error',
+            message: `Compiled IR is missing required envelope lock "${lk}"`,
+            ...loc,
+          });
         }
       }
       for (const lane of ir.lanes) {
@@ -217,12 +326,13 @@ function loadFlightOrIr(targetPath, opts) {
           }
         }
       }
-      if (diags.length > 0) {
-        throw new FbwError(diags[0].code, diags[0].message, diags[0], diags);
+      const firstDiag = diags[0];
+      if (firstDiag) {
+        throw new FbwError(firstDiag.code, firstDiag.message, firstDiag, diags);
       }
     }
 
-    let authoritativeMap = ir.map ?? null;
+    let authoritativeMap: CompiledMap | null = ir.map ?? null;
     if (opts.map) {
       authoritativeMap = loadAuthoritativeMap(opts.map, ir.destination?.mapName ?? ir.map?.name ?? null, loc);
     }
@@ -243,11 +353,13 @@ function loadFlightOrIr(targetPath, opts) {
   return { ir, compiledMap: ir.map ?? null };
 }
 
-function formatProofReport(proof) {
-  const lines = [];
-  lines.push(`PROOF ${proof.status}  flight=${proof.flight}  ir=${proof.irHash.slice(0, 12)}  proof=${proof.proofHash.slice(0, 12)}`);
+function formatProofReport(proof: FlightProof): string {
+  const lines: string[] = [];
+  lines.push(
+    `PROOF ${proof.status}  flight=${proof.flight}  ir=${proof.irHash.slice(0, 12)}  proof=${proof.proofHash.slice(0, 12)}`
+  );
   if (proof.mapName) {
-    lines.push(`  map=${proof.mapName} (${proof.mapHash.slice(0, 12)})  destination=${proof.destination ?? 'none'}`);
+    lines.push(`  map=${proof.mapName} (${String(proof.mapHash ?? '').slice(0, 12)})  destination=${proof.destination ?? 'none'}`);
   }
   lines.push(
     `  states=${proof.bounds.statesExplored}  maxSteps=${proof.bounds.maxSteps ?? '?'}  maxLaneAttempts=${proof.bounds.maxLaneAttempts ?? '?'}  worstCaseCost=$${proof.bounds.worstCaseCostUsd !== null ? proof.bounds.worstCaseCostUsd.toFixed(2) : '?'}` +
@@ -259,23 +371,23 @@ function formatProofReport(proof) {
     lines.push(`                 ${t.formula}`);
     lines.push(`                 ${t.evidence}`);
   }
-  if (proof.witnessTrace?.length > 0 && proof.status === 'PROVEN') {
+  if (proof.witnessTrace.length > 0 && proof.status === 'PROVEN') {
     lines.push('-'.repeat(72));
     lines.push('  Shortest witness to LANDED:');
     for (const step of proof.witnessTrace) lines.push(`    -> ${step}`);
   }
-  if (proof.counterexamples?.length > 0) {
+  if (proof.counterexamples.length > 0) {
     lines.push('-'.repeat(72));
     lines.push('  Counterexamples:');
     for (const cx of proof.counterexamples) {
       lines.push(`    ! ${cx.theorem}: ${cx.reason}`);
-      for (const step of cx.trace ?? []) lines.push(`        ${step}`);
+      for (const step of cx.trace) lines.push(`        ${step}`);
     }
   }
   return lines.join('\n');
 }
 
-function printHelp() {
+function printHelp(): void {
   console.log(`fbw — Fly-by-Wire Progression Language Compiler, Prover & Conductor Runtime
 
 Usage:
@@ -287,26 +399,27 @@ Usage:
   fbw trace     <flight-log.ndjson>`);
 }
 
-export async function main(argv = process.argv) {
-  let opts = { json: argv.includes('--json') };
+export async function main(argv: readonly string[] = process.argv): Promise<number> {
+  let jsonOutput = argv.includes('--json');
   try {
     const parsed = parseCliArgs(argv);
-    const { cmd, positional } = parsed;
-    opts = parsed.opts;
+    const { cmd, positional, opts } = parsed;
+    jsonOutput = opts.json;
 
-    if (cmd === 'help' || !positional[0]) {
+    const firstTarget = positional[0];
+    if (cmd === 'help' || !firstTarget) {
       printHelp();
       return cmd === 'help' ? 0 : 1;
     }
 
     if (cmd === 'map-check') {
-      const absMap = path.resolve(positional[0]);
+      const absMap = path.resolve(firstTarget);
       const parsedMap = parseSource(fs.readFileSync(absMap, 'utf8'), absMap);
       if (parsedMap.maps.length === 0) {
         throw new FbwError('E_SYNTAX', `Expected at least 1 map block in ${absMap}`, { file: absMap, line: 1, col: 1 });
       }
-      const results = [];
-      const allDiags = [];
+      const results: MapCheckEntry[] = [];
+      const allDiags: Diagnostic[] = [];
       for (const mAst of parsedMap.maps) {
         const checked = checkMap(mAst);
         if (!checked.ok) {
@@ -330,7 +443,7 @@ export async function main(argv = process.argv) {
         const primary = results[0];
         console.log(
           JSON.stringify(
-            results.length === 1
+            results.length === 1 && primary !== undefined
               ? { ...primary, ok: allOk }
               : { ok: allOk, maps: results, diagnostics: allDiags },
             null,
@@ -339,7 +452,7 @@ export async function main(argv = process.argv) {
         );
       } else {
         for (const r of results) {
-          if (r.grounding) {
+          if ('grounding' in r) {
             console.log(
               `MAP ${r.ok ? 'OK' : 'DRIFT'}  map=${r.map}  zones=${r.zones}  beacons=${r.beacons}  files=${r.grounding.matchedFileCount}  edges=${r.grounding.observedEdges.length}  undeclared=${r.grounding.undeclaredEdges.length}  hash=${r.mapHash.slice(0, 12)}`
             );
@@ -353,36 +466,42 @@ export async function main(argv = process.argv) {
     }
 
     if (cmd === 'prove') {
-      const { ir, compiledMap } = loadFlightOrIr(positional[0], { ...opts, prove: true, allowRefuted: true });
+      const { ir, compiledMap } = loadFlightOrIr(firstTarget, { ...opts, prove: true, allowRefuted: true });
       const proof = proveFlight(ir, compiledMap, {
         repoRoot: compiledMap ? opts.repo : null,
         strictMap: opts.strictMap,
       });
 
-      const exported = {};
+      const exported: Record<string, string> = {};
       if (opts.tlaDir) {
-        const tlaRes = exportTlaPlus(ir, compiledMap, proof, { repoRoot: compiledMap ? opts.repo : null, strictMap: opts.strictMap });
+        const tlaRes = exportTlaPlus(ir, compiledMap, proof, {
+          repoRoot: compiledMap ? opts.repo : null,
+          strictMap: opts.strictMap,
+        });
         const dir = path.resolve(opts.tlaDir);
         fs.mkdirSync(dir, { recursive: true });
         const tlaPath = path.join(dir, `${tlaRes.moduleName}.tla`);
         const cfgPath = path.join(dir, `${tlaRes.moduleName}.cfg`);
         fs.writeFileSync(tlaPath, tlaRes.tla, 'utf8');
         fs.writeFileSync(cfgPath, tlaRes.cfg, 'utf8');
-        exported.tla = tlaPath;
-        exported.cfg = cfgPath;
+        exported['tla'] = tlaPath;
+        exported['cfg'] = cfgPath;
       }
       if (opts.smtOut) {
-        const smt = exportSmtLib2(ir, compiledMap, proof, { repoRoot: compiledMap ? opts.repo : null, strictMap: opts.strictMap });
+        const smt = exportSmtLib2(ir, compiledMap, proof, {
+          repoRoot: compiledMap ? opts.repo : null,
+          strictMap: opts.strictMap,
+        });
         const smtPath = path.resolve(opts.smtOut);
         fs.mkdirSync(path.dirname(smtPath), { recursive: true });
         fs.writeFileSync(smtPath, smt, 'utf8');
-        exported.smt = smtPath;
+        exported['smt'] = smtPath;
       }
       if (opts.out) {
         const outPath = path.resolve(opts.out);
         fs.mkdirSync(path.dirname(outPath), { recursive: true });
         fs.writeFileSync(outPath, `${JSON.stringify(proof, null, 2)}\n`, 'utf8');
-        exported.proof = outPath;
+        exported['proof'] = outPath;
       }
 
       if (opts.json) {
@@ -395,7 +514,7 @@ export async function main(argv = process.argv) {
     }
 
     if (cmd === 'check') {
-      const ir = compileFlightFile(positional[0], {
+      const ir = compileFlightFile(firstTarget, {
         envelopePath: opts.envelope,
         mapPath: opts.map,
         repoRoot: opts.repo,
@@ -403,7 +522,21 @@ export async function main(argv = process.argv) {
         strictMap: opts.strictMap,
       });
       if (opts.json) {
-        console.log(JSON.stringify({ ok: true, flight: ir.name, irHash: ir.irHash, lanes: ir.lanes.length, bars: ir.bars.length, expansions: ir.expansions, ...(ir.proof ? { proofStatus: ir.proof.status, proofHash: ir.proof.proofHash } : {}) }, null, 2));
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              flight: ir.name,
+              irHash: ir.irHash,
+              lanes: ir.lanes.length,
+              bars: ir.bars.length,
+              expansions: ir.expansions,
+              ...(ir.proof ? { proofStatus: ir.proof.status, proofHash: ir.proof.proofHash } : {}),
+            },
+            null,
+            2
+          )
+        );
       } else {
         console.log(
           `PREFLIGHT OK  flight=${ir.name}  lanes=${ir.lanes.length}  bars=${ir.bars.length}  ir=${ir.irHash.slice(0, 12)}` +
@@ -414,7 +547,7 @@ export async function main(argv = process.argv) {
     }
 
     if (cmd === 'compile') {
-      const ir = compileFlightFile(positional[0], {
+      const ir = compileFlightFile(firstTarget, {
         envelopePath: opts.envelope,
         mapPath: opts.map,
         repoRoot: opts.repo,
@@ -434,7 +567,7 @@ export async function main(argv = process.argv) {
     }
 
     if (cmd === 'run') {
-      const { ir, compiledMap } = loadFlightOrIr(positional[0], opts);
+      const { ir, compiledMap } = loadFlightOrIr(firstTarget, opts);
       const result = await runFlight(ir, {
         repoRoot: opts.repo,
         compiledMap,
@@ -456,7 +589,7 @@ export async function main(argv = process.argv) {
     }
 
     if (cmd === 'trace') {
-      const events = readFlightLog(path.resolve(positional[0]));
+      const events = readFlightLog(path.resolve(firstTarget));
       console.log(renderTrace(events));
       return 0;
     }
@@ -465,22 +598,24 @@ export async function main(argv = process.argv) {
     printHelp();
     return 1;
   } catch (err) {
-    if (opts.json) {
+    const diagnostics = err instanceof FbwError ? err.diagnostics : null;
+    const message = err instanceof Error ? err.message : String(err);
+    if (jsonOutput) {
       console.log(
         JSON.stringify(
           {
             ok: false,
-            error: err?.message ?? String(err),
-            diagnostics: err?.diagnostics ?? [],
+            error: message,
+            diagnostics: diagnostics ?? [],
           },
           null,
           2
         )
       );
-    } else if (err?.diagnostics) {
-      console.error(formatDiagnostics(err.diagnostics));
+    } else if (diagnostics) {
+      console.error(formatDiagnostics(diagnostics));
     } else {
-      console.error(err?.message ?? String(err));
+      console.error(message);
     }
     return 1;
   }

@@ -195,7 +195,7 @@ The Conductor (`runFlight`) re-verifies all static IR invariants (`validateCompi
 
 ## 6. Conductor Runtime Host Semantics (`fbw run`)
 
-1. **Isolation & Airlock (`sandbox.mjs`):**
+1. **Isolation & Airlock (`sandbox.ts`):**
    - Each lane executes in its own detached `git worktree` branched from the current integration commit.
    - Subprocesses execute under a sanitized `env -i` allowlist (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, plus explicit `FBW_*` context variables) with hard timeouts.
 2. **Lock Tamper Detection:**

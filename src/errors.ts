@@ -1,4 +1,11 @@
-export function makeDiagnostic(code, message, loc = null, extra = {}) {
+import type { Diagnostic, DiagnosticCode, DiagnosticExtra, SourceLoc } from './types.ts';
+
+export function makeDiagnostic(
+  code: DiagnosticCode,
+  message: string,
+  loc: SourceLoc | null = null,
+  extra: DiagnosticExtra = {}
+): Diagnostic {
   return {
     code,
     severity: 'error',
@@ -11,7 +18,16 @@ export function makeDiagnostic(code, message, loc = null, extra = {}) {
 }
 
 export class FbwError extends Error {
-  constructor(code, message, loc = null, diagnostics = null) {
+  readonly code: DiagnosticCode;
+  readonly loc: SourceLoc | null;
+  readonly diagnostics: Diagnostic[];
+
+  constructor(
+    code: DiagnosticCode,
+    message: string,
+    loc: SourceLoc | null = null,
+    diagnostics: Diagnostic[] | null = null
+  ) {
     const prefix = loc?.file
       ? `${loc.file}:${loc.line}:${loc.col}: `
       : loc?.line
@@ -25,7 +41,7 @@ export class FbwError extends Error {
   }
 }
 
-export function formatDiagnostics(diagnostics) {
+export function formatDiagnostics(diagnostics: readonly Diagnostic[]): string {
   return diagnostics
     .map((d) => {
       const where = d.file

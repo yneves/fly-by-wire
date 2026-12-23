@@ -15,24 +15,24 @@ flight harden_compiler_runtime in repo {
 
   lane harden_frontend {
     agent  "coder"
-    owns   ["src/parser.mjs"]
-    reads  ["src/errors.mjs"]
+    owns   ["src/parser.ts"]
+    reads  ["src/errors.ts"]
     budget $1.00
     cmd    "true"
   }
 
   lane harden_formal {
     agent  "coder"
-    owns   ["src/prover.mjs"]
-    reads  ["src/globs.mjs"]
+    owns   ["src/prover.ts"]
+    reads  ["src/globs.ts"]
     budget $1.00
     cmd    "true"
   }
 
   lane harden_runtime {
     agent  "coder"
-    owns   ["src/runtime.mjs"]
-    reads  ["src/sandbox.mjs"]
+    owns   ["src/runtime.ts"]
+    reads  ["src/sandbox.ts"]
     budget $1.00
     cmd    "true"
   }

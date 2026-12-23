@@ -1,19 +1,40 @@
-import { makeDiagnostic } from './errors.mjs';
-import { isEmptyOrDotPath, isUnsafeRepoPath, listRepoFiles, matchGlob, normalizePosix } from './globs.mjs';
+import { makeDiagnostic } from './errors.ts';
+import { isEmptyOrDotPath, isUnsafeRepoPath, listRepoFiles, matchGlob, normalizePosix } from './globs.ts';
+import type {
+  Diagnostic,
+  ExpandedLane,
+  ExpandFlightResult,
+  FlightAst,
+  LaneAst,
+  LaneGroupAst,
+  LaneGroupExpansion,
+  RefOrString,
+  SourceLoc,
+} from './types.ts';
+
+interface GroupLaneEntry {
+  readonly name: string;
+  readonly group: LaneGroupAst;
+  readonly bindVar: string;
+  readonly boundPath: string;
+  readonly owns: readonly RefOrString[];
+  readonly reads: readonly RefOrString[];
+  readonly loc: SourceLoc;
+}
 
 /**
  * Pure Phase-1 generative expander with recursive memoized reference resolution
  * and cycle detection across both static lanes and generative lane groups.
  */
-export function expandFlight(flightAst, repoRoot) {
-  const diagnostics = [];
-  const staticLaneAstMap = new Map();
-  const seenGroupNames = new Set();
-  const groupOwnsMap = new Map();
-  const groupMembers = new Map();
-  const resolvedOwns = new Map();
-  const visitingOwns = new Set();
-  const cycleReported = new Set();
+export function expandFlight(flightAst: FlightAst, repoRoot: string): ExpandFlightResult {
+  const diagnostics: Diagnostic[] = [];
+  const staticLaneAstMap = new Map<string, LaneAst>();
+  const seenGroupNames = new Set<string>();
+  const groupOwnsMap = new Map<string, string[]>();
+  const groupMembers = new Map<string, LaneGroupExpansion>();
+  const resolvedOwns = new Map<string, string[]>();
+  const visitingOwns = new Set<string>();
+  const cycleReported = new Set<string>();
 
   // Pass 1: register static lane ASTs and check duplicate names
   for (const l of flightAst.lanes) {
@@ -29,8 +50,8 @@ export function expandFlight(flightAst, repoRoot) {
     ? listRepoFiles(repoRoot)
     : [];
 
-  const rawGroupLanes = [];
-  const groupLaneAstMap = new Map();
+  const rawGroupLanes: GroupLaneEntry[] = [];
+  const groupLaneAstMap = new Map<string, GroupLaneEntry>();
 
   for (const g of flightAst.laneGroups) {
     if (seenGroupNames.has(g.name) || staticLaneAstMap.has(g.name)) {
@@ -44,14 +65,19 @@ export function expandFlight(flightAst, repoRoot) {
       );
     }
 
-    let matches = [];
+    let matches: string[] = [];
     if (g.source.kind === 'glob') {
       if (isEmptyOrDotPath(g.source.pattern) || isUnsafeRepoPath(g.source.pattern)) {
         diagnostics.push(
-          makeDiagnostic('E_LOCK_VIOLATION', `Generative lane group "${g.name}" glob pattern "${g.source.pattern}" is empty, bare ".", absolute, or escapes repository root`, g.loc)
+          makeDiagnostic(
+            'E_LOCK_VIOLATION',
+            `Generative lane group "${g.name}" glob pattern "${g.source.pattern}" is empty, bare ".", absolute, or escapes repository root`,
+            g.loc
+          )
         );
       }
-      matches = repoFiles.filter((fp) => matchGlob(g.source.pattern, fp));
+      const pattern = g.source.pattern;
+      matches = repoFiles.filter((fp) => matchGlob(pattern, fp));
       if (g.source.max !== null && g.source.max >= 1 && matches.length > g.source.max) {
         matches = matches.slice(0, g.source.max);
       }
@@ -68,7 +94,11 @@ export function expandFlight(flightAst, repoRoot) {
       for (const item of g.source.items) {
         if (isEmptyOrDotPath(item) || isUnsafeRepoPath(item)) {
           diagnostics.push(
-            makeDiagnostic('E_LOCK_VIOLATION', `Generative lane group "${g.name}" list entry "${item}" is empty, bare ".", absolute, or escapes repository root`, g.loc)
+            makeDiagnostic(
+              'E_LOCK_VIOLATION',
+              `Generative lane group "${g.name}" list entry "${item}" is empty, bare ".", absolute, or escapes repository root`,
+              g.loc
+            )
           );
         }
       }
@@ -80,10 +110,10 @@ export function expandFlight(flightAst, repoRoot) {
       }
     }
 
-    const members = [];
+    const members: string[] = [];
     matches.forEach((filePath, idx) => {
       const name = `${g.name}[${idx}]`;
-      const entry = {
+      const entry: GroupLaneEntry = {
         name,
         group: g,
         bindVar: g.bindVar,
@@ -104,47 +134,60 @@ export function expandFlight(flightAst, repoRoot) {
     });
   }
 
-  function resolveOwnsOf(name) {
-    if (resolvedOwns.has(name)) return resolvedOwns.get(name);
-    const ast = staticLaneAstMap.get(name) ?? groupLaneAstMap.get(name);
-    if (!ast) return null;
+  function resolveOwnsOf(name: string): string[] | null {
+    const cached = resolvedOwns.get(name);
+    if (cached !== undefined) return cached;
+
+    const staticAst = staticLaneAstMap.get(name);
+    const groupEntry = staticAst === undefined ? groupLaneAstMap.get(name) : undefined;
+    const sourceNode = staticAst ?? groupEntry;
+    if (!sourceNode) return null;
+
+    const loc = sourceNode.loc;
+    const owns = sourceNode.owns;
+    const bindVar = groupEntry ? groupEntry.bindVar : null;
+    const boundPath = groupEntry ? groupEntry.boundPath : null;
 
     if (visitingOwns.has(name)) {
       if (!cycleReported.has(name)) {
         cycleReported.add(name);
         diagnostics.push(
-          makeDiagnostic('E_UNBOUNDED_LOOP', `Cyclic ownership reference detected involving lane "${name}"`, ast.loc)
+          makeDiagnostic('E_UNBOUNDED_LOOP', `Cyclic ownership reference detected involving lane "${name}"`, loc)
         );
       }
       return [];
     }
 
     visitingOwns.add(name);
-    const out = [];
-    const bindVar = ast.bindVar ?? null;
-    const boundPath = ast.boundPath ?? null;
+    const out: string[] = [];
 
-    for (const r of ast.owns) {
+    for (const r of owns) {
       if (r.kind === 'literal') {
         if (isEmptyOrDotPath(r.value) || isUnsafeRepoPath(r.value)) {
           diagnostics.push(
-            makeDiagnostic('E_LOCK_VIOLATION', `Lane "${name}" owns path "${r.value}" is empty, bare ".", absolute, or escapes repository root`, r.loc ?? ast.loc)
+            makeDiagnostic(
+              'E_LOCK_VIOLATION',
+              `Lane "${name}" owns path "${r.value}" is empty, bare ".", absolute, or escapes repository root`,
+              r.loc ?? loc
+            )
           );
         }
         out.push(normalizePosix(r.value));
-      } else if (bindVar && r.value === bindVar) {
+      } else if (bindVar !== null && boundPath !== null && r.value === bindVar) {
         out.push(normalizePosix(boundPath));
-      } else if (groupMembers.has(r.value)) {
-        const gm = groupMembers.get(r.value);
-        for (const mem of gm.members) {
-          const memOwns = resolveOwnsOf(mem);
-          if (memOwns) out.push(...memOwns);
-        }
-      } else if (staticLaneAstMap.has(r.value) || groupLaneAstMap.has(r.value)) {
-        const target = resolveOwnsOf(r.value);
-        if (target) out.push(...target);
       } else {
-        out.push(`__UNRESOLVED_REF__:${r.value}`);
+        const gm = groupMembers.get(r.value);
+        if (gm !== undefined) {
+          for (const mem of gm.members) {
+            const memOwns = resolveOwnsOf(mem);
+            if (memOwns) out.push(...memOwns);
+          }
+        } else if (staticLaneAstMap.has(r.value) || groupLaneAstMap.has(r.value)) {
+          const target = resolveOwnsOf(r.value);
+          if (target) out.push(...target);
+        } else {
+          out.push(`__UNRESOLVED_REF__:${r.value}`);
+        }
       }
     }
 
@@ -162,7 +205,7 @@ export function expandFlight(flightAst, repoRoot) {
     resolveOwnsOf(gEntry.name);
   }
   for (const [gName, gm] of groupMembers.entries()) {
-    const all = [];
+    const all: string[] = [];
     for (const mem of gm.members) {
       const owns = resolvedOwns.get(mem) ?? [];
       all.push(...owns.filter((o) => !o.startsWith('__UNRESOLVED_REF__:')));
@@ -170,31 +213,47 @@ export function expandFlight(flightAst, repoRoot) {
     groupOwnsMap.set(gName, [...new Set(all)]);
   }
 
-  function resolveRefList(refs, bindVar = null, boundPath = null, loc = null, laneName = '') {
-    const out = [];
+  function resolveRefList(
+    refs: readonly RefOrString[],
+    bindVar: string | null = null,
+    boundPath: string | null = null,
+    loc: SourceLoc | null = null,
+    laneName = ''
+  ): string[] {
+    const out: string[] = [];
     for (const r of refs) {
       if (r.kind === 'literal') {
         if (isEmptyOrDotPath(r.value) || isUnsafeRepoPath(r.value)) {
           diagnostics.push(
-            makeDiagnostic('E_LOCK_VIOLATION', `Lane "${laneName}" reads path "${r.value}" is empty, bare ".", absolute, or escapes repository root`, r.loc ?? loc)
+            makeDiagnostic(
+              'E_LOCK_VIOLATION',
+              `Lane "${laneName}" reads path "${r.value}" is empty, bare ".", absolute, or escapes repository root`,
+              r.loc ?? loc
+            )
           );
         }
         out.push(normalizePosix(r.value));
-      } else if (bindVar && r.value === bindVar) {
+      } else if (bindVar !== null && boundPath !== null && r.value === bindVar) {
         out.push(normalizePosix(boundPath));
-      } else if (groupOwnsMap.has(r.value)) {
-        out.push(...groupOwnsMap.get(r.value));
-      } else if (resolvedOwns.has(r.value)) {
-        out.push(...resolvedOwns.get(r.value).filter((o) => !o.startsWith('__UNRESOLVED_REF__:')));
       } else {
-        out.push(`__UNRESOLVED_REF__:${r.value}`);
+        const gOwns = groupOwnsMap.get(r.value);
+        if (gOwns !== undefined) {
+          out.push(...gOwns);
+        } else {
+          const lOwns = resolvedOwns.get(r.value);
+          if (lOwns !== undefined) {
+            out.push(...lOwns.filter((o) => !o.startsWith('__UNRESOLVED_REF__:')));
+          } else {
+            out.push(`__UNRESOLVED_REF__:${r.value}`);
+          }
+        }
       }
     }
     return [...new Set(out)];
   }
 
   // Pass 3: finalize concrete lanes with resolved owns & reads
-  const staticLanes = [];
+  const staticLanes: ExpandedLane[] = [];
   for (const l of flightAst.lanes) {
     if (!staticLaneAstMap.has(l.name)) continue;
     staticLanes.push({

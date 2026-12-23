@@ -1,20 +1,26 @@
-import { FbwError } from './errors.mjs';
+import { FbwError } from './errors.ts';
+import type { MultiCharOperator, SingleCharOperator, Token } from './types.ts';
 
-const MULTI_OPS = ['||', '>>', '<=', '>=', '!=', '->'];
-const SINGLE_OPS = new Set(['{', '}', '[', ']', '(', ')', ':', ',', '=', '~', '&', '+']);
+const MULTI_OPS = new Set<string>(['||', '>>', '<=', '>=', '!=', '->']);
+const SINGLE_OPS = new Set<string>(['{', '}', '[', ']', '(', ')', ':', ',', '=', '~', '&', '+']);
 
-export function tokenize(source, file = '<input>') {
-  const tokens = [];
+function isMultiOp(s: string): s is MultiCharOperator {
+  return MULTI_OPS.has(s);
+}
+
+function isSingleOp(s: string): s is SingleCharOperator {
+  return SINGLE_OPS.has(s);
+}
+
+export function tokenize(source: string, file = '<input>'): Token[] {
+  const tokens: Token[] = [];
   let i = 0;
   let line = 1;
   let col = 1;
 
-  const push = (type, value, startLine, startCol, raw = value) => {
-    tokens.push({ type, value, raw, file, line: startLine, col: startCol });
-  };
-
   while (i < source.length) {
     const ch = source[i];
+    if (ch === undefined) break;
 
     // Whitespace
     if (ch === ' ' || ch === '\t' || ch === '\r') {
@@ -43,16 +49,16 @@ export function tokenize(source, file = '<input>') {
 
     // Multi-character operators
     const two = source.slice(i, i + 2);
-    if (MULTI_OPS.includes(two)) {
-      push('OP', two, startLine, startCol);
+    if (isMultiOp(two)) {
+      tokens.push({ type: 'OP', value: two, raw: two, file, line: startLine, col: startCol });
       i += 2;
       col += 2;
       continue;
     }
 
     // Single-character operators
-    if (SINGLE_OPS.has(ch)) {
-      push('OP', ch, startLine, startCol);
+    if (isSingleOp(ch)) {
+      tokens.push({ type: 'OP', value: ch, raw: ch, file, line: startLine, col: startCol });
       i += 1;
       col += 1;
       continue;
@@ -66,6 +72,7 @@ export function tokenize(source, file = '<input>') {
       let closed = false;
       while (i < source.length) {
         const c = source[i];
+        if (c === undefined) break;
         if (c === '\\') {
           const next = source[i + 1];
           if (next === 'n') val += '\n';
@@ -95,18 +102,18 @@ export function tokenize(source, file = '<input>') {
       if (!closed) {
         throw new FbwError('E_SYNTAX', 'Unterminated string literal', { file, line: startLine, col: startCol });
       }
-      push('STRING', val, startLine, startCol);
+      tokens.push({ type: 'STRING', value: val, raw: val, file, line: startLine, col: startCol });
       continue;
     }
 
     // USD budget ($1.50)
     if (ch === '$') {
       const m = source.slice(i + 1).match(/^\d+(?:\.\d+)?/);
-      if (!m) {
+      if (!m?.[0]) {
         throw new FbwError('E_SYNTAX', 'Expected numeric amount after "$"', { file, line: startLine, col: startCol });
       }
       const raw = '$' + m[0];
-      push('BUDGET', Number(m[0]), startLine, startCol, raw);
+      tokens.push({ type: 'BUDGET', value: Number(m[0]), raw, file, line: startLine, col: startCol });
       i += raw.length;
       col += raw.length;
       continue;
@@ -115,35 +122,39 @@ export function tokenize(source, file = '<input>') {
     // Numbers, durations (60s/5m/24h/100ms), percentages (80%)
     if (/\d/.test(ch)) {
       const m = source.slice(i).match(/^(\d+(?:\.\d+)?)(ms|s|m|h|%)?/);
-      const raw = m[0];
-      const num = Number(m[1]);
-      const unit = m[2];
-      if (unit === '%') {
-        push('PERCENT', num, startLine, startCol, raw);
-      } else if (unit === 'ms' || unit === 's' || unit === 'm' || unit === 'h') {
-        const mult = unit === 'ms' ? 1 : unit === 's' ? 1000 : unit === 'm' ? 60_000 : 3_600_000;
-        push('DURATION', { ms: num * mult, raw }, startLine, startCol, raw);
-      } else {
-        push('NUMBER', num, startLine, startCol, raw);
+      if (m?.[0] !== undefined && m[1] !== undefined) {
+        const raw = m[0];
+        const num = Number(m[1]);
+        const unit = m[2];
+        if (unit === '%') {
+          tokens.push({ type: 'PERCENT', value: num, raw, file, line: startLine, col: startCol });
+        } else if (unit === 'ms' || unit === 's' || unit === 'm' || unit === 'h') {
+          const mult = unit === 'ms' ? 1 : unit === 's' ? 1000 : unit === 'm' ? 60_000 : 3_600_000;
+          tokens.push({ type: 'DURATION', value: { ms: num * mult, raw }, raw, file, line: startLine, col: startCol });
+        } else {
+          tokens.push({ type: 'NUMBER', value: num, raw, file, line: startLine, col: startCol });
+        }
+        i += raw.length;
+        col += raw.length;
+        continue;
       }
-      i += raw.length;
-      col += raw.length;
-      continue;
     }
 
     // Identifiers & keywords
     if (/[A-Za-z_]/.test(ch)) {
       const m = source.slice(i).match(/^[A-Za-z_][A-Za-z0-9_-]*/);
-      const val = m[0];
-      push('IDENT', val, startLine, startCol);
-      i += val.length;
-      col += val.length;
-      continue;
+      if (m?.[0] !== undefined) {
+        const val = m[0];
+        tokens.push({ type: 'IDENT', value: val, raw: val, file, line: startLine, col: startCol });
+        i += val.length;
+        col += val.length;
+        continue;
+      }
     }
 
     throw new FbwError('E_SYNTAX', `Unexpected character "${ch}"`, { file, line: startLine, col: startCol });
   }
 
-  push('EOF', '', line, col);
+  tokens.push({ type: 'EOF', value: '', raw: '', file, line, col });
   return tokens;
 }

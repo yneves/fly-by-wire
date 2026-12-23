@@ -7,7 +7,7 @@ flight audit_modules in repo {
     disprove "any test failure or diff exceeding 280 LOC per lane"
   }
 
-  lanes modules = over glob("src/*.mjs", max: 4) as mod {
+  lanes modules = over glob("src/*.ts", max: 4) as mod {
     agent  "coder"
     owns   [mod]
     reads  ["SPEC.md"]
