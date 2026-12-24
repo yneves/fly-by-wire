@@ -31,16 +31,13 @@ pnpm install
 ### 1. Ground the repository airspace map against real on-disk imports
 ```sh
 pnpm run map:check
-# MAP OK  map=fbw_core  zones=7  beacons=3  files=21  edges=18  undeclared=0  hash=fbf8e0260d75
+# MAP OK  map=fbw_core  zones=7  beacons=3  files=24  edges=18  undeclared=0
 ```
 
-### 2. Formally prove a flight to its destination before takeoff
+### 2. Formally prove a flight (or v1.2 reused `map_template` + `procedure` + `auto_waves` flight)
 ```sh
 pnpm run prove:example
-# PROOF PROVEN  flight=harden_compiler_runtime  ir=75b3bc2e4006  proof=49972adb8476
-#   map=fbw_core (fbf8e0260d75)  destination=compiler_and_runtime_hardened
-#   states=18  maxSteps=6  maxLaneAttempts=8  worstCaseCost=$8.00 / $10.00
-#   [PROVEN] T0_MAP_GROUNDING .. T6_DESTINATION_REACHABLE_AND_DEADLOCK_FREE
+pnpm run prove:reuse
 ```
 
 ### 3. Export TLA+ and SMT-LIB2 formal models (for TLC / Z3)
@@ -67,11 +64,40 @@ pnpm fbw run flight.ir.json \
   --adapter dry-run --no-soak
 ```
 
-### 5. Run the strict typecheck and full test suite (46 tests, including real git worktree integration)
+### 5. Run the strict typecheck and full test suite (including real git worktree & v1.2 reuse tests)
 ```sh
 pnpm run typecheck
 pnpm test
 ```
+
+---
+
+## Reusable Charts, Procedures & `auto_waves()` (v1.2)
+
+Define reusable `envelope`, `pulse`, `vote`, `map_template`, and `procedure` libraries once and compose them across repositories via repo-contained `use` imports. All reuse desugars purely in Phase-1 into `flight-ir/v1` before `T0`–`T6`, Z3, and TLA+ TLC verification:
+
+```fbw
+use "./lib/gates.fbw" { envelope standard_repo, pulse fast, vote standard_verify }
+use "./lib/charts.fbw" as charts
+use "./lib/procedures.fbw" as proc
+
+map fbw_from_template from charts.layered_compiler(...)
+
+flight reuse_dogfood in standard_repo {
+  destination compiler_reuse_verified on fbw_from_template { ... }
+  # ...lanes...
+  sequence from proc.contract_fanout(
+    contract_lane: freeze_types,
+    work_waves:    auto_waves(from: fbw_from_template, exclude: [freeze_types]),
+    verify_vote:   standard_verify,
+    pulse_name:    fast,
+    soak_dur:      1m,
+    distill_dir:   "docs/regressions/"
+  )
+}
+```
+
+See [`examples/reuse-flight.fbw`](./examples/reuse-flight.fbw) and [`examples/lib/`](./examples/lib/) for a runnable, strictly grounded example.
 
 ---
 
@@ -106,11 +132,11 @@ fbw trace     <flight-log.ndjson>
 
 ## Project Layout
 
-- [`SPEC.md`](./SPEC.md) — Complete v1.1 EBNF grammar, static laws, diagnostic codes, IR/proof schemas, and runtime semantics.
+- [`SPEC.md`](./SPEC.md) — Complete v1.2 EBNF grammar, reuse semantics, static laws, diagnostic codes, IR/proof schemas, and runtime semantics.
 - [`bin/fbw.ts`](./bin/fbw.ts) — CLI entrypoint (native Node.js erasable TypeScript).
-- [`src/`](./src/) — Canonical domain types, lexer, parser, Phase-1 expander, static Preflight checker, map grounder, finite-state prover, TLA+/SMT-LIB2 exporters, IR serializer/validator, git worktree sandbox, Conductor runtime, NDJSON Flight Data Recorder, and ASCII trace renderer.
-- [`examples/`](./examples/) — Grounded repository envelope ([`repo.envelope.fbw`](./examples/repo.envelope.fbw)), self-grounded codebase map ([`repo.map.fbw`](./examples/repo.map.fbw)), formally proven destination flight ([`proven-flight.fbw`](./examples/proven-flight.fbw)), static flight ([`static-flight.fbw`](./examples/static-flight.fbw)), and generative fan-out flight ([`generative-flight.fbw`](./examples/generative-flight.fbw)).
-- [`tests/fbw-lang.test.ts`](./tests/fbw-lang.test.ts) — End-to-end unit, formal prover, exporter, CLI, anti-forgery, and real git worktree runtime tests.
+- [`src/`](./src/) — Canonical domain types, lexer, parser, secure `use` loader, template/`auto_waves` expander, Phase-1 expander, static Preflight checker, map grounder, finite-state prover, TLA+/SMT-LIB2 exporters, IR serializer/validator, git worktree sandbox, Conductor runtime, NDJSON Flight Data Recorder, and ASCII trace renderer.
+- [`examples/`](./examples/) — Grounded repository envelope ([`repo.envelope.fbw`](./examples/repo.envelope.fbw)), self-grounded codebase map ([`repo.map.fbw`](./examples/repo.map.fbw)), formally proven destination flight ([`proven-flight.fbw`](./examples/proven-flight.fbw)), v1.2 reuse dogfood flight ([`reuse-flight.fbw`](./examples/reuse-flight.fbw)) + shared library ([`examples/lib/`](./examples/lib/)), static flight ([`static-flight.fbw`](./examples/static-flight.fbw)), and generative fan-out flight ([`generative-flight.fbw`](./examples/generative-flight.fbw)).
+- [`tests/`](./tests/) — End-to-end unit, v1.2 reuse/security, formal prover, exporter, CLI, anti-forgery, and real git worktree runtime tests.
 
 ## License
 

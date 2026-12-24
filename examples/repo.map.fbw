@@ -12,6 +12,8 @@ map fbw_core {
   zone frontend [
     "src/lexer.ts",
     "src/parser.ts",
+    "src/loader.ts",
+    "src/templates.ts",
     "src/expander.ts",
     "src/checker.ts"
   ] tier internal depends [foundation]
@@ -38,7 +40,7 @@ map fbw_core {
   ] tier internal depends [foundation, frontend, formal, ir, runtime]
 
   zone specs [
-    "tests/fbw-lang.test.ts",
+    "tests/*.test.ts",
     "SPEC.md"
   ] tier contract depends [foundation, frontend, formal, ir, runtime, entry] restricted
 

@@ -1,0 +1,36 @@
+# Reusable parameterized flight procedures ("published SIDs / STARs").
+
+# Freeze contract -> Kahn-layered DAG waves -> dissimilar vote -> soak/land/wake
+procedure contract_fanout(contract_lane, work_waves, verify_vote, pulse_name, soak_dur, distill_dir) {
+  bar: freeze contract_lane under pulse_name
+    on flutter  -> reset bar max 1
+    on shock    -> abort
+    on limit(2) -> manual
+
+  waves work_waves under pulse_name
+    on flutter  -> reset bar max 1
+    on shock    -> abort
+    on limit(2) -> manual
+
+  bar: verify_vote
+    on clash -> back prev max 1
+
+  bar: ~soak(soak_dur)
+    >> land(serial, packet: ast)
+    >> wake(subtract: unused, distill: distill_dir)
+}
+
+# Pure DAG-driven fanout (auto_waves synthesizes every wave directly from repo.map.fbw)
+procedure auto_dag_flight(work_waves, verify_vote, pulse_name, soak_dur, distill_dir) {
+  waves work_waves under pulse_name
+    on flutter  -> reset bar max 1
+    on shock    -> abort
+    on limit(2) -> manual
+
+  bar: verify_vote
+    on clash -> back prev max 1
+
+  bar: ~soak(soak_dur)
+    >> land(serial, packet: ast)
+    >> wake(subtract: unused, distill: distill_dir)
+}

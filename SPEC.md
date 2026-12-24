@@ -1,4 +1,4 @@
-# Fly-by-Wire Progression Language (`*.fbw`) — Specification v1.1
+# Fly-by-Wire Progression Language (`*.fbw`) — Specification v1.2
 
 `*.fbw` is a declarative **progression language** for agentic software engineering, paired with a deterministic **Preflight Compiler**, an **Exhaustive Formal Prover** (`fbw prove`), **Map Grounding** (`fbw map-check`), and the **Conductor Runtime Host** (`fbw run`).
 
@@ -16,7 +16,12 @@ The core separation mirrors **GitHub Actions YAML ↔ Actions Runner** — or **
 ## 1. EBNF Grammar
 
 ```ebnf
-program       ::= ( envelope_decl | map_decl | flight_decl )* EOF
+program       ::= ( use_decl | envelope_decl | map_template_decl | map_decl | procedure_decl | pulse_decl | vote_decl | flight_decl )* EOF
+
+use_decl      ::= "use" STRING ( "as" IDENT | "{" import_item ( "," import_item )* "}" )?
+import_item   ::= import_kind? IDENT ( "as" IDENT )?
+import_kind   ::= "envelope" | "map" | "map_template" | "procedure" | "pulse" | "vote"
+qual_ident    ::= IDENT ( "." IDENT )?
 
 envelope_decl ::= "envelope" IDENT "{" envelope_item* "}"
 envelope_item ::= "tension" "<=" NUMBER
@@ -26,12 +31,21 @@ envelope_item ::= "tension" "<=" NUMBER
                 | "stale"   "<=" DURATION
                 | "lock"    string_or_list
 
+map_template_decl ::= "map_template" IDENT "(" param_list? ")" "{" map_template_item* "}"
+map_template_item ::= "zone" IDENT ref_or_str_list zone_mod*
+                    | "beacon" IDENT "kind" IDENT "covers" ident_or_list ( "min" PERCENT )?
+
 map_decl      ::= "map" IDENT "{" map_item* "}"
+                | "map" IDENT "from" qual_ident "(" map_arg_list? ")" ( "{" map_item* "}" )?
+map_arg_list  ::= IDENT ":" string_or_list ( "," IDENT ":" string_or_list )*
 map_item      ::= "zone" IDENT string_or_list zone_mod*
                 | "beacon" IDENT "kind" IDENT "covers" ident_or_list ( "min" PERCENT )?
 zone_mod      ::= "tier" IDENT | "depends" ident_or_list | "restricted"
 
-flight_decl   ::= "flight" IDENT ( "in" IDENT )? "{" flight_item* "}"
+procedure_decl ::= "procedure" IDENT "(" param_list? ")" "{" seq_entry* "}"
+param_list     ::= IDENT ( "," IDENT )*
+
+flight_decl   ::= "flight" IDENT ( "in" qual_ident )? "{" flight_item* "}"
 flight_item   ::= inline_env
                 | frame_decl
                 | dest_decl
@@ -48,7 +62,7 @@ frame_item    ::= "intent"   STRING
                 | "exclude"  string_or_list
                 | "disprove" STRING
 
-dest_decl     ::= "destination" IDENT "on" IDENT "{" dest_item* "}"
+dest_decl     ::= "destination" IDENT "on" qual_ident "{" dest_item* "}"
 dest_item     ::= "reach"    ident_or_list
                 | "preserve" ident_or_list
                 | "require"  "beacons" ident_or_list
@@ -79,26 +93,39 @@ vote_decl     ::= "vote" IDENT "{" vote_item* "}"
 vote_item     ::= "quorum" IDENT
                 | "channel" IDENT STRING ( "beacon" IDENT | "min" PERCENT | "blind" )*
 
-sequence_decl ::= "sequence" "{" bar_decl* "}"
-bar_decl      ::= "bar" NUMBER ":" bar_body
+sequence_decl ::= "sequence" "{" seq_entry* "}"
+                | "sequence" "from" qual_ident "(" proc_arg_list? ")"
+proc_arg_list ::= IDENT ":" proc_arg_val ( "," IDENT ":" proc_arg_val )*
+proc_arg_val  ::= auto_waves_expr | ident_list | STRING | DURATION | qual_ident
+seq_entry     ::= bar_decl | waves_decl
+waves_decl    ::= "waves" ( auto_waves_expr | IDENT ) bar_mods handler*
+auto_waves_expr ::= "auto_waves" "(" ( auto_waves_opt ( "," auto_waves_opt )* )? ")"
+auto_waves_opt ::= "from" ":" qual_ident
+                 | "lanes" ":" ident_or_list
+                 | "exclude" ":" ident_or_list
+                 | "window" ":" NUMBER
+                 | "mode" ":" ( "parallel" | "freeze_roots" )
+
+bar_decl      ::= "bar" NUMBER? ":" bar_body
 bar_body      ::= "freeze" IDENT bar_mods handler*
-                | "~" "soak" "(" DURATION ")" ( ">>" cadence_step )*
+                | "~" "soak" "(" ( DURATION | IDENT ) ")" ( ">>" cadence_step )*
                 | "(" IDENT ( "||" IDENT )* ")" bar_mods handler*
-                | IDENT ( "||" IDENT )* bar_mods handler*
-bar_mods      ::= ( "window" "<=" NUMBER )? ( "under" IDENT )?
+                | qual_ident ( "||" IDENT )* bar_mods handler*
+bar_mods      ::= ( "window" "<=" NUMBER )? ( "under" qual_ident )?
 cadence_step  ::= "land" "(" IDENT ( "," "packet" ":" IDENT )? ")"
                 | "wake" "(" ( wake_opt ( "," wake_opt )* )? ")"
-wake_opt      ::= "subtract" ":" IDENT | "distill" ":" STRING
+wake_opt      ::= "subtract" ":" IDENT | "distill" ":" ( STRING | IDENT )
 
 handler       ::= "on" event "->" action
 event         ::= "flutter" | "shock" | "clash" | "limit" "(" NUMBER ")"
-action        ::= ( "reset" | "back" ) "bar" NUMBER ( "max" NUMBER )?
+action        ::= ( "reset" | "back" ) ( "bar" NUMBER? | "prev" ) ( "max" NUMBER )?
                 | "split" "<=" NUMBER ( "max" NUMBER )?
                 | "manual"
                 | "abort"
 
 string_or_list  ::= STRING | "[" ( STRING ( "," STRING )* )? "]"
-ident_or_list   ::= IDENT  | "[" ( IDENT  ( "," IDENT  )* )? "]"
+ident_list      ::= "[" ( IDENT  ( "," IDENT  )* )? "]"
+ident_or_list   ::= IDENT  | ident_list
 ref_or_str_list ::= ( STRING | IDENT ) | "[" ( ( STRING | IDENT ) ( "," ( STRING | IDENT ) )* )? "]"
 ```
 
@@ -132,6 +159,14 @@ A pure **Phase-1 Expander** runs before static Preflight checking:
 - Each generated lane is materialized as `<group>[0]`, `<group>[1]`, ... with concrete `owns` and `reads`, and recorded under `expansions` in the compiled IR.
 - The resulting expanded flight is verified by the **exact same** static Preflight Checker as static scores.
 
+### Modular Reuse & Automatic DAG Wave Synthesis (v1.2)
+All v1.2 reuse primitives expand **totally and deterministically in Phase-1** before `expandFlight`, `checkFlight`, `proveFlight` (`T0`–`T6`), Z3 SMT-LIB2, and TLA+ TLC — keeping `flight-ir/v1` unchanged and verifying every synthesized schedule with the exact same formal prover:
+
+- **`use` imports (`src/loader.ts`):** Share top-level `envelope`, `map`, `map_template`, `procedure`, `pulse`, and `vote` blocks via bare (`use "./lib/gates.fbw"`), aliased (`use "./lib/charts.fbw" as charts`), or selective (`use "./lib/gates.fbw" { pulse fast, vote standard_verify }`) imports. Enforces repository-root `fs.realpathSync` containment (blocking `..`, absolute paths, non-`.fbw` files, and external symlinks with `E_LOCK_VIOLATION`), cycle detection + max depth `16` (`E_IMPORT_CYCLE`), diamond memoization, and CLI `--envelope` / `--map` authority supremacy.
+- **`map_template` & `map ... from ...` (`src/templates.ts`):** Parameterize reusable repository chart archetypes by zone path globs and instantiate them into concrete `MapAst` definitions (with optional extra `zone` / `beacon` overrides), then ground them normally with `fbw map-check --strict`.
+- **Parameterized `procedure` & `sequence from ...` (`src/templates.ts`):** Define non-recursive, declarative flight patterns using auto-numbered `bar:` entries and symbolic `reset bar` / `back prev` handlers.
+- **`waves auto_waves(...)` (`src/templates.ts`):** Synthesizes minimal-depth deterministic parallel bars from `map.zones[*].depends` using Kahn topological layering (breaking ties by lane declaration order, capping parallel bar `window <= min(|wave|, envelope.tension)`, and optionally emitting a single Wave-0 root as `freeze` under `mode: freeze_roots`). Rejects cyclic zone graphs (`E_MAP_CYCLE`) and uncharted lanes (`E_TEMPLATE_ERROR`).
+
 ---
 
 ## 3. Static Compile-Time Laws & Diagnostic Codes
@@ -155,6 +190,8 @@ A pure **Phase-1 Expander** runs before static Preflight checking:
 | `E_MAP_EMPTY_ZONE` | Strict Zone Grounding | Under `--strict` / `--strict-map`, a declared `map` zone matches 0 files on disk. |
 | `E_PROOF_FAILED` | Airworthiness Proof | Exhaustive model checker (`fbw prove`) refuted one or more formal theorems (`T0`–`T6`) with a concrete counterexample trace. |
 | `E_PROOF_STATE_LIMIT` | Bounded Verification | Finite-state exploration exceeded `maxStates` without concluding (`INCONCLUSIVE`; fail-closed). |
+| `E_IMPORT_CYCLE` | Acyclic Module Imports | Recursive `use` import cycle or import chain depth exceeding `MAX_IMPORT_DEPTH` (`16`). |
+| `E_TEMPLATE_ERROR` | Total Declarative Templates | Missing/unknown/empty `map_template` or `procedure` argument, wrong parameter type, ambiguous selective import, invalid `back prev` on bar 1, or uncharted lane in `auto_waves()`. |
 
 ---
 

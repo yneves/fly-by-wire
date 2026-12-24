@@ -2,7 +2,7 @@ import { FbwError } from './errors.ts';
 import type { MultiCharOperator, SingleCharOperator, Token } from './types.ts';
 
 const MULTI_OPS = new Set<string>(['||', '>>', '<=', '>=', '!=', '->']);
-const SINGLE_OPS = new Set<string>(['{', '}', '[', ']', '(', ')', ':', ',', '=', '~', '&', '+']);
+const SINGLE_OPS = new Set<string>(['{', '}', '[', ']', '(', ')', ':', ',', '=', '~', '&', '+', '.']);
 
 function isMultiOp(s: string): s is MultiCharOperator {
   return MULTI_OPS.has(s);

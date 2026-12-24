@@ -5,11 +5,12 @@ import { FbwError, formatDiagnostics } from './errors.ts';
 import { exportSmtLib2, exportTlaPlus } from './exporters.ts';
 import { globsMayOverlap, isEmptyOrDotPath, isUnsafeRepoPath, normalizePosix } from './globs.ts';
 import { compileFlightFile, validateCompiledIr, verifyIrHash } from './ir.ts';
+import { loadProgramFile } from './loader.ts';
 import { checkMap, groundMapToRepo } from './map.ts';
-import { parseSource } from './parser.ts';
 import { proveFlight } from './prover.ts';
 import { readFlightLog } from './recorder.ts';
 import { runFlight } from './runtime.ts';
+import { instantiateMaps, sanitizeQualifiedName } from './templates.ts';
 import { renderTrace } from './trace.ts';
 import type {
   AdapterName,
@@ -140,16 +141,20 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 function loadAuthoritativeMap(
   mapPath: string,
   expectedName: string | null = null,
-  loc: SourceLoc | null = null
+  loc: SourceLoc | null = null,
+  repoRoot: string = process.cwd()
 ): CompiledMap {
   const absMap = path.resolve(mapPath);
-  const parsedMap = parseSource(fs.readFileSync(absMap, 'utf8'), absMap);
-  if (parsedMap.maps.length === 0) {
+  const parsedMap = loadProgramFile(absMap, { repoRoot: path.resolve(repoRoot) });
+  const maps = instantiateMaps(parsedMap);
+  if (maps.length === 0) {
     throw new FbwError('E_SYNTAX', `Expected at least 1 map block in ${absMap}`, { file: absMap, line: 1, col: 1 });
   }
   const mapAst = expectedName
-    ? (parsedMap.maps.find((m) => m.name === expectedName) ?? null)
-    : (parsedMap.maps[0] ?? null);
+    ? (maps.find((m) => m.name === expectedName) ??
+      maps.find((m) => sanitizeQualifiedName(m.name) === sanitizeQualifiedName(expectedName)) ??
+      null)
+    : (maps[0] ?? null);
   if (!mapAst) {
     throw new FbwError(
       'E_UNKNOWN_REF',
@@ -157,7 +162,8 @@ function loadAuthoritativeMap(
       loc ?? { file: absMap, line: 1, col: 1 }
     );
   }
-  const checked = checkMap(mapAst);
+  const normalizedMap = mapAst.name.includes('.') ? { ...mapAst, name: sanitizeQualifiedName(mapAst.name) } : mapAst;
+  const checked = checkMap(normalizedMap);
   if (!checked.ok) {
     const first = checked.diagnostics[0];
     throw new FbwError(first?.code ?? 'E_SYNTAX', first?.message ?? 'Invalid map', first ?? null, checked.diagnostics);
@@ -232,13 +238,16 @@ function loadFlightOrIr(
     }
     if (opts.envelope) {
       const absEnv = path.resolve(opts.envelope);
-      const parsedEnv = parseSource(fs.readFileSync(absEnv, 'utf8'), absEnv);
+      const parsedEnv = loadProgramFile(absEnv, { repoRoot: path.resolve(opts.repo) });
       if (parsedEnv.envelopes.length === 0) {
         throw new FbwError('E_SYNTAX', `Expected at least 1 envelope block in ${absEnv}`, { file: absEnv, line: 1, col: 1 });
       }
       let repoEnv: EnvelopeAst | null;
       if (ir.envelope?.name && ir.envelope.name !== 'default') {
-        repoEnv = parsedEnv.envelopes.find((e) => e.name === ir.envelope.name) ?? null;
+        repoEnv =
+          parsedEnv.envelopes.find((e) => e.name === ir.envelope.name) ??
+          parsedEnv.envelopes.find((e) => sanitizeQualifiedName(e.name) === ir.envelope.name) ??
+          null;
         if (!repoEnv) {
           throw new FbwError(
             'E_UNKNOWN_REF',
@@ -334,7 +343,7 @@ function loadFlightOrIr(
 
     let authoritativeMap: CompiledMap | null = ir.map ?? null;
     if (opts.map) {
-      authoritativeMap = loadAuthoritativeMap(opts.map, ir.destination?.mapName ?? ir.map?.name ?? null, loc);
+      authoritativeMap = loadAuthoritativeMap(opts.map, ir.destination?.mapName ?? ir.map?.name ?? null, loc, opts.repo);
     }
 
     // Re-verify ALL static preflight invariants & authoritative map constraints on compiled IR!
@@ -414,14 +423,19 @@ export async function main(argv: readonly string[] = process.argv): Promise<numb
 
     if (cmd === 'map-check') {
       const absMap = path.resolve(firstTarget);
-      const parsedMap = parseSource(fs.readFileSync(absMap, 'utf8'), absMap);
-      if (parsedMap.maps.length === 0) {
+      const parsedMap = loadProgramFile(absMap, { repoRoot: path.resolve(opts.repo) });
+      const allInstantiated = instantiateMaps(parsedMap);
+      const realAbsMap = fs.realpathSync(absMap);
+      const localMaps = allInstantiated.filter((m) => m.loc.file === realAbsMap);
+      const mapsToCheck = localMaps.length > 0 ? localMaps : allInstantiated;
+      if (mapsToCheck.length === 0) {
         throw new FbwError('E_SYNTAX', `Expected at least 1 map block in ${absMap}`, { file: absMap, line: 1, col: 1 });
       }
       const results: MapCheckEntry[] = [];
       const allDiags: Diagnostic[] = [];
-      for (const mAst of parsedMap.maps) {
-        const checked = checkMap(mAst);
+      for (const mAst of mapsToCheck) {
+        const normalizedMap = mAst.name.includes('.') ? { ...mAst, name: sanitizeQualifiedName(mAst.name) } : mAst;
+        const checked = checkMap(normalizedMap);
         if (!checked.ok) {
           allDiags.push(...checked.diagnostics);
           results.push({ ok: false, map: mAst.name, diagnostics: checked.diagnostics });

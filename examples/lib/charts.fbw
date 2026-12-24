@@ -1,0 +1,22 @@
+# Reusable airspace map archetype ("sectional chart template") for layered compiler repositories.
+map_template layered_compiler(
+  foundation_paths,
+  frontend_paths,
+  formal_paths,
+  ir_paths,
+  runtime_paths,
+  entry_paths,
+  spec_paths
+) {
+  zone foundation [foundation_paths] tier contract
+  zone frontend   [frontend_paths]   tier internal depends [foundation]
+  zone formal     [formal_paths]     tier security depends [foundation]
+  zone ir         [ir_paths]         tier contract depends [foundation, frontend, formal]
+  zone runtime    [runtime_paths]    tier security depends [foundation, formal, ir]
+  zone entry      [entry_paths]      tier internal depends [foundation, frontend, formal, ir, runtime]
+  zone specs      [spec_paths]       tier contract depends [foundation, frontend, formal, ir, runtime, entry] restricted
+
+  beacon unit_suite kind det  covers [foundation, frontend, formal, ir, runtime, entry]
+  beacon mut_guard  kind mut  covers [frontend, formal, runtime] min 80%
+  beacon cold_audit kind cold covers [foundation, frontend, formal, ir, runtime, entry]
+}

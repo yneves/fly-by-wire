@@ -20,6 +20,7 @@ export {
   verifyIrHash,
 } from './ir.ts';
 export { tokenize } from './lexer.ts';
+export { loadProgramFile, MAX_IMPORT_DEPTH } from './loader.ts';
 export { checkMap, computeMapHash, extractRelativeImports, groundMapToRepo, verifyCompiledMap } from './map.ts';
 export { parseSource } from './parser.ts';
 export {
@@ -33,5 +34,6 @@ export {
 } from './prover.ts';
 export { FlightRecorder, readFlightLog } from './recorder.ts';
 export { runFlight } from './runtime.ts';
+export { expandTemplatesAndWaves, instantiateMaps, sanitizeQualifiedName } from './templates.ts';
 export { renderTrace } from './trace.ts';
 export type * from './types.ts';

@@ -1,0 +1,76 @@
+# Fly-by-Wire v1.2 Reuse Dogfood Flight:
+# Composes shared gates (`use`), a parameterized airspace chart (`map_template`),
+# a published flight `procedure`, and deterministic Kahn `auto_waves()` synthesis
+# directly against @yneves/fbw's live codebase.
+use "./lib/gates.fbw" { envelope standard_repo, pulse fast, vote standard_verify }
+use "./lib/charts.fbw" as charts
+use "./lib/procedures.fbw" as proc
+
+map fbw_from_template from charts.layered_compiler(
+  foundation_paths: ["src/types.ts", "src/errors.ts", "src/globs.ts", "src/recorder.ts", "src/trace.ts"],
+  frontend_paths:   ["src/lexer.ts", "src/parser.ts", "src/loader.ts", "src/templates.ts", "src/expander.ts", "src/checker.ts"],
+  formal_paths:     ["src/map.ts", "src/prover.ts", "src/exporters.ts"],
+  ir_paths:         ["src/ir.ts"],
+  runtime_paths:    ["src/sandbox.ts", "src/adapters.ts", "src/runtime.ts"],
+  entry_paths:      ["src/cli.ts", "src/index.ts", "bin/fbw.ts"],
+  spec_paths:       ["tests/*.test.ts", "SPEC.md"]
+)
+
+flight reuse_dogfood in standard_repo {
+  destination compiler_reuse_verified on fbw_from_template {
+    reach    [foundation, frontend, formal, ir, runtime]
+    preserve [specs]
+    require  beacons [unit_suite, mut_guard, cold_audit]
+    intent   "Dogfood v1.2 reuse: freeze foundation contract, then auto-schedule frontend||formal -> ir -> runtime waves"
+    exclude  ["website changes", "external dependencies"]
+  }
+
+  lane freeze_types {
+    agent  "coder"
+    owns   ["src/types.ts"]
+    reads  ["SPEC.md"]
+    budget $1.00
+    cmd    "true"
+  }
+
+  lane update_frontend {
+    agent  "coder"
+    owns   ["src/templates.ts"]
+    reads  ["src/types.ts"]
+    budget $1.00
+    cmd    "true"
+  }
+
+  lane update_formal {
+    agent  "coder"
+    owns   ["src/prover.ts"]
+    reads  ["src/types.ts"]
+    budget $1.00
+    cmd    "true"
+  }
+
+  lane update_ir {
+    agent  "coder"
+    owns   ["src/ir.ts"]
+    reads  ["src/templates.ts", "src/prover.ts"]
+    budget $1.00
+    cmd    "true"
+  }
+
+  lane update_runtime {
+    agent  "coder"
+    owns   ["src/runtime.ts"]
+    reads  ["src/ir.ts"]
+    budget $1.00
+    cmd    "true"
+  }
+
+  sequence from proc.contract_fanout(
+    contract_lane: freeze_types,
+    work_waves:    auto_waves(from: fbw_from_template, exclude: [freeze_types]),
+    verify_vote:   standard_verify,
+    pulse_name:    fast,
+    soak_dur:      1m,
+    distill_dir:   "docs/regressions/"
+  )
+}

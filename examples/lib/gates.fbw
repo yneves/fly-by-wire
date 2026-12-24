@@ -1,0 +1,24 @@
+# Reusable repository gates, envelopes, inner-loop pulse, and dissimilar vote channels.
+envelope standard_repo {
+  tension <= 3
+  measure <= 280 loc
+  budget  <= $15.00
+  stale   <= 24h
+  vote    >= 2 dissimilar
+  lock    "tests/spec/**"
+}
+
+pulse fast {
+  cmd               "true"
+  every             60s
+  timeout           60s
+  quarantine_flakes
+  error_hash <= 2
+}
+
+vote standard_verify {
+  quorum  unanimous
+  channel det  "true" beacon unit_suite
+  channel mut  "echo 'kill_rate=95%'" beacon mut_guard min 80%
+  channel cold "true" beacon cold_audit blind
+}

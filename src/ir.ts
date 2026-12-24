@@ -1,13 +1,13 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import { checkFlight, unifyEnvelopes } from './checker.ts';
 import { FbwError, makeDiagnostic } from './errors.ts';
 import { expandFlight } from './expander.ts';
 import { globsMayOverlap, isEmptyOrDotPath, isUnsafeRepoPath, normalizePosix } from './globs.ts';
+import { loadProgramFile } from './loader.ts';
 import { checkMap, groundMapToRepo, verifyCompiledMap } from './map.ts';
-import { parseSource } from './parser.ts';
 import { proveFlight, verifyProofHash } from './prover.ts';
+import { expandTemplatesAndWaves, instantiateMaps, sanitizeQualifiedName } from './templates.ts';
 import type {
   BarIr,
   CompileFlightFileOptions,
@@ -707,6 +707,9 @@ export function validateCompiledIr(
         diags.push(makeDiagnostic('E_SYNTAX', `Compiled IR freeze bar ${bar.number} cannot specify window`, loc));
       }
     } else if (bar.kind === 'parallel') {
+      if (bar.targets.length === 0) {
+        diags.push(makeDiagnostic('E_EMPTY_EXPANSION', `Compiled IR parallel bar ${bar.number} must target at least 1 lane`, loc));
+      }
       const seenTargets = new Set<string>();
       for (const t of bar.targets) {
         if (seenTargets.has(t)) diags.push(makeDiagnostic('E_DUPLICATE_DECL', `Compiled IR bar ${bar.number} lists duplicate lane "${t}"`, loc));
@@ -809,6 +812,28 @@ export function compileToIr(
   repoRoot: string,
   opts: CompileToIrOptions = {}
 ): FlightIr {
+  const needsPhase1Expansion = Boolean(
+    flightAst.sequenceFrom ||
+      flightAst.sequenceEntries?.some((e) => e.kind === 'waves' || Boolean(e.autoNumber)) ||
+      flightAst.bars.some(
+        (b) =>
+          Boolean(b.autoNumber) ||
+          b.handlers.some((h) => Boolean(h.targetRef)) ||
+          (b.kind === 'cadence' && (Boolean(b.soakRef) || Boolean(b.wake?.distillRef)))
+      )
+  );
+  let effectiveFlightAst = flightAst;
+  if (needsPhase1Expansion) {
+    const effTension = Math.min(
+      envelopeAst?.tension ?? Number.POSITIVE_INFINITY,
+      flightAst.envelopeOverrides?.tension ?? Number.POSITIVE_INFINITY
+    );
+    effectiveFlightAst = expandTemplatesAndWaves(flightAst, {
+      maps: opts.mapAst ? [opts.mapAst] : [],
+      maxTension: Number.isFinite(effTension) ? effTension : 3,
+    });
+  }
+
   let compiledMap: CompiledMap | null = opts.compiledMap ?? null;
   if (!compiledMap && opts.mapAst) {
     const mapRes = checkMap(opts.mapAst);
@@ -819,7 +844,7 @@ export function compileToIr(
     compiledMap = mapRes.compiledMap;
   }
 
-  const { flight: expanded, diagnostics: expDiags } = expandFlight(flightAst, repoRoot);
+  const { flight: expanded, diagnostics: expDiags } = expandFlight(effectiveFlightAst, repoRoot);
   const check = checkFlight(expanded, envelopeAst, expDiags, compiledMap);
   if (!check.ok) {
     const first = check.diagnostics[0];
@@ -1005,9 +1030,9 @@ export function compileFlightFile(
     groundMap = true,
   }: CompileFlightFileOptions = {}
 ): FlightIr {
+  const absRepo = path.resolve(repoRoot);
   const absFlight = path.resolve(flightPath);
-  const flightSrc = fs.readFileSync(absFlight, 'utf8');
-  const parsedFlight = parseSource(flightSrc, absFlight);
+  const parsedFlight = loadProgramFile(absFlight, { repoRoot: absRepo });
 
   const flightAst = parsedFlight.flights[0];
   if (parsedFlight.flights.length !== 1 || !flightAst) {
@@ -1018,19 +1043,23 @@ export function compileFlightFile(
     );
   }
 
+  const flightMaps = instantiateMaps(parsedFlight);
   let envAst: EnvelopeFieldsInput | null = null;
 
   if (envelopePath) {
     const absEnv = path.resolve(envelopePath);
-    const envSrc = fs.readFileSync(absEnv, 'utf8');
-    const parsedEnv = parseSource(envSrc, absEnv);
+    const parsedEnv = loadProgramFile(absEnv, { repoRoot: absRepo });
     const firstEnv = parsedEnv.envelopes[0];
     if (!firstEnv) {
       throw new FbwError('E_SYNTAX', `Expected at least 1 envelope block in ${absEnv}`, { file: absEnv, line: 1, col: 1 });
     }
     let resolvedBaseEnv: EnvelopeFieldsInput;
     if (flightAst.baseEnvelope) {
-      const found = parsedEnv.envelopes.find((e) => e.name === flightAst.baseEnvelope) ?? null;
+      const targetEnvName = flightAst.baseEnvelope;
+      const found =
+        parsedEnv.envelopes.find((e) => e.name === targetEnvName) ??
+        parsedEnv.envelopes.find((e) => sanitizeQualifiedName(e.name) === sanitizeQualifiedName(targetEnvName)) ??
+        null;
       if (!found) {
         throw new FbwError(
           'E_UNKNOWN_REF',
@@ -1044,10 +1073,11 @@ export function compileFlightFile(
     }
     envAst = resolvedBaseEnv;
 
-    // In-file envelope blocks may only tighten the authoritative --envelope, never shadow/weaken it.
+    // In-file or imported envelope blocks may only tighten the authoritative --envelope, never shadow/weaken it.
     if (parsedFlight.envelopes.length > 0) {
       const inFile = flightAst.baseEnvelope
-        ? parsedFlight.envelopes.find((e) => e.name === resolvedBaseEnv.name)
+        ? (parsedFlight.envelopes.find((e) => e.name === flightAst.baseEnvelope) ??
+          parsedFlight.envelopes.find((e) => e.name === resolvedBaseEnv.name))
         : (parsedFlight.envelopes.find((e) => e.name === resolvedBaseEnv.name) ?? parsedFlight.envelopes[0]);
       if (inFile) {
         const diags: Diagnostic[] = [];
@@ -1076,17 +1106,27 @@ export function compileFlightFile(
     envAst = parsedFlight.envelopes[0] ?? null;
   }
 
+  if (envAst?.name && envAst.name.includes('.')) {
+    envAst = { ...envAst, name: sanitizeQualifiedName(envAst.name) };
+  }
+
   let mapAst: MapAst | null = null;
+  let availableMaps: MapAst[] = [...flightMaps];
   if (mapPath) {
     const absMap = path.resolve(mapPath);
-    const mapSrc = fs.readFileSync(absMap, 'utf8');
-    const parsedMap = parseSource(mapSrc, absMap);
-    if (parsedMap.maps.length === 0) {
+    const parsedMap = loadProgramFile(absMap, { repoRoot: absRepo });
+    const loadedMaps = instantiateMaps(parsedMap);
+    if (loadedMaps.length === 0) {
       throw new FbwError('E_SYNTAX', `Expected at least 1 map block in ${absMap}`, { file: absMap, line: 1, col: 1 });
     }
+    // Authoritative --map strictly governs map resolution (imported flight maps cannot shadow or hijack auto_waves)
+    availableMaps = [...loadedMaps];
     if (flightAst.destination) {
       const targetMapName = flightAst.destination.mapName;
-      mapAst = parsedMap.maps.find((m) => m.name === targetMapName) ?? null;
+      mapAst =
+        loadedMaps.find((m) => m.name === targetMapName) ??
+        loadedMaps.find((m) => sanitizeQualifiedName(m.name) === sanitizeQualifiedName(targetMapName)) ??
+        null;
       if (!mapAst) {
         throw new FbwError(
           'E_UNKNOWN_REF',
@@ -1095,11 +1135,11 @@ export function compileFlightFile(
         );
       }
     } else {
-      mapAst = parsedMap.maps[0] ?? null;
+      mapAst = loadedMaps[0] ?? null;
     }
   } else if (flightAst.destination) {
     const targetMapName = flightAst.destination.mapName;
-    mapAst = parsedFlight.maps.find((m) => m.name === targetMapName) ?? null;
+    mapAst = flightMaps.find((m) => m.name === targetMapName) ?? null;
     if (!mapAst) {
       throw new FbwError(
         'E_UNKNOWN_REF',
@@ -1107,11 +1147,28 @@ export function compileFlightFile(
         flightAst.destination.loc
       );
     }
-  } else if (parsedFlight.maps.length > 0) {
-    mapAst = parsedFlight.maps[0] ?? null;
+  } else if (flightMaps.length > 0) {
+    mapAst = flightMaps[0] ?? null;
   }
 
-  return compileToIr(flightAst, envAst, path.resolve(repoRoot), {
+  if (mapAst && mapAst.name.includes('.')) {
+    mapAst = { ...mapAst, name: sanitizeQualifiedName(mapAst.name) };
+  }
+
+  const effTension = Math.min(
+    envAst?.tension ?? Number.POSITIVE_INFINITY,
+    flightAst.envelopeOverrides?.tension ?? Number.POSITIVE_INFINITY
+  );
+  const expandedFlightAst = expandTemplatesAndWaves(flightAst, {
+    maps: availableMaps,
+    authoritativeMap: Boolean(mapPath),
+    procedures: parsedFlight.procedures,
+    pulses: parsedFlight.pulses,
+    votes: parsedFlight.votes,
+    maxTension: Number.isFinite(effTension) ? effTension : 3,
+  });
+
+  return compileToIr(expandedFlightAst, envAst, absRepo, {
     mapAst,
     prove,
     allowRefuted,

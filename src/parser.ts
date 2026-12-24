@@ -2,6 +2,8 @@ import { FbwError } from './errors.ts';
 import { tokenize } from './lexer.ts';
 import type {
   ActionBarAst,
+  AutoWavesMode,
+  AutoWavesSpecAst,
   BarAst,
   CadenceBarAst,
   DestinationAst,
@@ -12,6 +14,9 @@ import type {
   HandlerAction,
   HandlerAst,
   HandlerEvent,
+  HandlerTargetRef,
+  ImportDeclKind,
+  ImportItemAst,
   InlineEnvelopeAst,
   LandSpecAst,
   LaneAst,
@@ -20,18 +25,33 @@ import type {
   LaneGroupSource,
   MapAst,
   MapBeaconAst,
+  MapInstantiationAst,
+  MapTemplateAst,
+  MapTemplateZoneAst,
   MapZoneAst,
+  ProcedureArgValue,
+  ProcedureAst,
+  ProcedureCallAst,
   ProgramAst,
   PulseAst,
   RefOrString,
+  SequenceEntryAst,
   SourceLoc,
   Token,
   TokenOfType,
   TokenType,
+  UseImportAst,
   VoteAst,
   VoteChannelAst,
   WakeSpecAst,
+  WavesBarAst,
 } from './types.ts';
+
+const IMPORT_DECL_KINDS = new Set<string>(['envelope', 'map', 'map_template', 'procedure', 'pulse', 'vote']);
+
+function isImportDeclKind(value: string): value is ImportDeclKind {
+  return IMPORT_DECL_KINDS.has(value);
+}
 
 function isTokenOfType<K extends TokenType>(token: Token, type: K): token is TokenOfType<K> {
   return token.type === type;
@@ -104,28 +124,78 @@ class Parser {
     throw new FbwError('E_SYNTAX', `Expected ${want}, got ${t.type} "${t.raw}"`, this.loc(t));
   }
 
+  private parseQualifiedIdent(desc = 'identifier'): string {
+    let value = this.expect('IDENT', undefined, desc).value;
+    if (this.eat('OP', '.')) {
+      const member = this.expect('IDENT', undefined, 'member identifier').value;
+      value = `${value}.${member}`;
+    }
+    return value;
+  }
+
   parseProgram(): ProgramAst {
+    const imports: UseImportAst[] = [];
     const envelopes: EnvelopeAst[] = [];
     const maps: MapAst[] = [];
+    const mapTemplates: MapTemplateAst[] = [];
+    const mapInstantiations: MapInstantiationAst[] = [];
+    const procedures: ProcedureAst[] = [];
+    const pulses: PulseAst[] = [];
+    const votes: VoteAst[] = [];
     const flights: FlightAst[] = [];
     const seenEnvelopes = new Set<string>();
     const seenMaps = new Set<string>();
+    const seenMapTemplates = new Set<string>();
+    const seenProcedures = new Set<string>();
+    const seenPulses = new Set<string>();
+    const seenVotes = new Set<string>();
     const seenFlights = new Set<string>();
     while (!this.is('EOF')) {
-      if (this.is('IDENT', 'envelope')) {
+      if (this.is('IDENT', 'use')) {
+        imports.push(this.parseUseImport());
+      } else if (this.is('IDENT', 'envelope')) {
         const env = this.parseEnvelope();
         if (seenEnvelopes.has(env.name)) {
           throw new FbwError('E_DUPLICATE_DECL', `Duplicate top-level envelope "${env.name}"`, env.loc);
         }
         seenEnvelopes.add(env.name);
         envelopes.push(env);
+      } else if (this.is('IDENT', 'map_template')) {
+        const tmpl = this.parseMapTemplate();
+        if (seenMapTemplates.has(tmpl.name)) {
+          throw new FbwError('E_DUPLICATE_DECL', `Duplicate top-level map_template "${tmpl.name}"`, tmpl.loc);
+        }
+        seenMapTemplates.add(tmpl.name);
+        mapTemplates.push(tmpl);
       } else if (this.is('IDENT', 'map')) {
-        const mp = this.parseMap();
+        const mp = this.parseMapOrInstantiation();
         if (seenMaps.has(mp.name)) {
           throw new FbwError('E_DUPLICATE_DECL', `Duplicate top-level map "${mp.name}"`, mp.loc);
         }
         seenMaps.add(mp.name);
-        maps.push(mp);
+        if (mp.kind === 'map') maps.push(mp);
+        else mapInstantiations.push(mp);
+      } else if (this.is('IDENT', 'procedure')) {
+        const proc = this.parseProcedure();
+        if (seenProcedures.has(proc.name)) {
+          throw new FbwError('E_DUPLICATE_DECL', `Duplicate top-level procedure "${proc.name}"`, proc.loc);
+        }
+        seenProcedures.add(proc.name);
+        procedures.push(proc);
+      } else if (this.is('IDENT', 'pulse')) {
+        const p = this.parsePulse();
+        if (seenPulses.has(p.name)) {
+          throw new FbwError('E_DUPLICATE_DECL', `Duplicate top-level pulse "${p.name}"`, p.loc);
+        }
+        seenPulses.add(p.name);
+        pulses.push(p);
+      } else if (this.is('IDENT', 'vote')) {
+        const v = this.parseVote();
+        if (seenVotes.has(v.name)) {
+          throw new FbwError('E_DUPLICATE_DECL', `Duplicate top-level vote "${v.name}"`, v.loc);
+        }
+        seenVotes.add(v.name);
+        votes.push(v);
       } else if (this.is('IDENT', 'flight')) {
         const flight = this.parseFlight();
         if (seenFlights.has(flight.name)) {
@@ -135,32 +205,88 @@ class Parser {
         flights.push(flight);
       } else {
         const t = this.peek();
-        throw new FbwError('E_SYNTAX', `Expected "envelope", "map", or "flight", got "${t.raw}"`, this.loc(t));
+        throw new FbwError(
+          'E_SYNTAX',
+          `Expected "use", "envelope", "map", "map_template", "procedure", "pulse", "vote", or "flight", got "${t.raw}"`,
+          this.loc(t)
+        );
       }
     }
-    return { envelopes, maps, flights };
+    return {
+      imports,
+      envelopes,
+      maps,
+      mapTemplates,
+      mapInstantiations,
+      procedures,
+      pulses,
+      votes,
+      flights,
+    };
   }
 
-  private parseIdentList(): string[] {
-    if (this.eat('OP', '[')) {
-      const items: string[] = [];
-      if (!this.is('OP', ']')) {
+  private parseUseImport(): UseImportAst {
+    const start = this.expect('IDENT', 'use');
+    const importPath = this.expect('STRING', undefined, 'import file path').value;
+    let alias: string | null = null;
+    let items: ImportItemAst[] | null = null;
+
+    if (this.eat('IDENT', 'as')) {
+      alias = this.expect('IDENT', undefined, 'import alias').value;
+    } else if (this.eat('OP', '{')) {
+      items = [];
+      if (!this.is('OP', '}')) {
         do {
-          items.push(this.expect('IDENT', undefined, 'identifier').value);
+          const firstTok = this.expect('IDENT', undefined, 'import symbol or declaration kind');
+          let kind: ImportDeclKind | null = null;
+          let name: string;
+          if (isImportDeclKind(firstTok.value) && this.is('IDENT') && !this.is('IDENT', 'as')) {
+            kind = firstTok.value;
+            name = this.expect('IDENT', undefined, 'imported symbol name').value;
+          } else {
+            name = firstTok.value;
+          }
+          let itemAlias: string | null = null;
+          if (this.eat('IDENT', 'as')) {
+            itemAlias = this.expect('IDENT', undefined, 'import item alias').value;
+          }
+          items.push({ kind, name, alias: itemAlias, loc: this.loc(firstTok) });
         } while (this.eat('OP', ','));
       }
-      this.expect('OP', ']');
-      return items;
+      this.expect('OP', '}');
+      if (items.length === 0) {
+        throw new FbwError('E_SYNTAX', `Selective import from "${importPath}" cannot be empty`, this.loc(start));
+      }
     }
-    return [this.expect('IDENT', undefined, 'identifier').value];
+
+    return { kind: 'use', path: importPath, alias, items, loc: this.loc(start) };
   }
 
-  private parseMap(): MapAst {
-    const start = this.expect('IDENT', 'map');
-    const name = this.expect('IDENT', undefined, 'map name').value;
+  private parseParamList(): string[] {
+    this.expect('OP', '(');
+    const params: string[] = [];
+    const seen = new Set<string>();
+    if (!this.is('OP', ')')) {
+      do {
+        const tok = this.expect('IDENT', undefined, 'parameter name');
+        if (seen.has(tok.value)) {
+          throw new FbwError('E_DUPLICATE_DECL', `Duplicate parameter "${tok.value}"`, this.loc(tok));
+        }
+        seen.add(tok.value);
+        params.push(tok.value);
+      } while (this.eat('OP', ','));
+    }
+    this.expect('OP', ')');
+    return params;
+  }
+
+  private parseMapTemplate(): MapTemplateAst {
+    const start = this.expect('IDENT', 'map_template');
+    const name = this.expect('IDENT', undefined, 'map_template name').value;
+    const params = this.parseParamList();
     this.expect('OP', '{');
 
-    const zones: MapZoneAst[] = [];
+    const zones: MapTemplateZoneAst[] = [];
     const beacons: MapBeaconAst[] = [];
     const seenZones = new Set<string>();
     const seenBeacons = new Set<string>();
@@ -171,10 +297,10 @@ class Parser {
         const zNameTok = this.expect('IDENT', undefined, 'zone name');
         const zName = zNameTok.value;
         if (seenZones.has(zName)) {
-          throw new FbwError('E_DUPLICATE_DECL', `Duplicate zone "${zName}" in map "${name}"`, this.loc(zNameTok));
+          throw new FbwError('E_DUPLICATE_DECL', `Duplicate zone "${zName}" in map_template "${name}"`, this.loc(zNameTok));
         }
         seenZones.add(zName);
-        const globs = this.parseStringList();
+        const globs = this.parseRefOrStringList();
         let tier = 'internal';
         let hasTier = false;
         const depends: string[] = [];
@@ -206,27 +332,129 @@ class Parser {
           loc: this.loc(t),
         });
       } else if (this.eat('IDENT', 'beacon')) {
-        const bNameTok = this.expect('IDENT', undefined, 'beacon name');
-        const bName = bNameTok.value;
-        if (seenBeacons.has(bName)) {
-          throw new FbwError('E_DUPLICATE_DECL', `Duplicate beacon "${bName}" in map "${name}"`, this.loc(bNameTok));
+        beacons.push(this.parseBeacon(name, seenBeacons, t));
+      } else {
+        throw new FbwError('E_SYNTAX', `Expected "zone" or "beacon" inside map_template "${name}", got "${t.raw}"`, this.loc(t));
+      }
+    }
+
+    this.expect('OP', '}');
+    return { kind: 'map_template', name, params, zones, beacons, loc: this.loc(start) };
+  }
+
+  private parseBeacon(ownerName: string, seenBeacons: Set<string>, startTok: Token): MapBeaconAst {
+    const bNameTok = this.expect('IDENT', undefined, 'beacon name');
+    const bName = bNameTok.value;
+    if (seenBeacons.has(bName)) {
+      throw new FbwError('E_DUPLICATE_DECL', `Duplicate beacon "${bName}" in map "${ownerName}"`, this.loc(bNameTok));
+    }
+    seenBeacons.add(bName);
+    this.expect('IDENT', 'kind', '"kind"');
+    const chKind = this.expect('IDENT', undefined, 'beacon channel kind').value;
+    this.expect('IDENT', 'covers', '"covers"');
+    const covers = this.parseIdentList();
+    let minKillRate: number | null = null;
+    if (this.eat('IDENT', 'min')) {
+      minKillRate = this.expect('PERCENT', undefined, 'percentage').value;
+    }
+    return {
+      name: bName,
+      kind: chKind,
+      covers: [...new Set(covers)],
+      minKillRate,
+      loc: this.loc(startTok),
+    };
+  }
+
+  private parseProcedure(): ProcedureAst {
+    const start = this.expect('IDENT', 'procedure');
+    const name = this.expect('IDENT', undefined, 'procedure name').value;
+    const params = this.parseParamList();
+    this.expect('OP', '{');
+    const body: SequenceEntryAst[] = [];
+    while (!this.is('OP', '}') && !this.is('EOF')) {
+      body.push(this.parseSequenceEntry());
+    }
+    this.expect('OP', '}');
+    return { kind: 'procedure', name, params, body, loc: this.loc(start) };
+  }
+
+  private parseIdentList(): string[] {
+    if (this.eat('OP', '[')) {
+      const items: string[] = [];
+      if (!this.is('OP', ']')) {
+        do {
+          items.push(this.expect('IDENT', undefined, 'identifier').value);
+        } while (this.eat('OP', ','));
+      }
+      this.expect('OP', ']');
+      return items;
+    }
+    return [this.expect('IDENT', undefined, 'identifier').value];
+  }
+
+  private parseMapOrInstantiation(): MapAst | MapInstantiationAst {
+    const start = this.expect('IDENT', 'map');
+    const name = this.expect('IDENT', undefined, 'map name').value;
+
+    if (this.eat('IDENT', 'from')) {
+      const templateName = this.parseQualifiedIdent('map_template name');
+      this.expect('OP', '(');
+      const args: Record<string, string[]> = Object.create(null);
+      if (!this.is('OP', ')')) {
+        do {
+          const argTok = this.expect('IDENT', undefined, 'template argument name');
+          if (Object.hasOwn(args, argTok.value)) {
+            throw new FbwError('E_DUPLICATE_DECL', `Duplicate map_template argument "${argTok.value}"`, this.loc(argTok));
+          }
+          this.expect('OP', ':');
+          args[argTok.value] = this.parseStringList();
+        } while (this.eat('OP', ','));
+      }
+      this.expect('OP', ')');
+
+      const extraZones: MapZoneAst[] = [];
+      const extraBeacons: MapBeaconAst[] = [];
+      if (this.eat('OP', '{')) {
+        const seenZones = new Set<string>();
+        const seenBeacons = new Set<string>();
+        while (!this.is('OP', '}') && !this.is('EOF')) {
+          const t = this.peek();
+          if (this.eat('IDENT', 'zone')) {
+            extraZones.push(this.parseMapZone(name, seenZones, t));
+          } else if (this.eat('IDENT', 'beacon')) {
+            extraBeacons.push(this.parseBeacon(name, seenBeacons, t));
+          } else {
+            throw new FbwError('E_SYNTAX', `Expected "zone" or "beacon" inside map "${name}", got "${t.raw}"`, this.loc(t));
+          }
         }
-        seenBeacons.add(bName);
-        this.expect('IDENT', 'kind', '"kind"');
-        const chKind = this.expect('IDENT', undefined, 'beacon channel kind').value;
-        this.expect('IDENT', 'covers', '"covers"');
-        const covers = this.parseIdentList();
-        let minKillRate: number | null = null;
-        if (this.eat('IDENT', 'min')) {
-          minKillRate = this.expect('PERCENT', undefined, 'percentage').value;
-        }
-        beacons.push({
-          name: bName,
-          kind: chKind,
-          covers: [...new Set(covers)],
-          minKillRate,
-          loc: this.loc(t),
-        });
+        this.expect('OP', '}');
+      }
+
+      return {
+        kind: 'map_from',
+        name,
+        templateName,
+        args,
+        extraZones,
+        extraBeacons,
+        loc: this.loc(start),
+      };
+    }
+
+    this.expect('OP', '{');
+
+    const zones: MapZoneAst[] = [];
+    const beacons: MapBeaconAst[] = [];
+    const seenZones = new Set<string>();
+    const seenBeacons = new Set<string>();
+
+    while (!this.is('OP', '}') && !this.is('EOF')) {
+      const t = this.peek();
+      if (this.eat('IDENT', 'zone')) {
+        zones.push(this.parseMapZone(name, seenZones, t));
+      } else if (this.eat('IDENT', 'beacon')) {
+        beacons.push(this.parseBeacon(name, seenBeacons, t));
       } else {
         throw new FbwError('E_SYNTAX', `Expected "zone" or "beacon" inside map "${name}", got "${t.raw}"`, this.loc(t));
       }
@@ -242,11 +470,51 @@ class Parser {
     };
   }
 
+  private parseMapZone(mapName: string, seenZones: Set<string>, startTok: Token): MapZoneAst {
+    const zNameTok = this.expect('IDENT', undefined, 'zone name');
+    const zName = zNameTok.value;
+    if (seenZones.has(zName)) {
+      throw new FbwError('E_DUPLICATE_DECL', `Duplicate zone "${zName}" in map "${mapName}"`, this.loc(zNameTok));
+    }
+    seenZones.add(zName);
+    const globs = this.parseStringList();
+    let tier = 'internal';
+    let hasTier = false;
+    const depends: string[] = [];
+    let restricted = false;
+
+    while (this.is('IDENT', 'tier') || this.is('IDENT', 'depends') || this.is('IDENT', 'restricted')) {
+      if (this.eat('IDENT', 'tier')) {
+        if (hasTier) {
+          throw new FbwError('E_DUPLICATE_DECL', `Duplicate "tier" modifier on zone "${zName}"`, this.loc());
+        }
+        hasTier = true;
+        tier = this.expect('IDENT', undefined, 'zone tier').value;
+      } else if (this.eat('IDENT', 'depends')) {
+        depends.push(...this.parseIdentList());
+      } else if (this.eat('IDENT', 'restricted')) {
+        if (restricted) {
+          throw new FbwError('E_DUPLICATE_DECL', `Duplicate "restricted" modifier on zone "${zName}"`, this.loc());
+        }
+        restricted = true;
+      }
+    }
+
+    return {
+      name: zName,
+      globs,
+      tier,
+      depends: [...new Set(depends)],
+      restricted,
+      loc: this.loc(startTok),
+    };
+  }
+
   private parseDestination(): DestinationAst {
     const start = this.expect('IDENT', 'destination');
     const name = this.expect('IDENT', undefined, 'destination name').value;
     this.expect('IDENT', 'on', '"on"');
-    const mapName = this.expect('IDENT', undefined, 'map name').value;
+    const mapName = this.parseQualifiedIdent('map name');
     this.expect('OP', '{');
 
     const reach: string[] = [];
@@ -395,7 +663,7 @@ class Parser {
     const name = this.expect('IDENT', undefined, 'flight name').value;
     let baseEnvelope: string | null = null;
     if (this.eat('IDENT', 'in')) {
-      baseEnvelope = this.expect('IDENT', undefined, 'envelope name').value;
+      baseEnvelope = this.parseQualifiedIdent('envelope name');
     }
     this.expect('OP', '{');
 
@@ -407,6 +675,8 @@ class Parser {
     const pulses: PulseAst[] = [];
     const votes: VoteAst[] = [];
     let bars: BarAst[] = [];
+    let sequenceEntries: SequenceEntryAst[] = [];
+    let sequenceFrom: ProcedureCallAst | null = null;
 
     let hasSequence = false;
     while (!this.is('OP', '}') && !this.is('EOF')) {
@@ -439,7 +709,10 @@ class Parser {
           throw new FbwError('E_DUPLICATE_DECL', 'Duplicate "sequence" block inside flight', this.loc(t));
         }
         hasSequence = true;
-        bars = this.parseSequence();
+        const seq = this.parseSequenceBlock();
+        bars = seq.bars;
+        sequenceEntries = seq.entries;
+        sequenceFrom = seq.from;
       } else {
         throw new FbwError('E_SYNTAX', `Unexpected declaration "${t.raw}" inside flight`, this.loc(t));
       }
@@ -459,6 +732,8 @@ class Parser {
       pulses,
       votes,
       bars,
+      sequenceEntries,
+      sequenceFrom,
     };
   }
 
@@ -709,20 +984,174 @@ class Parser {
     };
   }
 
-  private parseSequence(): BarAst[] {
-    this.expect('IDENT', 'sequence');
+  private parseSequenceBlock(): {
+    readonly bars: BarAst[];
+    readonly entries: SequenceEntryAst[];
+    readonly from: ProcedureCallAst | null;
+  } {
+    const start = this.expect('IDENT', 'sequence');
+    if (this.eat('IDENT', 'from')) {
+      const procName = this.parseQualifiedIdent('procedure name');
+      this.expect('OP', '(');
+      const args: Record<string, ProcedureArgValue> = Object.create(null);
+      if (!this.is('OP', ')')) {
+        do {
+          const argTok = this.expect('IDENT', undefined, 'procedure argument name');
+          if (Object.hasOwn(args, argTok.value)) {
+            throw new FbwError('E_DUPLICATE_DECL', `Duplicate procedure argument "${argTok.value}"`, this.loc(argTok));
+          }
+          this.expect('OP', ':');
+          args[argTok.value] = this.parseProcedureArgValue();
+        } while (this.eat('OP', ','));
+      }
+      this.expect('OP', ')');
+      return {
+        bars: [],
+        entries: [],
+        from: { kind: 'procedure_call', name: procName, args, loc: this.loc(start) },
+      };
+    }
+
     this.expect('OP', '{');
+    const entries: SequenceEntryAst[] = [];
     const bars: BarAst[] = [];
     while (!this.is('OP', '}') && !this.is('EOF')) {
-      bars.push(this.parseBar());
+      const entry = this.parseSequenceEntry();
+      entries.push(entry);
+      if (entry.kind !== 'waves') bars.push(entry);
     }
     this.expect('OP', '}');
-    return bars;
+    return { bars, entries, from: null };
+  }
+
+  private parseProcedureArgValue(): ProcedureArgValue {
+    const t = this.peek();
+    if (this.is('IDENT', 'auto_waves')) {
+      const spec = this.parseAutoWavesSpec();
+      return { kind: 'auto_waves', spec, loc: spec.loc };
+    }
+    if (this.is('OP', '[')) {
+      const values = this.parseIdentList();
+      return { kind: 'ident_list', values, loc: this.loc(t) };
+    }
+    if (t.type === 'STRING') {
+      this.next();
+      return { kind: 'string', value: t.value, loc: this.loc(t) };
+    }
+    if (t.type === 'DURATION') {
+      this.next();
+      return { kind: 'duration', value: t.value, loc: this.loc(t) };
+    }
+    if (t.type === 'IDENT') {
+      const value = this.parseQualifiedIdent('argument value');
+      return { kind: 'ident', value, loc: this.loc(t) };
+    }
+    throw new FbwError('E_SYNTAX', `Unexpected procedure argument value "${t.raw}"`, this.loc(t));
+  }
+
+  private parseAutoWavesSpec(): AutoWavesSpecAst {
+    const start = this.expect('IDENT', 'auto_waves');
+    this.expect('OP', '(');
+    let mapName: string | null = null;
+    let lanes: string[] | null = null;
+    const exclude: string[] = [];
+    let window: number | null = null;
+    let mode: AutoWavesMode = 'parallel';
+
+    if (!this.is('OP', ')')) {
+      do {
+        const optTok = this.expect('IDENT', undefined, 'auto_waves option');
+        const opt = optTok.value;
+        this.expect('OP', ':');
+        if (opt === 'from') {
+          mapName = this.parseQualifiedIdent('map name');
+        } else if (opt === 'lanes') {
+          lanes = this.parseIdentList();
+        } else if (opt === 'exclude') {
+          exclude.push(...this.parseIdentList());
+        } else if (opt === 'window') {
+          window = this.expect('NUMBER', undefined, 'window size').value;
+        } else if (opt === 'mode') {
+          const mTok = this.expect('IDENT', undefined, '"parallel" or "freeze_roots"');
+          if (mTok.value !== 'parallel' && mTok.value !== 'freeze_roots') {
+            throw new FbwError(
+              'E_SYNTAX',
+              `Invalid auto_waves mode "${mTok.value}" (expected "parallel" or "freeze_roots")`,
+              this.loc(mTok)
+            );
+          }
+          mode = mTok.value;
+        } else {
+          throw new FbwError('E_SYNTAX', `Unknown auto_waves() option "${opt}"`, this.loc(optTok));
+        }
+      } while (this.eat('OP', ','));
+    }
+    this.expect('OP', ')');
+
+    return {
+      kind: 'auto_waves',
+      mapName,
+      lanes,
+      exclude: [...new Set(exclude)],
+      window,
+      mode,
+      loc: this.loc(start),
+    };
+  }
+
+  private parseSequenceEntry(): SequenceEntryAst {
+    if (this.is('IDENT', 'waves')) {
+      return this.parseWavesEntry();
+    }
+    return this.parseBar();
+  }
+
+  private parseWavesEntry(): WavesBarAst {
+    const start = this.expect('IDENT', 'waves');
+    let source: AutoWavesSpecAst | { readonly kind: 'ref'; readonly value: string; readonly loc: SourceLoc };
+    if (this.is('IDENT', 'auto_waves')) {
+      source = this.parseAutoWavesSpec();
+    } else {
+      const refTok = this.expect('IDENT', undefined, 'auto_waves(...) or wave parameter name');
+      source = { kind: 'ref', value: refTok.value, loc: this.loc(refTok) };
+    }
+
+    let window: number | null = null;
+    let pulse: string | null = null;
+    if (this.eat('IDENT', 'window')) {
+      this.expect('OP', '<=');
+      window = this.expect('NUMBER', undefined, 'window size').value;
+    }
+    if (this.eat('IDENT', 'under')) {
+      pulse = this.parseQualifiedIdent('pulse name');
+    }
+
+    const handlers: HandlerAst[] = [];
+    while (this.eat('IDENT', 'on')) {
+      handlers.push(this.parseHandler());
+    }
+
+    return {
+      kind: 'waves',
+      number: 0,
+      autoNumber: true,
+      source,
+      window,
+      pulse,
+      handlers,
+      loc: this.loc(start),
+    };
   }
 
   private parseBar(): BarAst {
     const start = this.expect('IDENT', 'bar');
-    const number = this.expect('NUMBER', undefined, 'bar number').value;
+    let number = 0;
+    let autoNumber = false;
+    if (this.is('NUMBER')) {
+      number = this.expect('NUMBER', undefined, 'bar number').value;
+    } else {
+      autoNumber = true;
+    }
     this.expect('OP', ':');
 
     if (this.eat('OP', '~')) {
@@ -731,7 +1160,19 @@ class Parser {
         throw new FbwError('E_SYNTAX', `Expected "soak" after "~", got "${fn}"`, this.loc());
       }
       this.expect('OP', '(');
-      const dur = this.expect('DURATION', undefined, 'soak duration').value;
+      let soakMs = 0;
+      let soakRaw = '0s';
+      let soakRef: string | null = null;
+      if (this.is('DURATION')) {
+        const dur = this.expect('DURATION', undefined, 'soak duration').value;
+        soakMs = dur.ms;
+        soakRaw = dur.raw;
+      } else if (this.is('IDENT')) {
+        soakRef = this.expect('IDENT', undefined, 'soak duration parameter').value;
+      } else {
+        const t = this.peek();
+        throw new FbwError('E_SYNTAX', `Expected soak duration or parameter, got "${t.raw}"`, this.loc(t));
+      }
       this.expect('OP', ')');
       let land: LandSpecAst | null = null;
       let wake: WakeSpecAst | null = null;
@@ -765,17 +1206,28 @@ class Parser {
           this.expect('OP', '(');
           let subtract = 'none';
           let distill: string | null = null;
+          let distillRef: string | null = null;
           if (!this.is('OP', ')')) {
             do {
               const opt = this.expect('IDENT').value;
               this.expect('OP', ':');
               if (opt === 'subtract') subtract = this.expect('IDENT').value;
-              else if (opt === 'distill') distill = this.expect('STRING').value;
-              else throw new FbwError('E_SYNTAX', `Unknown wake() option "${opt}"`, this.loc());
+              else if (opt === 'distill') {
+                if (this.is('STRING')) {
+                  distill = this.expect('STRING').value;
+                } else if (this.is('IDENT')) {
+                  distillRef = this.expect('IDENT', undefined, 'distill parameter').value;
+                } else {
+                  const dt = this.peek();
+                  throw new FbwError('E_SYNTAX', `Expected distill string or parameter, got "${dt.raw}"`, this.loc(dt));
+                }
+              } else {
+                throw new FbwError('E_SYNTAX', `Unknown wake() option "${opt}"`, this.loc());
+              }
             } while (this.eat('OP', ','));
           }
           this.expect('OP', ')');
-          wake = { subtract, distill };
+          wake = { subtract, distill, distillRef };
         } else {
           throw new FbwError('E_SYNTAX', `Expected "land" or "wake" after ">>", got "${step}"`, this.loc(stepTok));
         }
@@ -784,9 +1236,11 @@ class Parser {
       const cadenceBar: CadenceBarAst = {
         kind: 'cadence',
         number,
+        autoNumber,
         loc: this.loc(start),
-        soakMs: dur.ms,
-        soakRaw: dur.raw,
+        soakMs,
+        soakRaw,
+        soakRef,
         land,
         wake,
         handlers: [],
@@ -808,7 +1262,7 @@ class Parser {
       }
       this.expect('OP', ')');
     } else {
-      const first = this.expect('IDENT', undefined, 'lane, group, or vote name').value;
+      const first = this.parseQualifiedIdent('lane, group, or vote name');
       if (this.is('OP', '||')) {
         kind = 'parallel';
         targets = [first];
@@ -829,7 +1283,7 @@ class Parser {
       window = this.expect('NUMBER', undefined, 'window size').value;
     }
     if (this.eat('IDENT', 'under')) {
-      pulse = this.expect('IDENT', undefined, 'pulse name').value;
+      pulse = this.parseQualifiedIdent('pulse name');
     }
 
     // Optional volta handlers: on <event> -> <action>
@@ -841,6 +1295,7 @@ class Parser {
     return {
       kind,
       number,
+      autoNumber,
       targets,
       loc: this.loc(start),
       window,
@@ -874,12 +1329,21 @@ class Parser {
     }
 
     let targetBar: number | null = null;
+    let targetRef: HandlerTargetRef | null = null;
     let max: number | null = null;
     let splitLoc: number | null = null;
 
     if (action === 'reset' || action === 'back') {
-      this.expect('IDENT', 'bar');
-      targetBar = this.expect('NUMBER', undefined, 'target bar number').value;
+      if (this.eat('IDENT', 'prev')) {
+        targetRef = 'prev';
+      } else {
+        this.expect('IDENT', 'bar');
+        if (this.is('NUMBER')) {
+          targetBar = this.expect('NUMBER', undefined, 'target bar number').value;
+        } else {
+          targetRef = 'current';
+        }
+      }
       if (this.eat('IDENT', 'max')) {
         max = this.expect('NUMBER', undefined, 'max retries').value;
       }
@@ -896,6 +1360,7 @@ class Parser {
       limit,
       action,
       targetBar,
+      targetRef,
       max,
       splitLoc,
       loc: this.loc(start),

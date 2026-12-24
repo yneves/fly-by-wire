@@ -575,7 +575,17 @@ export function checkFlight(
           diagnostics.push(makeDiagnostic('E_SYNTAX', `Bar ${bar.number} land packet "${bar.land.packet}" invalid (expected "diff" or "ast")`, bar.loc));
         }
       }
+      if (bar.soakRef) {
+        diagnostics.push(
+          makeDiagnostic('E_UNKNOWN_REF', `Bar ${bar.number} references unbound soak duration parameter "${bar.soakRef}"`, bar.loc)
+        );
+      }
       if (bar.wake) {
+        if (bar.wake.distillRef) {
+          diagnostics.push(
+            makeDiagnostic('E_UNKNOWN_REF', `Bar ${bar.number} references unbound wake distill parameter "${bar.wake.distillRef}"`, bar.loc)
+          );
+        }
         if (bar.wake.subtract !== 'none' && bar.wake.subtract !== 'unused') {
           diagnostics.push(
             makeDiagnostic('E_SYNTAX', `Bar ${bar.number} wake subtract "${bar.wake.subtract}" invalid (expected "none" or "unused")`, bar.loc)
@@ -609,6 +619,10 @@ export function checkFlight(
       }
       resolvedBars.push({ ...bar, resolvedTargets: [] });
       continue;
+    }
+
+    if (bar.targets.length === 0) {
+      diagnostics.push(makeDiagnostic('E_EMPTY_EXPANSION', `Bar ${bar.number} must target at least 1 lane or vote`, bar.loc));
     }
 
     let resolvedKind: 'freeze' | 'parallel' | 'vote' = bar.kind === 'single_or_vote' ? 'parallel' : bar.kind;

@@ -37,7 +37,7 @@ jobs:
       - name: Ground repository airspace map (strict)
         run: pnpm run map:check
 
-      - name: Formally prove dogfood flight & export TLA+/SMT-LIB2
+      - name: Formally prove dogfood flights & export TLA+/SMT-LIB2
         run: |
           pnpm fbw prove examples/proven-flight.fbw \
             --envelope examples/repo.envelope.fbw \
@@ -46,19 +46,30 @@ jobs:
             --out /tmp/proof.json \
             --tla /tmp/tla \
             --smt /tmp/flight.smt2
+          pnpm fbw prove examples/reuse-flight.fbw \
+            --repo . --strict-map \
+            --out /tmp/reuse-proof.json \
+            --tla /tmp/reuse-tla \
+            --smt /tmp/reuse-flight.smt2
 
       - name: Independently verify exported SMT-LIB2 (Z3) and TLA+ (TLC)
         if: matrix.node-version == 24
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq z3 >/dev/null
           Z3_OUT="$(z3 /tmp/flight.smt2)"
-          echo "Z3 result: $Z3_OUT"
+          echo "Z3 proven-flight result: $Z3_OUT"
           test "$Z3_OUT" = "unsat"
+          Z3_REUSE_OUT="$(z3 /tmp/reuse-flight.smt2)"
+          echo "Z3 reuse-flight result: $Z3_REUSE_OUT"
+          test "$Z3_REUSE_OUT" = "unsat"
           command -v java >/dev/null || sudo apt-get install -y -qq default-jre-headless >/dev/null
           curl -fsSL -o /tmp/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
           (cd /tmp/tla && java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
             -config harden_compiler_runtime_FlightProof.cfg \
             harden_compiler_runtime_FlightProof.tla)
+          (cd /tmp/reuse-tla && java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
+            -config reuse_dogfood_FlightProof.cfg \
+            reuse_dogfood_FlightProof.tla)
 
       - name: Compile proof-carrying IR & dry-run Conductor
         run: |
@@ -73,3 +84,10 @@ jobs:
             --repo . --strict-map --require-proof \
             --adapter dry-run --no-soak \
             --log /tmp/fbw-ci-log
+          pnpm fbw compile examples/reuse-flight.fbw \
+            --repo . --strict-map --require-proof \
+            --out /tmp/reuse.ir.json
+          pnpm fbw run /tmp/reuse.ir.json \
+            --repo . --strict-map --require-proof \
+            --adapter dry-run --no-soak \
+            --log /tmp/fbw-ci-reuse-log

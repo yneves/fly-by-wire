@@ -23,6 +23,8 @@ export type DiagnosticCode =
   | 'E_MAP_EMPTY_ZONE'
   | 'E_PROOF_FAILED'
   | 'E_PROOF_STATE_LIMIT'
+  | 'E_IMPORT_CYCLE'
+  | 'E_TEMPLATE_ERROR'
   | 'E_CLI';
 
 export interface SourceLoc {
@@ -55,7 +57,7 @@ export interface Diagnostic extends DiagnosticExtra {
 // =============================================================================
 
 export type MultiCharOperator = '||' | '>>' | '<=' | '>=' | '!=' | '->';
-export type SingleCharOperator = '{' | '}' | '[' | ']' | '(' | ')' | ':' | ',' | '=' | '~' | '&' | '+';
+export type SingleCharOperator = '{' | '}' | '[' | ']' | '(' | ')' | ':' | ',' | '=' | '~' | '&' | '+' | '.';
 export type OperatorSymbol = MultiCharOperator | SingleCharOperator;
 
 export interface DurationValue {
@@ -300,11 +302,14 @@ export interface VoteAst {
   readonly channels: VoteChannelAst[];
 }
 
+export type HandlerTargetRef = 'current' | 'prev';
+
 export interface HandlerAst {
   readonly event: HandlerEvent;
   readonly limit: number | null;
   readonly action: HandlerAction;
   readonly targetBar: number | null;
+  readonly targetRef?: HandlerTargetRef | null;
   readonly max: number | null;
   readonly splitLoc: number | null;
   readonly loc: SourceLoc;
@@ -318,11 +323,13 @@ export interface LandSpecAst {
 export interface WakeSpecAst {
   readonly subtract: string;
   readonly distill: string | null;
+  readonly distillRef?: string | null;
 }
 
 export interface FreezeBarAst {
   readonly kind: 'freeze';
   readonly number: number;
+  readonly autoNumber?: boolean;
   readonly targets: string[];
   readonly loc: SourceLoc;
   readonly window: number | null;
@@ -333,6 +340,7 @@ export interface FreezeBarAst {
 export interface ParallelBarAst {
   readonly kind: 'parallel';
   readonly number: number;
+  readonly autoNumber?: boolean;
   readonly targets: string[];
   readonly loc: SourceLoc;
   readonly window: number | null;
@@ -343,6 +351,7 @@ export interface ParallelBarAst {
 export interface SingleOrVoteBarAst {
   readonly kind: 'single_or_vote';
   readonly number: number;
+  readonly autoNumber?: boolean;
   readonly targets: string[];
   readonly loc: SourceLoc;
   readonly window: number | null;
@@ -353,16 +362,120 @@ export interface SingleOrVoteBarAst {
 export interface CadenceBarAst {
   readonly kind: 'cadence';
   readonly number: number;
+  readonly autoNumber?: boolean;
   readonly loc: SourceLoc;
   readonly soakMs: number;
   readonly soakRaw: string;
+  readonly soakRef?: string | null;
   readonly land: LandSpecAst | null;
   readonly wake: WakeSpecAst | null;
   readonly handlers: HandlerAst[];
 }
 
+export type AutoWavesMode = 'parallel' | 'freeze_roots';
+
+export interface AutoWavesSpecAst {
+  readonly kind: 'auto_waves';
+  readonly mapName: string | null;
+  readonly lanes: string[] | null;
+  readonly exclude: string[];
+  readonly window: number | null;
+  readonly mode: AutoWavesMode;
+  readonly loc: SourceLoc;
+}
+
+export interface WavesBarAst {
+  readonly kind: 'waves';
+  readonly number: number;
+  readonly autoNumber?: boolean;
+  readonly source: AutoWavesSpecAst | IdentRef;
+  readonly window: number | null;
+  readonly pulse: string | null;
+  readonly handlers: HandlerAst[];
+  readonly loc: SourceLoc;
+}
+
 export type ActionBarAst = FreezeBarAst | ParallelBarAst | SingleOrVoteBarAst;
 export type BarAst = ActionBarAst | CadenceBarAst;
+export type SequenceEntryAst = BarAst | WavesBarAst;
+
+// =============================================================================
+// v1.2 Reuse AST Nodes (use imports, map_template, procedure, auto_waves)
+// =============================================================================
+
+export type ImportDeclKind = 'envelope' | 'map' | 'map_template' | 'procedure' | 'pulse' | 'vote';
+
+export interface ImportItemAst {
+  readonly kind: ImportDeclKind | null;
+  readonly name: string;
+  readonly alias: string | null;
+  readonly loc: SourceLoc;
+}
+
+export interface UseImportAst {
+  readonly kind: 'use';
+  readonly path: string;
+  readonly alias: string | null;
+  readonly items: ImportItemAst[] | null;
+  readonly loc: SourceLoc;
+}
+
+export interface MapTemplateZoneAst {
+  readonly name: string;
+  readonly globs: RefOrString[];
+  readonly tier: string;
+  readonly depends: string[];
+  readonly restricted: boolean;
+  readonly loc: SourceLoc;
+}
+
+export interface MapTemplateAst {
+  readonly kind: 'map_template';
+  readonly name: string;
+  readonly params: string[];
+  readonly zones: MapTemplateZoneAst[];
+  readonly beacons: MapBeaconAst[];
+  readonly loc: SourceLoc;
+}
+
+export interface MapInstantiationAst {
+  readonly kind: 'map_from';
+  readonly name: string;
+  readonly templateName: string;
+  readonly args: Readonly<Record<string, string[]>>;
+  readonly extraZones: MapZoneAst[];
+  readonly extraBeacons: MapBeaconAst[];
+  readonly loc: SourceLoc;
+}
+
+export type ProcedureArgValue =
+  | { readonly kind: 'ident'; readonly value: string; readonly loc: SourceLoc }
+  | { readonly kind: 'ident_list'; readonly values: string[]; readonly loc: SourceLoc }
+  | { readonly kind: 'string'; readonly value: string; readonly loc: SourceLoc }
+  | { readonly kind: 'duration'; readonly value: DurationValue; readonly loc: SourceLoc }
+  | { readonly kind: 'auto_waves'; readonly spec: AutoWavesSpecAst; readonly loc: SourceLoc };
+
+export interface ProcedureLexicalScope {
+  readonly pulses: readonly PulseAst[];
+  readonly votes: readonly VoteAst[];
+  readonly maps: readonly MapAst[];
+}
+
+export interface ProcedureAst {
+  readonly kind: 'procedure';
+  readonly name: string;
+  readonly params: string[];
+  readonly body: SequenceEntryAst[];
+  readonly lexicalScope?: ProcedureLexicalScope | null;
+  readonly loc: SourceLoc;
+}
+
+export interface ProcedureCallAst {
+  readonly kind: 'procedure_call';
+  readonly name: string;
+  readonly args: Readonly<Record<string, ProcedureArgValue>>;
+  readonly loc: SourceLoc;
+}
 
 export interface FlightAst {
   readonly kind: 'flight';
@@ -377,12 +490,24 @@ export interface FlightAst {
   readonly pulses: PulseAst[];
   readonly votes: VoteAst[];
   readonly bars: BarAst[];
+  readonly sequenceEntries?: SequenceEntryAst[];
+  readonly sequenceFrom?: ProcedureCallAst | null;
 }
 
 export interface ProgramAst {
+  readonly imports: UseImportAst[];
   readonly envelopes: EnvelopeAst[];
   readonly maps: MapAst[];
+  readonly mapTemplates: MapTemplateAst[];
+  readonly mapInstantiations: MapInstantiationAst[];
+  readonly procedures: ProcedureAst[];
+  readonly pulses: PulseAst[];
+  readonly votes: VoteAst[];
   readonly flights: FlightAst[];
+}
+
+export interface LoadedProgram extends ProgramAst {
+  readonly sourceFiles: string[];
 }
 
 // =============================================================================
