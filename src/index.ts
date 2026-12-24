@@ -62,4 +62,5 @@ export { runFlight } from './runtime.ts';
 export { expandTemplatesAndWaves, instantiateMaps, sanitizeQualifiedName } from './templates.ts';
 export { ControlTower, deriveFlightZonesFromMap, GitNativeTowerStore, HttpTowerClient, startTowerServer } from './tower.ts';
 export { renderTrace } from './trace.ts';
+export { FBW_MINOR_VERSION, FBW_VERSION } from './types.ts';
 export type * from './types.ts';

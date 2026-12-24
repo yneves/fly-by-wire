@@ -1,6 +1,6 @@
-# Fly-by-Wire Progression Language (`*.fbw`) — Specification v2.0
+# Fly-by-Wire Progression Language (`*.fbw`) — Specification v2.1
 
-`*.fbw` is a declarative **progression language** for agentic software engineering, paired with a deterministic **Preflight Compiler**, an **Exhaustive Formal Prover** (`fbw prove`), **Map Grounding & Closed-Loop Sync** (`fbw map-check`, `fbw map-sync`), a **Control Tower** (`fbw tower`), **Multi-Airport Airspace Federation** (`fbw airspace`), and the **Conductor Runtime Host** (`fbw run`).
+`*.fbw` is a declarative **progression language** for agentic software engineering, paired with a deterministic **Preflight Compiler**, an **Exhaustive Formal Prover** (`fbw prove`), **Map Grounding & Closed-Loop Sync** (`fbw map-check`, `fbw map-sync`), a **Control Tower** (`fbw tower`), **Multi-Airport Airspace Federation** (`fbw airspace`), a **Repository Auto-Bootstrapper** (`fbw init`), a **Zero-Dependency MCP Stdio Server** (`fbw mcp`), and the **Conductor Runtime Host** (`fbw run`).
 
 It borrows **structure** from musical progression (horizontal barlines, polyphonic chords, multi-rate counterpoint, harmonic tension, explicit rests, and bounded voltas) and **vocabulary** from aviation and systems engineering (`envelope`, `map`, `zone`, `beacon`, `destination`, `flight`, `frame`, `lane`, `lanes`, `pulse`, `vote`, `bar`, `freeze`, `under`, `on flutter`, `on shock`, `on clash`, `manual`, `abort`, `~soak`, `land`, `wake`).
 
@@ -326,9 +326,45 @@ schedule_decl ::= "schedule" "auto_waves" ( "(" "mode" ":" "topological" ")" )?
 
 ---
 
-## 8. CLI Reference
+## 8. Repository Auto-Bootstrap (`fbw init`), Agent Presets, Zero-Dependency MCP Server (`fbw mcp`) & Plugins (v2.1)
+
+Version 2.1 attaches Fly-by-Wire directly to existing repositories, multi-agent CLIs, and IDEs with zero runtime dependencies:
+
+### 8.1 Repository Auto-Bootstrap & Tarjan SCC Condensation (`fbw init`)
+- Scans on-disk `.ts`/`.tsx`/`.mts`/`.cts`/`.js`/`.jsx`/`.mjs`/`.cjs` files and extracts relative imports (`extractRelativeImports`).
+- Groups files into logical zones (`src_core`, `src_<dir>`, `tests`, `specs` for `tests/spec/**` marked `restricted`, `tooling`) while escaping reserved `.fbw` keywords (`z_<name>`).
+- Applies **Tarjan strongly connected component (SCC) condensation** so even legacy repositories containing circular cross-folder imports synthesize a provably acyclic, strictly grounded `fbw/repo.map.fbw` (`undeclared=0`).
+- Emits `fbw/repo.envelope.fbw`, a provable `fbw/starter-flight.fbw`, `.gitignore` (`.fbw/`), and executable adapter runners (`fbw/adapters/run-lane.sh`, `fbw/adapters/cold-audit.sh`, `fbw/adapters/presets.json`) without overwriting existing files unless `--force` is passed.
+- **Dissimilar Agent Presets:** Supports `agy` (default cold: `claude`), `claude` (default cold: `agy`), `grok` via `XAI_API_KEY` (default cold: `claude`), `codex` (default cold: `claude`), and `shell` (default cold: `shell`).
+
+### 8.2 Zero-Dependency JSON-RPC 2.0 MCP Stdio Server (`fbw mcp`)
+- Speaks both newline-delimited JSON-RPC (NDJSON) and LSP-style `Content-Length:` framing over stdio with server identity `fly-by-wire-mcp` at version `FBW_VERSION` (`2.1.0`).
+- Exposes **11 tools** with full operational parity to the CLI:
+  - `fbw_init` — Auto-bootstrap a repository and generate grounded map + presets.
+  - `fbw_map_check` — Ground a `*.map.fbw` chart against live relative imports (`T0_MAP_GROUNDING`).
+  - `fbw_map_sync` — Closed-loop chart drift advisor (unmapped files, undeclared edges, unused deps, empty zones).
+  - `fbw_prove` — Exhaustive single-airport formal prover (`T0`–`T6`) + optional TLA+/SMT-LIB2 export.
+  - `fbw_airspace_prove` — Exhaustive multi-airport En-Route prover (`T7`–`T9`) + optional TLA+/SMT-LIB2 export.
+  - `fbw_airspace_run` — Compile, prove, and run a multi-airport `*.airspace.fbw` mission (safe `adapter: "dry-run"`, `applyToRepo: false` defaults).
+  - `fbw_tower_status` — Inspect active Control Tower clearances, runway lock, and NOTAMs.
+  - `fbw_tower_notam` — Broadcast an operational NOTAM (`ADVISORY`, `VFR_TRAFFIC`, `FREEZE`, `LANDED`).
+  - `fbw_tower_release` — Release an active Control Tower clearance by flight ID or clearance ID.
+  - `fbw_run` — Compile, prove, and execute a single-airport flight via the Conductor (safe `adapter: "dry-run"`, `tower: true`, `applyToRepo: false` defaults).
+  - `fbw_trace` — Render the ASCII timeline from an append-only `flight-log.ndjson` Flight Data Recorder log.
+
+### 8.3 IDE Plugin Bundles & Envelope Lock Guard
+- **Antigravity (`plugin/`):** Bundles strict-schema `plugin.json`, `assets/logo.svg`, `mcp_config.json` (`fly-by-wire-mcp`), `skills/fly-by-wire/SKILL.md`, plain-markdown `rules/AGENTS.md` (no YAML frontmatter), and a `PreToolUse` hook (`hooks.json` + `hooks/lock-guard.sh`).
+- **Claude Code / Cursor / VS Code (`.claude-plugin/plugin.json`, `.mcp.json`):** Native plugin and MCP manifests pointing at `fly-by-wire-mcp`.
+- **`PreToolUse` Envelope Lock Guard (`plugin/hooks/lock-guard.sh`):** Inspects incoming file edit/write tool payloads against `<workspace>/fbw/repo.envelope.fbw` using symlink-safe ancestor realpath resolution; emits strict protojson `{"decision":"deny","reason":"..."}` when a target matches a `lock "..."` glob and fails open `{}` otherwise.
+
+---
+
+## 9. CLI Reference
 
 ```sh
+fbw --version [--json]
+fbw init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir fbw] [--force] [--json]
+fbw mcp       (starts zero-dependency JSON-RPC 2.0 MCP stdio server)
 fbw map-check <map.fbw> [--repo <dir>] [--strict] [--json]
 fbw map-sync  <map.fbw> [--repo <dir>] [--json]
 fbw prove     <flight.fbw|ir.json> [--map <map.fbw>] [--envelope <env.fbw>] [--repo <dir>] [--strict-map] [--out <proof.json>] [--tla <dir>] [--smt <file.smt2>] [--json]

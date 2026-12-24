@@ -85,35 +85,9 @@ try {
 const args = payload && payload.toolCall && payload.toolCall.args ? payload.toolCall.args : {};
 const target = args.Path || args.TargetFile || args.path || args.file_path || "";
 const workspaces = Array.isArray(payload && payload.workspacePaths) ? payload.workspacePaths : [];
-const wsRoot = (payload && payload.cwd) || workspaces[0] || "";
+const cwdRoot = (payload && payload.cwd) || "";
 
-if (!target || !wsRoot) {
-  process.stdout.write("{}\n");
-  process.exit(0);
-}
-
-const envPath = path.join(wsRoot, "fbw", "repo.envelope.fbw");
-if (!fs.existsSync(envPath)) {
-  process.stdout.write("{}\n");
-  process.exit(0);
-}
-
-let envText = "";
-try {
-  envText = fs.readFileSync(envPath, "utf8");
-} catch {
-  process.stdout.write("{}\n");
-  process.exit(0);
-}
-
-const locks = [];
-const lockRe = /^\s*lock\s+"([^"]+)"/gm;
-let m;
-while ((m = lockRe.exec(envText)) !== null) {
-  if (m[1]) locks.push(m[1]);
-}
-
-if (locks.length === 0) {
+if (!target || (!cwdRoot && workspaces.length === 0)) {
   process.stdout.write("{}\n");
   process.exit(0);
 }
@@ -135,24 +109,148 @@ function safeRealpath(p) {
   }
 }
 
-const absTarget = safeRealpath(path.isAbsolute(target) ? target : path.resolve(wsRoot, target));
-const absRoot = safeRealpath(wsRoot);
-const rel = path.relative(absRoot, absTarget);
-if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
-  process.stdout.write("{}\n");
-  process.exit(0);
+function collectEnvelopeRoots(absTarget) {
+  const seen = new Set();
+  const roots = [];
+  const addIfEnvelope = (dir) => {
+    if (!dir) return;
+    const real = safeRealpath(dir);
+    if (seen.has(real)) return;
+    if (fs.existsSync(path.join(real, "fbw", "repo.envelope.fbw"))) {
+      seen.add(real);
+      roots.push(real);
+    }
+  };
+  const walkAncestors = (startDir) => {
+    if (!startDir) return;
+    let cur = path.resolve(startDir);
+    while (true) {
+      addIfEnvelope(cur);
+      if (fs.existsSync(path.join(cur, ".git"))) break;
+      const parent = path.dirname(cur);
+      if (!parent || parent === cur) break;
+      cur = parent;
+    }
+  };
+
+  walkAncestors(path.dirname(absTarget));
+  if (cwdRoot) walkAncestors(cwdRoot);
+  for (const ws of workspaces) {
+    if (ws) walkAncestors(ws);
+  }
+  return roots;
 }
 
-const relPosix = normalizePosix(rel);
-for (const lk of locks) {
-  if (matchesLock(relPosix, lk)) {
-    process.stdout.write(
-      JSON.stringify({
-        decision: "deny",
-        reason: `Fly-by-Wire lock guard: "${relPosix}" is protected by lock "${lk}" in fbw/repo.envelope.fbw.`,
-      }) + "\n"
-    );
-    process.exit(0);
+function extractLocks(text) {
+  // Quote-aware scanner: strips # and // comments and parses both `lock "..."` and `lock ["...", ...]`
+  // including quoted paths containing literal `[` or `]` (e.g., Next.js/SvelteKit routes).
+  const found = [];
+  const n = text.length;
+  let i = 0;
+
+  const skipWsAndComments = () => {
+    while (i < n) {
+      const ch = text[i];
+      if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === ",") {
+        i += 1;
+      } else if (ch === "#" || (ch === "/" && text[i + 1] === "/")) {
+        while (i < n && text[i] !== "\n") i += 1;
+      } else {
+        break;
+      }
+    }
+  };
+
+  const readString = () => {
+    if (text[i] !== "\"") return null;
+    i += 1;
+    let out = "";
+    while (i < n) {
+      const ch = text[i];
+      if (ch === "\\" && i + 1 < n) {
+        out += text[i + 1];
+        i += 2;
+      } else if (ch === "\"") {
+        i += 1;
+        return out;
+      } else {
+        out += ch;
+        i += 1;
+      }
+    }
+    return null;
+  };
+
+  while (i < n) {
+    const ch = text[i];
+    if (ch === "\"") {
+      readString();
+      continue;
+    }
+    if (ch === "#" || (ch === "/" && text[i + 1] === "/")) {
+      while (i < n && text[i] !== "\n") i += 1;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      const start = i;
+      while (i < n && /[A-Za-z0-9_]/.test(text[i])) i += 1;
+      const ident = text.slice(start, i);
+      if (ident === "lock") {
+        skipWsAndComments();
+        if (text[i] === "\"") {
+          const val = readString();
+          if (val !== null) found.push(val);
+        } else if (text[i] === "[") {
+          i += 1;
+          while (i < n) {
+            skipWsAndComments();
+            if (i >= n || text[i] === "]") {
+              if (text[i] === "]") i += 1;
+              break;
+            }
+            if (text[i] === "\"") {
+              const val = readString();
+              if (val !== null) found.push(val);
+            } else {
+              i += 1;
+            }
+          }
+        }
+      }
+      continue;
+    }
+    i += 1;
+  }
+  return found;
+}
+
+const baseForRelTarget = cwdRoot || workspaces[0] || "";
+const absTarget = safeRealpath(path.isAbsolute(target) ? target : path.resolve(baseForRelTarget, target));
+const envelopeRoots = collectEnvelopeRoots(absTarget);
+
+for (const absRoot of envelopeRoots) {
+  const rel = path.relative(absRoot, absTarget);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+
+  const envPath = path.join(absRoot, "fbw", "repo.envelope.fbw");
+  let envText = "";
+  try {
+    envText = fs.readFileSync(envPath, "utf8");
+  } catch {
+    continue;
+  }
+  const locks = extractLocks(envText);
+  const relPosix = normalizePosix(rel);
+  for (const lk of locks) {
+    if (matchesLock(relPosix, lk)) {
+      process.stdout.write(
+        JSON.stringify({
+          decision: "deny",
+          reason: `Fly-by-Wire lock guard: "${relPosix}" is protected by lock "${lk}" in fbw/repo.envelope.fbw.`,
+        }) + "\n"
+      );
+      process.exit(0);
+    }
   }
 }
 

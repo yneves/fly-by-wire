@@ -25,8 +25,8 @@ Call `fbw_init` (or `fbw init --agent agy|claude|grok|codex --cold claude|agy|gr
 
 ### 4. Inspect Control Tower & Execute Flights
 - Call `fbw_tower_status` before mutating shared zones to view active clearances, runway locks, and recent NOTAMs in `.git/fbw-tower/`.
-- Use `fbw_tower_notam` to broadcast `ADVISORY`, `VFR_TRAFFIC`, or `FREEZE` notices to active flights.
-- Always dry-run first with `fbw_run` (`adapter: "dry-run"`, `requireProof: true`, `strictMap: true`), then switch to `adapter: "shell"`, `tower: true`, `applyToRepo: true` for live execution in detached Git worktrees with automatic VFR `GO_AROUND` protection.
+- Use `fbw_tower_notam` to broadcast `ADVISORY`, `VFR_TRAFFIC`, or `FREEZE` notices to active flights, and `fbw_tower_release` to release a stale or completed clearance by flight ID or clearance ID.
+- Always dry-run first with `fbw_run` (single repo) or `fbw_airspace_run` (multi-airport mission) using `adapter: "dry-run"`, `requireProof: true`, and `strictMap: true`, then switch to `adapter: "shell"`, `tower: true`, `applyToRepo: true` for live execution in detached Git worktrees with automatic VFR `GO_AROUND` protection.
 - Inspect any flight log with `fbw_trace` on the returned `logPath`.
 
 ## Dissimilar Agent Pairings

@@ -1,7 +1,7 @@
 {
   "name": "@yneves/fbw",
   "version": "2.1.0",
-  "description": "Fly-by-Wire progression language (*.fbw): Preflight compiler, grounded repo airspace maps, composable reuse libraries, closed-loop Air Traffic Control Tower, multi-airport airspace federation, exhaustive formal provers (T0-T9 with TLA+ & SMT-LIB2), proof-carrying Flight IR, and Conductor runtime host for agentic software engineering.",
+  "description": "Fly-by-Wire progression language (*.fbw): Preflight compiler, grounded repo airspace maps, composable reuse libraries, closed-loop Air Traffic Control Tower, multi-airport airspace federation, exhaustive formal provers (T0-T9 with TLA+ & SMT-LIB2), isolated Git worktree Conductor, repo bootstrapper (fbw init), zero-dep MCP stdio server (fbw mcp), and Antigravity/Claude plugins.",
   "type": "module",
   "license": "MIT",
   "author": "Yuri Neves",
@@ -22,13 +22,20 @@
     "model-checking",
     "tla-plus",
     "smt-lib2",
-    "git-worktrees"
+    "git-worktrees",
+    "air-traffic-control",
+    "mcp",
+    "model-context-protocol",
+    "antigravity",
+    "claude-code"
   ],
   "bin": {
     "fbw": "./bin/fbw.ts"
   },
   "exports": {
     ".": "./src/index.ts",
+    "./init": "./src/init.ts",
+    "./mcp": "./src/mcp.ts",
     "./runtime": "./src/runtime.ts",
     "./trace": "./src/trace.ts"
   },

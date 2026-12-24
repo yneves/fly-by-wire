@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { FbwError } from './errors.ts';
-import { listRepoFiles, normalizePosix } from './globs.ts';
+import { isEmptyOrDotPath, isUnsafeRepoPath, listRepoFiles, normalizePosix } from './globs.ts';
 import { checkMap, extractRelativeImports, groundMapToRepo } from './map.ts';
 import { parseSource } from './parser.ts';
+import { FBW_MINOR_VERSION } from './types.ts';
 import type { AgentPresetName, InitRepoOptions, InitRepoResult } from './types.ts';
 
 const CODE_EXTS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
@@ -210,7 +211,7 @@ function condenseAcyclicZones(
 function buildLaneRunnerScript(preset: AgentPresetName): string {
   const header = `#!/bin/sh
 set -eu
-# Fly-by-Wire v2.1 Lane Runner — preset: ${preset}
+# Fly-by-Wire ${FBW_MINOR_VERSION} Lane Runner — preset: ${preset}
 # Executed by the Conductor inside an isolated detached git worktree.
 LANE="\${FBW_LANE:-unknown}"
 OWNS="\${FBW_OWNS:-}"
@@ -317,7 +318,7 @@ exec /bin/sh -c "\$TASK_PROMPT"
 function buildColdAuditScript(coldPreset: AgentPresetName): string {
   const base = `#!/bin/sh
 set -eu
-# Fly-by-Wire v2.1 Dissimilar Blind Cold Verifier — preset: ${coldPreset}
+# Fly-by-Wire ${FBW_MINOR_VERSION} Dissimilar Blind Cold Verifier — preset: ${coldPreset}
 DIFF_STAT="\$(git diff --stat main..HEAD 2>/dev/null || git diff --stat HEAD~1..HEAD 2>/dev/null || true)"
 DIFF_BODY="\$(git diff main..HEAD 2>/dev/null | head -c 28000 || git diff HEAD~1..HEAD 2>/dev/null | head -c 28000 || true)"
 
@@ -381,28 +382,73 @@ echo "\$OUT" | grep -q "COLD_AUDIT_PASS"
 `;
   }
 
+  if (coldPreset === 'codex') {
+    return `${base}
+CODEX="\${FBW_CODEX_BIN:-codex}"
+if ! command -v "\$CODEX" >/dev/null 2>&1; then echo "[fbw] codex CLI not found for cold audit (set FBW_CODEX_BIN)" >&2; exit 1; fi
+OUT="\$("\$CODEX" exec "\$PROMPT")"
+echo "\$OUT"
+echo "\$OUT" | grep -q "COLD_AUDIT_PASS"
+`;
+  }
+
   return `${base}
 echo "COLD_AUDIT_PASS: shell cold-audit placeholder verified diff cleanliness"
 `;
 }
 
 /**
- * Auto-bootstrap Fly-by-Wire v2.1 onto any existing (or greenfield) repository:
+ * Auto-bootstrap Fly-by-Wire onto any existing (or greenfield) repository:
  *   - Scans on-disk files & relative imports to synthesize an acyclic, grounded `fbw/repo.map.fbw`
  *   - Writes `fbw/repo.envelope.fbw`, `fbw/adapters/run-lane.sh`, `fbw/adapters/cold-audit.sh`,
  *     `fbw/adapters/presets.json`, and a proven-ready `fbw/starter-flight.fbw`
  *   - Idempotently appends `.fbw/` to `.gitignore`
  */
 export function initRepository(opts: InitRepoOptions = {}): InitRepoResult {
-  const repoRoot = path.resolve(opts.repoRoot ?? process.cwd());
-  if (!fs.existsSync(repoRoot) || !fs.statSync(repoRoot).isDirectory()) {
-    throw new FbwError('E_CLI', `Repository root does not exist: ${repoRoot}`);
+  const requestedRoot = path.resolve(opts.repoRoot ?? process.cwd());
+  if (!fs.existsSync(requestedRoot) || !fs.statSync(requestedRoot).isDirectory()) {
+    throw new FbwError('E_CLI', `Repository root does not exist: ${requestedRoot}`);
   }
+  const repoRoot = fs.realpathSync(requestedRoot);
 
   const agent: AgentPresetName = opts.agent ?? 'agy';
   const coldAgent: AgentPresetName = opts.coldAgent ?? defaultColdAgentFor(agent);
-  const outRel = normalizePosix(opts.outDir ?? 'fbw');
+  const rawOutDir = opts.outDir ?? 'fbw';
+  if (isEmptyOrDotPath(rawOutDir) || isUnsafeRepoPath(rawOutDir)) {
+    throw new FbwError(
+      'E_LOCK_VIOLATION',
+      `Invalid outDir "${rawOutDir}": must be a non-empty relative path contained inside repository root`
+    );
+  }
+  const outRel = normalizePosix(rawOutDir);
   const outDir = path.resolve(repoRoot, outRel);
+  const resolveNearestReal = (targetPath: string): string => {
+    const abs = path.resolve(targetPath);
+    const tail: string[] = [];
+    let cur = abs;
+    while (true) {
+      try {
+        const real = fs.realpathSync(cur);
+        return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+      } catch {
+        const parent = path.dirname(cur);
+        if (!parent || parent === cur) return abs;
+        tail.push(path.basename(cur));
+        cur = parent;
+      }
+    }
+  };
+  const realOutDir = resolveNearestReal(outDir);
+  const relFromRealRoot = path.relative(repoRoot, realOutDir);
+  if (
+    !relFromRealRoot ||
+    relFromRealRoot === '.' ||
+    relFromRealRoot === '..' ||
+    relFromRealRoot.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relFromRealRoot)
+  ) {
+    throw new FbwError('E_LOCK_VIOLATION', `outDir "${rawOutDir}" escapes repository root (${repoRoot})`);
+  }
   const force = Boolean(opts.force);
 
   const repoFiles = listRepoFiles(repoRoot).filter((rel) => {

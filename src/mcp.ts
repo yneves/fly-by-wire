@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { compileAirspaceFile } from './airspace.ts';
 import { exportAirspaceSmtLib2, exportAirspaceTlaPlus, proveAirspace } from './airspace-prover.ts';
+import { runAirspaceMission } from './airspace-runtime.ts';
 import { FbwError } from './errors.ts';
 import { exportSmtLib2, exportTlaPlus } from './exporters.ts';
 import { initRepository, isAgentPreset } from './init.ts';
@@ -14,6 +15,7 @@ import { runFlight } from './runtime.ts';
 import { instantiateMaps, sanitizeQualifiedName } from './templates.ts';
 import { ControlTower } from './tower.ts';
 import { renderTrace } from './trace.ts';
+import { FBW_VERSION } from './types.ts';
 import type {
   AgentPresetName,
   CompiledMap,
@@ -24,7 +26,6 @@ import type {
 } from './types.ts';
 
 const MCP_SERVER_NAME = 'fly-by-wire-mcp';
-const MCP_SERVER_VERSION = '2.1.0';
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
 
 export const FBW_MCP_TOOLS: readonly McpToolDefinition[] = [
@@ -111,6 +112,24 @@ export const FBW_MCP_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   {
+    name: 'fbw_airspace_run',
+    description:
+      'Compile, prove (T7-T9), and execute a multi-airport *.airspace.fbw mission with atomic topological EDCT slot booking. Defaults to adapter="dry-run" and applyToRepo=false for safety.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        airspacePath: { type: 'string', description: 'Path to *.airspace.fbw file.' },
+        airspaceRoot: { type: 'string', description: 'Base directory for relative airport repos (defaults to airspace file directory).' },
+        adapter: { type: 'string', enum: ['dry-run', 'shell'], description: 'Execution adapter (default: dry-run).' },
+        applyToRepo: { type: 'boolean', description: 'Fast-forward landed leg commits onto each airport repo (default: false).' },
+        strictMap: { type: 'boolean', description: 'Enforce strict T0 map grounding on every airport (default: true).' },
+        requireProof: { type: 'boolean', description: 'Require PROVEN T7-T9 certificate before takeoff (default: true).' },
+        noSoak: { type: 'boolean', description: 'Skip soak timer waits (default: true).' },
+      },
+      required: ['airspacePath'],
+    },
+  },
+  {
     name: 'fbw_tower_status',
     description:
       'Inspect live Control Tower state (.git/fbw-tower + refs/fbw/tower) for a repository: active zone clearances, runway lock, NOTAMs, and wake records.',
@@ -142,6 +161,24 @@ export const FBW_MCP_TOOLS: readonly McpToolDefinition[] = [
         },
       },
       required: ['message'],
+    },
+  },
+  {
+    name: 'fbw_tower_release',
+    description:
+      'Release an active Control Tower zone clearance by flightId or clearanceId (mirrors `fbw tower release`).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repoRoot: { type: 'string', description: 'Repository root directory (defaults to cwd).' },
+        targetId: { type: 'string', description: 'Flight ID or clearance ID to release.' },
+        outcome: {
+          type: 'string',
+          enum: ['RELEASED', 'LANDED', 'ABORTED'],
+          description: 'Release outcome recorded in the tower log (default: RELEASED).',
+        },
+      },
+      required: ['targetId'],
     },
   },
   {
@@ -193,15 +230,22 @@ function getBool(args: Record<string, unknown>, key: string, fallback: boolean):
   return typeof v === 'boolean' ? v : fallback;
 }
 
-function loadMapFromFile(mapPath: string, repoRoot: string): CompiledMap {
+function loadMapFromFile(mapPath: string, repoRoot: string, expectedName: string | null = null): CompiledMap {
   const absMap = path.resolve(repoRoot, mapPath);
   const parsed = loadProgramFile(absMap, { repoRoot });
   const maps = instantiateMaps(parsed);
-  const first = maps[0];
-  if (!first) {
+  if (maps.length === 0) {
     throw new FbwError('E_SYNTAX', `Expected at least 1 map block in ${absMap}`);
   }
-  const normalized = first.name.includes('.') ? { ...first, name: sanitizeQualifiedName(first.name) } : first;
+  const selected = expectedName
+    ? (maps.find((m) => m.name === expectedName) ??
+      maps.find((m) => sanitizeQualifiedName(m.name) === sanitizeQualifiedName(expectedName)) ??
+      null)
+    : (maps[0] ?? null);
+  if (!selected) {
+    throw new FbwError('E_UNKNOWN_REF', `Map "${expectedName}" was not found in authoritative ${absMap}`);
+  }
+  const normalized = selected.name.includes('.') ? { ...selected, name: sanitizeQualifiedName(selected.name) } : selected;
   const checked = checkMap(normalized);
   if (!checked.ok) {
     const d0 = checked.diagnostics[0];
@@ -286,7 +330,9 @@ async function executeMcpTool(name: string, rawArgs: unknown): Promise<{ readonl
         allowRefuted: true,
         strictMap,
       });
-      const compiledMap = mapArg ? loadMapFromFile(mapArg, repoRoot) : (ir.map ?? null);
+      const compiledMap = mapArg
+        ? loadMapFromFile(mapArg, repoRoot, ir.destination?.mapName ?? ir.map?.name ?? null)
+        : (ir.map ?? null);
       const proof = proveFlight(ir, compiledMap, { repoRoot: compiledMap ? repoRoot : null, strictMap });
       const exported: Record<string, string> = {};
       const tlaDir = getString(args, 'tlaDir');
@@ -344,6 +390,31 @@ async function executeMcpTool(name: string, rawArgs: unknown): Promise<{ readonl
       };
     }
 
+    if (name === 'fbw_airspace_run') {
+      const airspacePath = getString(args, 'airspacePath');
+      if (!airspacePath) throw new FbwError('E_CLI', 'Missing required argument "airspacePath"');
+      const airspaceRootArg = getString(args, 'airspaceRoot');
+      const resolvedRoot = airspaceRootArg ? path.resolve(airspaceRootArg) : null;
+      const absAirspace = resolvedRoot ? path.resolve(resolvedRoot, airspacePath) : path.resolve(airspacePath);
+      const ir = compileAirspaceFile(absAirspace);
+      const adapterRaw = getString(args, 'adapter') ?? 'dry-run';
+      if (adapterRaw !== 'dry-run' && adapterRaw !== 'shell') {
+        throw new FbwError('E_CLI', `Invalid adapter "${adapterRaw}" (expected "dry-run" or "shell")`);
+      }
+      const res = await runAirspaceMission(ir, {
+        airspaceRoot: resolvedRoot ?? path.dirname(absAirspace),
+        adapter: adapterRaw,
+        applyToRepo: getBool(args, 'applyToRepo', false),
+        strictMap: getBool(args, 'strictMap', true),
+        requireProof: getBool(args, 'requireProof', true),
+        noSoak: getBool(args, 'noSoak', true),
+      });
+      return {
+        text: JSON.stringify(res, null, 2),
+        isError: res.status !== 'LANDED',
+      };
+    }
+
     if (name === 'fbw_tower_status') {
       const repoRoot = path.resolve(getString(args, 'repoRoot') ?? process.cwd());
       const tower = new ControlTower(repoRoot);
@@ -373,6 +444,22 @@ async function executeMcpTool(name: string, rawArgs: unknown): Promise<{ readonl
       return { text: JSON.stringify(notam, null, 2) };
     }
 
+    if (name === 'fbw_tower_release') {
+      const targetId = getString(args, 'targetId');
+      if (!targetId) throw new FbwError('E_CLI', 'Missing required argument "targetId"');
+      const repoRoot = path.resolve(getString(args, 'repoRoot') ?? process.cwd());
+      const rawOutcome = getString(args, 'outcome') ?? 'RELEASED';
+      if (rawOutcome !== 'RELEASED' && rawOutcome !== 'LANDED' && rawOutcome !== 'ABORTED') {
+        throw new FbwError('E_CLI', `Invalid outcome "${rawOutcome}" (expected RELEASED|LANDED|ABORTED)`);
+      }
+      const tower = new ControlTower(repoRoot);
+      const released = tower.releaseClearance(targetId, rawOutcome, null, []);
+      return {
+        text: JSON.stringify({ ok: Boolean(released), released }, null, 2),
+        isError: !released,
+      };
+    }
+
     if (name === 'fbw_run') {
       const flightPath = getString(args, 'flightPath');
       if (!flightPath) throw new FbwError('E_CLI', 'Missing required argument "flightPath"');
@@ -393,7 +480,9 @@ async function executeMcpTool(name: string, rawArgs: unknown): Promise<{ readonl
         prove: requireProof,
         strictMap,
       });
-      const compiledMap = mapArg ? loadMapFromFile(mapArg, repoRoot) : (ir.map ?? null);
+      const compiledMap = mapArg
+        ? loadMapFromFile(mapArg, repoRoot, ir.destination?.mapName ?? ir.map?.name ?? null)
+        : (ir.map ?? null);
       const maxGoArounds =
         typeof args['maxGoArounds'] === 'number' && Number.isInteger(args['maxGoArounds']) && args['maxGoArounds'] >= 0
           ? args['maxGoArounds']
@@ -450,7 +539,7 @@ export async function handleMcpRequest(req: McpJsonRpcRequest): Promise<McpJsonR
       result: {
         protocolVersion: clientVersion,
         capabilities: { tools: {} },
-        serverInfo: { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION },
+        serverInfo: { name: MCP_SERVER_NAME, version: FBW_VERSION },
       },
     };
   }

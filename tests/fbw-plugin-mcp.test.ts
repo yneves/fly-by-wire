@@ -133,6 +133,25 @@ describe('fbw init — repo bootstrap & agent presets (v2.1)', () => {
       expect(mode).not.toBe(0);
     }
   });
+
+  it('emits real backend invocations for every non-shell coldAgent (including codex) and rejects outDir path traversal', () => {
+    for (const coldPreset of ['agy', 'claude', 'grok', 'codex'] as const) {
+      const repo = makeTempGitRepo(`fbw-cold-${coldPreset}-`);
+      writeRel(repo, 'src/index.ts', 'export const ok = true;\n');
+      initRepository({ repoRoot: repo, agent: 'shell', coldAgent: coldPreset });
+      const script = fs.readFileSync(path.join(repo, 'fbw/adapters/cold-audit.sh'), 'utf8');
+      expect(script, `coldAgent=${coldPreset} must not emit placeholder`).not.toContain('placeholder');
+      expect(script).toContain('COLD_AUDIT_PASS');
+      if (coldPreset === 'codex') expect(script).toContain('exec "$PROMPT"');
+    }
+
+    const repo = makeTempGitRepo('fbw-traversal-');
+    writeRel(repo, 'src/index.ts', 'export const ok = true;\n');
+    const escapedDir = path.resolve(repo, '../fbw-escaped-probe');
+    expect(() => initRepository({ repoRoot: repo, outDir: '../fbw-escaped-probe' })).toThrow(/escapes|relative/i);
+    expect(() => initRepository({ repoRoot: repo, outDir: '/tmp/fbw-abs-escape' })).toThrow(/escapes|relative/i);
+    expect(fs.existsSync(escapedDir)).toBe(false);
+  });
 });
 
 describe('fbw mcp — zero-dependency JSON-RPC 2.0 MCP server (v2.1)', () => {
@@ -268,6 +287,88 @@ describe('fbw mcp — zero-dependency JSON-RPC 2.0 MCP server (v2.1)', () => {
     });
     const airPayload = JSON.parse((rAirspace?.result as { content: { text: string }[] }).content[0]?.text ?? '{}') as { status: string };
     expect(airPayload.status).toBe('PROVEN');
+
+    // Multi-map parity: fbw_prove and fbw_run must resolve destination.mapName (map_b), not blindly maps[0] (map_a)
+    const multiRepo = makeTempGitRepo('fbw-mcp-multimap-');
+    writeRel(multiRepo, 'src/a.ts', 'export const a = 1;\n');
+    writeRel(multiRepo, 'src/b.ts', 'export const b = 2;\n');
+    writeRel(
+      multiRepo,
+      'maps.fbw',
+      `map map_a {
+  zone za ["src/a.ts"] tier internal
+  beacon det_a kind det covers [za]
+  beacon cold_a kind cold covers [za]
+}
+map map_b {
+  zone zb ["src/b.ts"] tier internal
+  beacon det_b kind det covers [zb]
+  beacon cold_b kind cold covers [zb]
+}
+`
+    );
+    writeRel(
+      multiRepo,
+      'flight.fbw',
+      `envelope env {
+  tension <= 2
+  measure <= 200 loc
+  budget <= $10.00
+  vote >= 2 dissimilar
+}
+flight f_b in env {
+  destination d_b on map_b {
+    reach [zb]
+    require beacons [det_b, cold_b]
+    intent "Verify multi-map selection on map_b"
+    exclude ["src/a.ts"]
+  }
+  lane edit_b {
+    agent "shell"
+    owns ["src/b.ts"]
+    budget $1.00
+    cmd "true"
+  }
+  vote v_b {
+    quorum unanimous
+    channel det "true" beacon det_b
+    channel cold "true" beacon cold_b blind
+  }
+  sequence {
+    bar 1: edit_b
+    bar 2: v_b
+    bar 3: ~soak(0s) >> land(serial)
+  }
+}
+`
+    );
+    execFileSync('git', ['add', '.'], { cwd: multiRepo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init multimap'], { cwd: multiRepo, stdio: 'pipe' });
+
+    const rMultiProve = await handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 12,
+      method: 'tools/call',
+      params: { name: 'fbw_prove', arguments: { flightPath: 'flight.fbw', mapPath: 'maps.fbw', repoRoot: multiRepo, strictMap: true } },
+    });
+    const mpPayload = JSON.parse((rMultiProve?.result as { content: { text: string }[] }).content[0]?.text ?? '{}') as {
+      status: string;
+      mapName: string;
+    };
+    expect(mpPayload.status).toBe('PROVEN');
+    expect(mpPayload.mapName).toBe('map_b');
+
+    const rMultiRun = await handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 13,
+      method: 'tools/call',
+      params: {
+        name: 'fbw_run',
+        arguments: { flightPath: 'flight.fbw', mapPath: 'maps.fbw', repoRoot: multiRepo, adapter: 'dry-run', tower: false, noSoak: true },
+      },
+    });
+    const mrPayload = JSON.parse((rMultiRun?.result as { content: { text: string }[] }).content[0]?.text ?? '{}') as { status: string };
+    expect(mrPayload.status).toBe('LANDED');
   });
 
   it('speaks BOTH NDJSON and Content-Length stdio framing over spawned `fbw mcp` process', async () => {
@@ -402,6 +503,73 @@ describe('Antigravity & Claude plugin bundle + PreToolUse lock guard', () => {
       encoding: 'utf8',
     });
     expect(JSON.parse(allowOut)).toEqual({});
+
+    // EBNF list syntax lock ["tests/spec/**", "prisma/migrations/**"] + subdirectory cwd
+    const listRepo = makeTempGitRepo('fbw-hook-list-');
+    writeRel(
+      listRepo,
+      'fbw/repo.envelope.fbw',
+      'envelope repo {\n  # comment\n  lock [\n    "tests/spec/**", // inline comment\n    "prisma/migrations/**"\n  ]\n}\n'
+    );
+    const subDir = path.join(listRepo, 'src', 'nested');
+    fs.mkdirSync(subDir, { recursive: true });
+    const listDenyOut = execFileSync(HOOK_PATH, [], {
+      input: JSON.stringify({
+        cwd: subDir,
+        workspacePaths: [listRepo],
+        hookEventName: 'PreToolUse',
+        toolCall: {
+          id: 'call_list_1',
+          name: 'edit_file',
+          args: { Path: path.join(listRepo, 'prisma/migrations/001.sql') },
+        },
+      }),
+      encoding: 'utf8',
+    });
+    const listDenyJson = JSON.parse(listDenyOut) as { decision?: string; reason?: string };
+    expect(listDenyJson.decision).toBe('deny');
+    expect(listDenyJson.reason).toContain('prisma/migrations/**');
+
+    // FIND-09: Multi-root workspacePaths — edit targeting secondary repoB locked file must be denied even when cwd is repoA
+    const repoA = makeTempGitRepo('fbw-hook-multi-a-');
+    const repoB = makeTempGitRepo('fbw-hook-multi-b-');
+    writeRel(repoA, 'fbw/repo.envelope.fbw', 'envelope a {\n  lock "tests/spec/**"\n}\n');
+    writeRel(repoB, 'fbw/repo.envelope.fbw', 'envelope b {\n  lock ["src/routes/[id].tsx", "tests/spec/**"]\n}\n');
+
+    const multiRootDeny = execFileSync(HOOK_PATH, [], {
+      input: JSON.stringify({
+        cwd: repoA,
+        workspacePaths: [repoA, repoB],
+        hookEventName: 'PreToolUse',
+        toolCall: {
+          id: 'call_multi_1',
+          name: 'edit_file',
+          args: { Path: path.join(repoB, 'tests/spec/b.test.ts') },
+        },
+      }),
+      encoding: 'utf8',
+    });
+    const multiRootJson = JSON.parse(multiRootDeny) as { decision?: string; reason?: string };
+    expect(multiRootJson.decision).toBe('deny');
+    expect(multiRootJson.reason).toContain('tests/spec/**');
+
+    // FIND-10: Quoted path containing literal `]` in lock [...] list must not truncate subsequent lock entries
+    const bracketDeny = execFileSync(HOOK_PATH, [], {
+      input: JSON.stringify({
+        cwd: repoB,
+        workspacePaths: [repoB],
+        hookEventName: 'PreToolUse',
+        toolCall: {
+          id: 'call_bracket_1',
+          name: 'edit_file',
+          args: { Path: path.join(repoB, 'src/routes/[id].tsx') },
+        },
+      }),
+      encoding: 'utf8',
+    });
+    const bracketJson = JSON.parse(bracketDeny) as { decision?: string; reason?: string };
+    expect(bracketJson.decision).toBe('deny');
+    expect(bracketJson.reason).toContain('src/routes/[id].tsx');
 
     // Workspace without fbw/repo.envelope.fbw -> {} (fail-open no-op)
     const bareRepo = makeTempGitRepo('fbw-hook-bare-');

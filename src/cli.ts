@@ -18,6 +18,7 @@ import { runFlight } from './runtime.ts';
 import { instantiateMaps, sanitizeQualifiedName } from './templates.ts';
 import { ControlTower, startTowerServer } from './tower.ts';
 import { renderTrace } from './trace.ts';
+import { FBW_MINOR_VERSION, FBW_VERSION } from './types.ts';
 import type {
   AdapterName,
   AgentPresetName,
@@ -220,6 +221,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     } else if (a === '--force') {
       opts.force = true;
     } else if (a === '--json') opts.json = true;
+    else if (a === '--version' || a === '-v') return { cmd: 'version', positional, opts };
     else if (a === '--help' || a === '-h') return { cmd: 'help', positional, opts };
     else if (a.startsWith('-')) throw new FbwError('E_CLI', `Unknown flag "${a}"`);
     else positional.push(a);
@@ -532,9 +534,10 @@ function loadAirspaceOrIr(targetPath: string): AirspaceIr {
 }
 
 function printHelp(): void {
-  console.log(`fbw — Fly-by-Wire v2.1 Progression Language, Air Traffic Control, Formal Prover, Conductor & MCP Server
+  console.log(`fbw — Fly-by-Wire ${FBW_MINOR_VERSION} (${FBW_VERSION}) Progression Language, Air Traffic Control, Formal Prover, Conductor & MCP Server
 
 Usage:
+  fbw --version [--json]
   fbw init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir fbw] [--force] [--json]
   fbw mcp       (starts zero-dependency JSON-RPC 2.0 MCP stdio server for Antigravity, Claude Code, Cursor & IDEs)
   fbw map-check <map.fbw> [--repo <dir>] [--strict] [--json]
@@ -554,6 +557,15 @@ export async function main(argv: readonly string[] = process.argv): Promise<numb
     const parsed = parseCliArgs(argv);
     const { cmd, positional, opts } = parsed;
     jsonOutput = opts.json;
+
+    if (cmd === 'version' || cmd === '--version' || cmd === '-v') {
+      if (opts.json) {
+        console.log(JSON.stringify({ name: '@yneves/fbw', version: FBW_VERSION, minor: FBW_MINOR_VERSION }, null, 2));
+      } else {
+        console.log(`@yneves/fbw ${FBW_VERSION}`);
+      }
+      return 0;
+    }
 
     if (cmd === 'mcp') {
       await startMcpStdioServer();

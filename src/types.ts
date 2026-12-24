@@ -1672,8 +1672,11 @@ export interface AirspaceRunResult {
 }
 
 // ============================================================================
-// Fly-by-Wire v2.1 — Repo Bootstrap (`fbw init`), Agent Presets & MCP Server
+// Fly-by-Wire Canonical Release Metadata, Repo Bootstrap (`fbw init`), Presets & MCP
 // ============================================================================
+
+export const FBW_VERSION = '2.1.0';
+export const FBW_MINOR_VERSION = 'v2.1';
 
 export type AgentPresetName = 'agy' | 'claude' | 'grok' | 'codex' | 'shell';
 
