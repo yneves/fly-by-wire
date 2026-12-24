@@ -26,6 +26,7 @@ export {
   matchGlob,
   normalizePosix,
 } from './globs.ts';
+export { AGENT_PRESETS, defaultColdAgentFor, initRepository, isAgentPreset } from './init.ts';
 export {
   compileFlightFile,
   compileToIr,
@@ -45,6 +46,7 @@ export {
   groundMapToRepo,
   verifyCompiledMap,
 } from './map.ts';
+export { FBW_MCP_TOOLS, handleMcpRequest, startMcpStdioServer } from './mcp.ts';
 export { parseSource } from './parser.ts';
 export {
   buildFlightModel,

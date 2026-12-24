@@ -38,6 +38,8 @@ map fbw_core {
   ] tier security depends [foundation, formal, ir]
 
   zone entry [
+    "src/init.ts",
+    "src/mcp.ts",
     "src/cli.ts",
     "src/index.ts",
     "bin/fbw.ts"

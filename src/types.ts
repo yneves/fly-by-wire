@@ -1670,3 +1670,59 @@ export interface AirspaceRunResult {
   readonly logPath: string;
   readonly reason: string | null;
 }
+
+// ============================================================================
+// Fly-by-Wire v2.1 — Repo Bootstrap (`fbw init`), Agent Presets & MCP Server
+// ============================================================================
+
+export type AgentPresetName = 'agy' | 'claude' | 'grok' | 'codex' | 'shell';
+
+export interface InitRepoOptions {
+  readonly repoRoot?: string | undefined;
+  readonly agent?: AgentPresetName | undefined;
+  readonly coldAgent?: AgentPresetName | undefined;
+  readonly outDir?: string | undefined;
+  readonly force?: boolean | undefined;
+}
+
+export interface InitRepoResult {
+  readonly ok: boolean;
+  readonly repoRoot: string;
+  readonly outDir: string;
+  readonly agent: AgentPresetName;
+  readonly coldAgent: AgentPresetName;
+  readonly mapName: string;
+  readonly zones: string[];
+  readonly filesWritten: string[];
+  readonly filesSkipped: string[];
+  readonly groundingFileCount: number;
+  readonly undeclaredEdges: number;
+}
+
+export interface McpToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: {
+    readonly type: 'object';
+    readonly properties: Record<string, unknown>;
+    readonly required?: readonly string[] | undefined;
+  };
+}
+
+export interface McpJsonRpcRequest {
+  readonly jsonrpc?: string | undefined;
+  readonly id?: string | number | null | undefined;
+  readonly method: string;
+  readonly params?: Record<string, unknown> | undefined;
+}
+
+export interface McpJsonRpcResponse {
+  readonly jsonrpc: '2.0';
+  readonly id: string | number | null;
+  readonly result?: unknown;
+  readonly error?: {
+    readonly code: number;
+    readonly message: string;
+    readonly data?: unknown;
+  };
+}

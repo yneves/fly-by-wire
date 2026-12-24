@@ -137,9 +137,32 @@ Version 2.0 scales Fly-by-Wire from a single aircraft in one repo to **Air Traff
 
 ---
 
+## Attach to Existing Repos, IDEs & AI Agents (v2.1)
+
+### Auto-Bootstrap Any Repository (`fbw init`)
+Attach Fly-by-Wire to an existing (or greenfield) Git repository with one command. `fbw init` scans real on-disk relative imports, condenses circular legacy folders via Tarjan SCC into an acyclic grounded `fbw/repo.map.fbw`, creates `fbw/repo.envelope.fbw` and `fbw/starter-flight.fbw`, wires `.gitignore`, and generates executable lane & dissimilar cold-audit runners for **`agy`**, **`claude`**, **`grok`**, **`codex`**, or **`shell`**:
+
+```sh
+fbw init --repo /path/to/repo --agent agy --cold claude
+# Other presets:
+fbw init --agent claude --cold agy
+fbw init --agent grok --cold claude    # uses XAI_API_KEY
+fbw init --agent codex --cold claude
+```
+
+### Zero-Dependency MCP Server (`fbw mcp`) & Native Plugins
+`fbw mcp` starts a zero-dependency JSON-RPC 2.0 MCP stdio server (supporting both NDJSON and `Content-Length:` framing) exposing 9 tools: `fbw_init`, `fbw_map_check`, `fbw_map_sync`, `fbw_prove`, `fbw_airspace_prove`, `fbw_tower_status`, `fbw_tower_notam`, `fbw_run`, and `fbw_trace`.
+
+- **Antigravity (`agy`) Plugin:** [`plugin/`](./plugin/) bundles `plugin.json`, `mcp_config.json` (`fly-by-wire-mcp`), `skills/fly-by-wire/SKILL.md`, `rules/AGENTS.md`, and a `PreToolUse` lock-guard hook (`hooks.json` + `hooks/lock-guard.sh`) that automatically blocks edits to paths locked in `fbw/repo.envelope.fbw`.
+- **Claude Code / Cursor / Windsurf / VS Code:** Ready-to-use [`.claude-plugin/plugin.json`](./.claude-plugin/plugin.json) and [`.mcp.json`](./.mcp.json) ship at the repo root (`claude mcp add fly-by-wire-mcp -- npx -y @yneves/fbw mcp`).
+
+---
+
 ## CLI Reference
 
 ```sh
+fbw init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir fbw] [--force] [--json]
+fbw mcp       (starts JSON-RPC 2.0 MCP stdio server)
 fbw map-check <map.fbw> [--repo <dir>] [--strict] [--json]
 fbw map-sync  <map.fbw> [--repo <dir>] [--json]
 fbw prove     <flight.fbw|ir.json> [--map <map.fbw>] [--envelope <env.fbw>] [--repo <dir>] [--strict-map] [--out <proof.json>] [--tla <dir>] [--smt <file.smt2>] [--json]
@@ -157,7 +180,8 @@ fbw airspace  check|prove|compile|run <airspace.fbw|ir.json> [--root <dir>] [--o
 
 - [`SPEC.md`](./SPEC.md) — Complete v2.0 EBNF grammar, reuse semantics, Control Tower & VFR Go-Around spec, multi-airport `airspace.fbw` grammar, `T0`–`T9` formal proofs, and runtime semantics.
 - [`bin/fbw.ts`](./bin/fbw.ts) — CLI entrypoint (native Node.js erasable TypeScript).
-- [`src/`](./src/) — Canonical domain types, lexer, parser, secure `use` loader, template/`auto_waves` expander, airspace compiler, Phase-1 expander, static Preflight checker, map grounder & closed-loop `map-sync`, `T0`–`T6` and `T7`–`T9` formal provers + TLA+/SMT-LIB2 exporters, IR serializer/validator, git worktree sandbox, Control Tower + loopback HTTP server, Conductor runtime + En-Route airspace runner, NDJSON Flight Data Recorder, and ASCII trace renderer.
+- [`src/`](./src/) — Canonical domain types, lexer, parser, secure `use` loader, template/`auto_waves` expander, airspace compiler, Phase-1 expander, static Preflight checker, map grounder & closed-loop `map-sync`, `T0`–`T6` and `T7`–`T9` formal provers + TLA+/SMT-LIB2 exporters, IR serializer/validator, git worktree sandbox, Control Tower + loopback HTTP server, Conductor runtime + En-Route airspace runner, NDJSON Flight Data Recorder, ASCII trace renderer, repo bootstrapper (`src/init.ts`), and zero-dep MCP stdio server (`src/mcp.ts`).
+- [`plugin/`](./plugin/) & [`.claude-plugin/`](./.claude-plugin/) — Publishable Antigravity plugin bundle (MCP server, skill, always-on rules, `PreToolUse` envelope lock guard) and Claude Code / IDE plugin manifests.
 - [`examples/`](./examples/) — Grounded repository envelope ([`repo.envelope.fbw`](./examples/repo.envelope.fbw)), self-grounded codebase map ([`repo.map.fbw`](./examples/repo.map.fbw)), formally proven destination flight ([`proven-flight.fbw`](./examples/proven-flight.fbw)), v1.2 reuse dogfood flight ([`reuse-flight.fbw`](./examples/reuse-flight.fbw)) + shared library ([`examples/lib/`](./examples/lib/)), v2.0 multi-airport airspace mission ([`airspace.fbw`](./examples/airspace.fbw)), static flight ([`static-flight.fbw`](./examples/static-flight.fbw)), and generative fan-out flight ([`generative-flight.fbw`](./examples/generative-flight.fbw)).
 - [`tests/`](./tests/) — End-to-end unit, v1.2 reuse/security, v2.0 Control Tower / live VFR Go-Around / multi-airport Git mission, formal prover, exporter, CLI, anti-forgery, and real git worktree runtime tests.
 

@@ -1,6 +1,6 @@
 {
   "name": "@yneves/fbw",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Fly-by-Wire progression language (*.fbw): Preflight compiler, grounded repo airspace maps, composable reuse libraries, closed-loop Air Traffic Control Tower, multi-airport airspace federation, exhaustive formal provers (T0-T9 with TLA+ & SMT-LIB2), proof-carrying Flight IR, and Conductor runtime host for agentic software engineering.",
   "type": "module",
   "license": "MIT",
@@ -36,6 +36,9 @@
     "bin/",
     "src/",
     "examples/",
+    "plugin/",
+    ".claude-plugin/",
+    ".mcp.json",
     "tsconfig.json",
     "SPEC.md",
     "README.md",
@@ -48,7 +51,7 @@
   "scripts": {
     "fbw": "node bin/fbw.ts",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "vitest run --dir tests",
     "map:check": "node bin/fbw.ts map-check examples/repo.map.fbw --repo . --strict",
     "map:sync": "node bin/fbw.ts map-sync examples/repo.map.fbw --repo .",
     "prove:example": "node bin/fbw.ts prove examples/proven-flight.fbw --envelope examples/repo.envelope.fbw --map examples/repo.map.fbw --repo . --strict-map",

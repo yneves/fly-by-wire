@@ -1,0 +1,14 @@
+{
+  "name": "fly-by-wire",
+  "version": "2.1.0",
+  "description": "Fly-by-Wire (*.fbw): formal preflight compiler, grounded airspace maps, Git-native Control Tower, multi-airport federation, and isolated worktree Conductor.",
+  "author": {
+    "name": "Yuri Neves",
+    "url": "https://yneves.com/fly-by-wire"
+  },
+  "homepage": "https://yneves.com/fly-by-wire",
+  "repository": "https://github.com/yneves/fly-by-wire",
+  "license": "MIT",
+  "skills": "./plugin/skills",
+  "mcpServers": "./.mcp.json"
+}

@@ -7,9 +7,11 @@ import { unifyEnvelopes } from './checker.ts';
 import { FbwError, formatDiagnostics } from './errors.ts';
 import { exportSmtLib2, exportTlaPlus } from './exporters.ts';
 import { globsMayOverlap, isEmptyOrDotPath, isUnsafeRepoPath, normalizePosix } from './globs.ts';
+import { AGENT_PRESETS, initRepository, isAgentPreset } from './init.ts';
 import { compileFlightFile, validateCompiledIr, verifyIrHash } from './ir.ts';
 import { loadProgramFile } from './loader.ts';
 import { checkMap, computeMapSyncReport, groundMapToRepo } from './map.ts';
+import { startMcpStdioServer } from './mcp.ts';
 import { proveFlight } from './prover.ts';
 import { readFlightLog } from './recorder.ts';
 import { runFlight } from './runtime.ts';
@@ -18,6 +20,7 @@ import { ControlTower, startTowerServer } from './tower.ts';
 import { renderTrace } from './trace.ts';
 import type {
   AdapterName,
+  AgentPresetName,
   AirspaceIr,
   AirspaceProof,
   CompiledMap,
@@ -54,6 +57,10 @@ interface CliOptions {
   token: string | null;
   zones: string[];
   kind: TowerNotamKind;
+  agent: AgentPresetName;
+  coldAgent: AgentPresetName | undefined;
+  outDir: string;
+  force: boolean;
   prove?: boolean;
   allowRefuted?: boolean;
 }
@@ -107,6 +114,10 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     token: null,
     zones: [],
     kind: 'ADVISORY',
+    agent: 'agy',
+    coldAgent: undefined,
+    outDir: 'fbw',
+    force: false,
   };
 
   const requireValue = (flag: string, idx: number): string => {
@@ -189,6 +200,25 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       }
       opts.kind = k;
       i += 1;
+    } else if (a === '--agent') {
+      const ag = requireValue(a, i);
+      if (!isAgentPreset(ag)) {
+        throw new FbwError('E_CLI', `Unknown --agent "${ag}" (expected ${AGENT_PRESETS.join('|')})`);
+      }
+      opts.agent = ag;
+      i += 1;
+    } else if (a === '--cold') {
+      const ag = requireValue(a, i);
+      if (!isAgentPreset(ag)) {
+        throw new FbwError('E_CLI', `Unknown --cold "${ag}" (expected ${AGENT_PRESETS.join('|')})`);
+      }
+      opts.coldAgent = ag;
+      i += 1;
+    } else if (a === '--out-dir') {
+      opts.outDir = requireValue(a, i);
+      i += 1;
+    } else if (a === '--force') {
+      opts.force = true;
     } else if (a === '--json') opts.json = true;
     else if (a === '--help' || a === '-h') return { cmd: 'help', positional, opts };
     else if (a.startsWith('-')) throw new FbwError('E_CLI', `Unknown flag "${a}"`);
@@ -502,9 +532,11 @@ function loadAirspaceOrIr(targetPath: string): AirspaceIr {
 }
 
 function printHelp(): void {
-  console.log(`fbw — Fly-by-Wire v2.0 Progression Language, Air Traffic Control, Formal Prover & Conductor
+  console.log(`fbw — Fly-by-Wire v2.1 Progression Language, Air Traffic Control, Formal Prover, Conductor & MCP Server
 
 Usage:
+  fbw init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir fbw] [--force] [--json]
+  fbw mcp       (starts zero-dependency JSON-RPC 2.0 MCP stdio server for Antigravity, Claude Code, Cursor & IDEs)
   fbw map-check <map.fbw> [--repo <dir>] [--strict] [--json]
   fbw map-sync  <map.fbw> [--repo <dir>] [--json]
   fbw prove     <flight.fbw|ir.json> [--map <map.fbw>] [--envelope <env.fbw>] [--repo <dir>] [--strict-map] [--out <proof.json>] [--tla <dir>] [--smt <file.smt2>] [--json]
@@ -522,6 +554,32 @@ export async function main(argv: readonly string[] = process.argv): Promise<numb
     const parsed = parseCliArgs(argv);
     const { cmd, positional, opts } = parsed;
     jsonOutput = opts.json;
+
+    if (cmd === 'mcp') {
+      await startMcpStdioServer();
+      return 0;
+    }
+
+    if (cmd === 'init') {
+      const targetRepo = positional[0] ?? opts.repo;
+      const res = initRepository({
+        repoRoot: targetRepo,
+        agent: opts.agent,
+        coldAgent: opts.coldAgent,
+        outDir: opts.outDir,
+        force: opts.force,
+      });
+      if (opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(
+          `FBW INIT ${res.ok ? 'OK' : 'WARN'}  repo=${res.repoRoot}  map=${res.mapName}  zones=${res.zones.length}  files=${res.groundingFileCount}  undeclared=${res.undeclaredEdges}  agent=${res.agent}  cold=${res.coldAgent}`
+        );
+        for (const f of res.filesWritten) console.log(`  + ${f}`);
+        for (const f of res.filesSkipped) console.log(`  = ${f} (kept; pass --force to overwrite)`);
+      }
+      return res.ok ? 0 : 1;
+    }
 
     const firstTarget = positional[0];
     if (cmd === 'help' || (!firstTarget && cmd !== 'tower')) {
