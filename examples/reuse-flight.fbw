@@ -8,10 +8,10 @@ use "./lib/procedures.fbw" as proc
 
 map fbw_from_template from charts.layered_compiler(
   foundation_paths: ["src/types.ts", "src/errors.ts", "src/globs.ts", "src/recorder.ts", "src/trace.ts"],
-  frontend_paths:   ["src/lexer.ts", "src/parser.ts", "src/loader.ts", "src/templates.ts", "src/expander.ts", "src/checker.ts"],
-  formal_paths:     ["src/map.ts", "src/prover.ts", "src/exporters.ts"],
+  frontend_paths:   ["src/lexer.ts", "src/parser.ts", "src/loader.ts", "src/templates.ts", "src/airspace.ts", "src/expander.ts", "src/checker.ts"],
+  formal_paths:     ["src/map.ts", "src/prover.ts", "src/airspace-prover.ts", "src/exporters.ts"],
   ir_paths:         ["src/ir.ts"],
-  runtime_paths:    ["src/sandbox.ts", "src/adapters.ts", "src/runtime.ts"],
+  runtime_paths:    ["src/sandbox.ts", "src/adapters.ts", "src/tower.ts", "src/runtime.ts", "src/airspace-runtime.ts"],
   entry_paths:      ["src/cli.ts", "src/index.ts", "bin/fbw.ts"],
   spec_paths:       ["tests/*.test.ts", "SPEC.md"]
 )

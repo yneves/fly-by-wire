@@ -1,6 +1,6 @@
 # Fly-by-Wire (`*.fbw`)
 
-**A declarative progression language, grounded repository airspace mapper, exhaustive finite-state formal prover (with TLA+ & SMT-LIB2 exporters), and isolated Git worktree Conductor runtime for agentic software engineering.**
+**A declarative progression language, grounded repository airspace mapper, composable reuse suite, closed-loop Air Traffic Control Tower, multi-airport federation engine, exhaustive finite-state formal prover (`T0`–`T9` with TLA+ & SMT-LIB2 exporters), and isolated Git worktree Conductor runtime for agentic software engineering.**
 
 Companion implementation to the interactive essay at [yneves.com/fly-by-wire](https://yneves.com/fly-by-wire).
 Zero runtime dependencies — strict erasable TypeScript executed natively by Node.js ESM (`>= 22.18`).
@@ -28,16 +28,19 @@ cd fly-by-wire
 pnpm install
 ```
 
-### 1. Ground the repository airspace map against real on-disk imports
+### 1. Ground the repository airspace map & run closed-loop map-sync
 ```sh
 pnpm run map:check
-# MAP OK  map=fbw_core  zones=7  beacons=3  files=24  edges=18  undeclared=0
+# MAP OK  map=fbw_core  zones=7  beacons=3  files=29  edges=18  undeclared=0
+pnpm run map:sync
+# MAP SYNC CLEAN  map=fbw_core  matched=29  unmapped=0  undeclared=0  unusedDeps=1  emptyZones=0
 ```
 
-### 2. Formally prove a flight (or v1.2 reused `map_template` + `procedure` + `auto_waves` flight)
+### 2. Formally prove flights (`T0`–`T6`) & multi-airport airspace mission (`T7`–`T9`)
 ```sh
 pnpm run prove:example
 pnpm run prove:reuse
+pnpm run prove:airspace
 ```
 
 ### 3. Export TLA+ and SMT-LIB2 formal models (for TLC / Z3)
@@ -117,26 +120,46 @@ Semantic correctness of arbitrary software is undecidable; **flight airworthines
 
 ---
 
+## Closed-Loop Control Tower & Multi-Airport Airspace (v2.0)
+
+Version 2.0 scales Fly-by-Wire from a single aircraft in one repo to **Air Traffic Control across shared repos and multi-repo architectures**:
+
+- **Control Tower (`fbw tower` & `fbw run --tower`):** Zero-dependency Git-native atomic clearance store (`.git/fbw-tower/` + `refs/fbw/tower`, shared across all worktrees) with optional loopback HTTP server (`fbw tower serve --token ...`). Grants parallel `CLEARED` leases on disjoint zones and enforces `HOLD` / `HOLD_FOR_WAKE` on overlapping or causally coupled zones.
+- **Live VFR Traffic & Bounded Autonomous `GO_AROUND`:** Before fast-forward touchdown on `main`, the Tower classifies any out-of-band human/concurrent commits against `repo.map.fbw`. Strictly disjoint traffic triggers automatic rebase (`disjoint_rebase`); upstream causal traffic invalidates stale beacons, posts a `VFR_TRAFFIC` NOTAM, rebases, and **re-verifies all `vote` channels (`T3`)** before landing (`causal_reverify`)—or aborts cleanly (`T5`).
+- **Closed-Loop Map Sync (`fbw map-sync`):** Continuously compares live repo files and imports against `repo.map.fbw`, reporting unmapped code files, undeclared edges, empty zones, and unused dependencies.
+- **Multi-Airport Federation (`examples/airspace.fbw` & `fbw airspace`):** Connects multiple repositories via explicit versioned airways (`depends [schemas via "pkg:@acme/schemas"]`), books atomic topological EDCT slots across airport Towers (`T8`), enforces backward-compatible `expand_only` airways or compensating `alternate` rollback flights (`T7`), and verifies `T7`–`T9` formally with **TLA+ (TLC)** and **SMT-LIB2 (Z3 `unsat`)**.
+
+| En-Route Theorem | Property | What It Proves Before Takeoff |
+| :--- | :--- | :--- |
+| **`T7_BACKWARD_COMPAT_AIRWAY`** | `AG (PARTIAL_ABORT -> all_landed_nonleaf_airways_expand_only_or_compensated)` | Downstream failure never strands an uncompensated breaking upstream contract |
+| **`T8_DEADLOCK_FREE_SLOTS`** | `AG (slot_order_acyclic & bounded_ttl & cost <= budget) & EF LANDED` | Global topological airport slot order eliminates cross-tower deadlocks; worst-case spend (including rollbacks) stays inside budget |
+| **`T9_MIXED_TRAFFIC_CONTAINMENT`** | `AG (VFR_DISTURBANCE -> (GO_AROUND_REVERIFIED \| CLEAN_ABORT))` | Unplanned VFR traffic at any airport never lands with stale beacons |
+
+---
+
 ## CLI Reference
 
 ```sh
 fbw map-check <map.fbw> [--repo <dir>] [--strict] [--json]
+fbw map-sync  <map.fbw> [--repo <dir>] [--json]
 fbw prove     <flight.fbw|ir.json> [--map <map.fbw>] [--envelope <env.fbw>] [--repo <dir>] [--strict-map] [--out <proof.json>] [--tla <dir>] [--smt <file.smt2>] [--json]
 fbw check     <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--json]
 fbw compile   <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--out <ir.json>]
-fbw run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
+fbw run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--tower] [--max-go-arounds <n>] [--lease-ttl <ms>] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
 fbw trace     <flight-log.ndjson>
+fbw tower     status|notam|release|serve [arg] [--repo <dir>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--kind ADVISORY] [--json]
+fbw airspace  check|prove|compile|run <airspace.fbw|ir.json> [--root <dir>] [--out <file>] [--tla <dir>] [--smt <file.smt2>] [--adapter shell|dry-run] [--apply] [--no-soak] [--strict-map] [--require-proof] [--log <dir>] [--json]
 ```
 
 ---
 
 ## Project Layout
 
-- [`SPEC.md`](./SPEC.md) — Complete v1.2 EBNF grammar, reuse semantics, static laws, diagnostic codes, IR/proof schemas, and runtime semantics.
+- [`SPEC.md`](./SPEC.md) — Complete v2.0 EBNF grammar, reuse semantics, Control Tower & VFR Go-Around spec, multi-airport `airspace.fbw` grammar, `T0`–`T9` formal proofs, and runtime semantics.
 - [`bin/fbw.ts`](./bin/fbw.ts) — CLI entrypoint (native Node.js erasable TypeScript).
-- [`src/`](./src/) — Canonical domain types, lexer, parser, secure `use` loader, template/`auto_waves` expander, Phase-1 expander, static Preflight checker, map grounder, finite-state prover, TLA+/SMT-LIB2 exporters, IR serializer/validator, git worktree sandbox, Conductor runtime, NDJSON Flight Data Recorder, and ASCII trace renderer.
-- [`examples/`](./examples/) — Grounded repository envelope ([`repo.envelope.fbw`](./examples/repo.envelope.fbw)), self-grounded codebase map ([`repo.map.fbw`](./examples/repo.map.fbw)), formally proven destination flight ([`proven-flight.fbw`](./examples/proven-flight.fbw)), v1.2 reuse dogfood flight ([`reuse-flight.fbw`](./examples/reuse-flight.fbw)) + shared library ([`examples/lib/`](./examples/lib/)), static flight ([`static-flight.fbw`](./examples/static-flight.fbw)), and generative fan-out flight ([`generative-flight.fbw`](./examples/generative-flight.fbw)).
-- [`tests/`](./tests/) — End-to-end unit, v1.2 reuse/security, formal prover, exporter, CLI, anti-forgery, and real git worktree runtime tests.
+- [`src/`](./src/) — Canonical domain types, lexer, parser, secure `use` loader, template/`auto_waves` expander, airspace compiler, Phase-1 expander, static Preflight checker, map grounder & closed-loop `map-sync`, `T0`–`T6` and `T7`–`T9` formal provers + TLA+/SMT-LIB2 exporters, IR serializer/validator, git worktree sandbox, Control Tower + loopback HTTP server, Conductor runtime + En-Route airspace runner, NDJSON Flight Data Recorder, and ASCII trace renderer.
+- [`examples/`](./examples/) — Grounded repository envelope ([`repo.envelope.fbw`](./examples/repo.envelope.fbw)), self-grounded codebase map ([`repo.map.fbw`](./examples/repo.map.fbw)), formally proven destination flight ([`proven-flight.fbw`](./examples/proven-flight.fbw)), v1.2 reuse dogfood flight ([`reuse-flight.fbw`](./examples/reuse-flight.fbw)) + shared library ([`examples/lib/`](./examples/lib/)), v2.0 multi-airport airspace mission ([`airspace.fbw`](./examples/airspace.fbw)), static flight ([`static-flight.fbw`](./examples/static-flight.fbw)), and generative fan-out flight ([`generative-flight.fbw`](./examples/generative-flight.fbw)).
+- [`tests/`](./tests/) — End-to-end unit, v1.2 reuse/security, v2.0 Control Tower / live VFR Go-Around / multi-airport Git mission, formal prover, exporter, CLI, anti-forgery, and real git worktree runtime tests.
 
 ## License
 

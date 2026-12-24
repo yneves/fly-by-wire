@@ -14,6 +14,7 @@ map fbw_core {
     "src/parser.ts",
     "src/loader.ts",
     "src/templates.ts",
+    "src/airspace.ts",
     "src/expander.ts",
     "src/checker.ts"
   ] tier internal depends [foundation]
@@ -21,6 +22,7 @@ map fbw_core {
   zone formal [
     "src/map.ts",
     "src/prover.ts",
+    "src/airspace-prover.ts",
     "src/exporters.ts"
   ] tier security depends [foundation]
 
@@ -30,7 +32,9 @@ map fbw_core {
   zone runtime [
     "src/sandbox.ts",
     "src/adapters.ts",
-    "src/runtime.ts"
+    "src/tower.ts",
+    "src/runtime.ts",
+    "src/airspace-runtime.ts"
   ] tier security depends [foundation, formal, ir]
 
   zone entry [

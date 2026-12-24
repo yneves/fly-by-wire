@@ -76,6 +76,24 @@ export function renderTrace(events: readonly FlightEvent[]): string {
       case 'WAKE':
         lines.push(`${seq}  |   >> wake: subtract=${e.subtract} distilled=${e.distilledCount}`);
         break;
+      case 'TOWER_CLEARANCE':
+        lines.push(
+          `${seq}  |   @ TOWER ${e.decision}: zones=[${e.zones.join(', ')}]${e.clearanceId ? ` id=${e.clearanceId}` : ''} (${e.reason})`
+        );
+        break;
+      case 'TOWER_NOTAM':
+        lines.push(`${seq}  |   @ NOTAM [${e.kind}] head=${e.headSha.slice(0, 8)} zones=[${e.zones.join(', ')}] ${e.summary}`);
+        break;
+      case 'GO_AROUND':
+        lines.push(
+          `${seq}  |   @ GO_AROUND (${e.attempt}/${e.maxGoArounds}) [${e.mode}] ${e.fromSha.slice(0, 8)} -> ${e.toSha.slice(0, 8)} zones=[${e.affectedZones.join(', ')}]`
+        );
+        break;
+      case 'TOWER_RELEASE':
+        lines.push(
+          `${seq}  |   @ TOWER RELEASE id=${e.clearanceId} outcome=${e.outcome}${e.landedSha ? ` sha=${e.landedSha.slice(0, 8)}` : ''}`
+        );
+        break;
       case 'MANUAL':
         lines.push(`${seq}  |   ! MANUAL_HANDOFF: ${e.reason}`);
         break;

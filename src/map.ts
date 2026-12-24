@@ -12,9 +12,12 @@ import type {
   Diagnostic,
   GroundMapOptions,
   MapGroundingResult,
+  MapSyncReport,
+  MapSyncSuggestion,
   ObservedZoneEdge,
   RelativeImport,
   SourceLoc,
+  UnusedDeclaredEdge,
   VerifyCompiledMapResult,
   ZoneTier,
 } from './types.ts';
@@ -947,5 +950,114 @@ export function groundMapToRepo(
     emptyZones,
     observedEdges,
     undeclaredEdges,
+  };
+}
+
+/**
+ * Classify a list of repo-relative file paths into the zones of a CompiledMap.
+ */
+export function classifyFilesToZones(
+  compiledMap: CompiledMap,
+  files: readonly string[]
+): { readonly zones: string[]; readonly uncharted: string[] } {
+  const zones = new Set<string>();
+  const uncharted: string[] = [];
+  for (const raw of files) {
+    const rel = normalizePosix(raw);
+    if (!rel) continue;
+    let hit = false;
+    for (const z of compiledMap.zones) {
+      if (z.globs.some((g) => matchGlob(g, rel))) {
+        zones.add(z.name);
+        hit = true;
+      }
+    }
+    if (!hit) uncharted.push(rel);
+  }
+  return {
+    zones: [...zones].sort(),
+    uncharted: [...new Set(uncharted)].sort(),
+  };
+}
+
+/**
+ * Closed-loop Map Sync advisor: compares live on-disk repository files and real
+ * relative imports against a CompiledMap, reporting undeclared cross-zone edges,
+ * unused declared depends edges, unmapped code files, empty zones, and actionable
+ * patch suggestions.
+ */
+export function computeMapSyncReport(compiledMap: CompiledMap, repoRoot: string): MapSyncReport {
+  const absRoot = path.resolve(repoRoot);
+  const ground = groundMapToRepo(compiledMap, absRoot, { strict: true });
+  const repoFiles = listRepoFiles(absRoot);
+
+  const unmappedCodeFiles: string[] = [];
+  for (const rel of repoFiles) {
+    if (!CODE_FILE_RE.test(rel)) continue;
+    const matched = compiledMap.zones.some((z) => z.globs.some((g) => matchGlob(g, rel)));
+    if (!matched) unmappedCodeFiles.push(rel);
+  }
+  unmappedCodeFiles.sort();
+
+  const observedPairs = new Set(ground.observedEdges.map((e) => `${e.fromZone}->${e.toZone}`));
+  const unusedDeclaredEdges: UnusedDeclaredEdge[] = [];
+  for (const z of compiledMap.zones) {
+    for (const dep of z.depends) {
+      if (!observedPairs.has(`${z.name}->${dep}`)) {
+        unusedDeclaredEdges.push({ fromZone: z.name, toZone: dep });
+      }
+    }
+  }
+
+  const suggestions: MapSyncSuggestion[] = [];
+  const seenAdd = new Set<string>();
+  for (const u of ground.undeclaredEdges) {
+    const key = `${u.fromZone}->${u.toZone}`;
+    if (seenAdd.has(key)) continue;
+    seenAdd.add(key);
+    suggestions.push({
+      kind: 'add_depend',
+      zone: u.fromZone,
+      target: u.toZone,
+      detail: `Add "${u.toZone}" to zone "${u.fromZone}" depends [...] (observed at ${u.fromFile}:${u.line} -> ${u.toFile})`,
+    });
+  }
+  for (const f of unmappedCodeFiles) {
+    suggestions.push({
+      kind: 'map_file',
+      zone: null,
+      target: f,
+      detail: `Assign unmapped code file "${f}" to an appropriate zone in map "${compiledMap.name}"`,
+    });
+  }
+  for (const empty of ground.emptyZones) {
+    suggestions.push({
+      kind: 'remove_empty_zone',
+      zone: empty,
+      target: empty,
+      detail: `Zone "${empty}" matches 0 files on disk; update globs or remove dead zone`,
+    });
+  }
+  for (const unused of unusedDeclaredEdges) {
+    suggestions.push({
+      kind: 'remove_unused_depend',
+      zone: unused.fromZone,
+      target: unused.toZone,
+      detail: `Zone "${unused.fromZone}" declares depends [${unused.toZone}] with 0 observed relative imports`,
+    });
+  }
+
+  return {
+    ok: ground.undeclaredEdges.length === 0 && ground.emptyZones.length === 0,
+    map: compiledMap.name,
+    mapHash: compiledMap.mapHash,
+    repoRoot: absRoot,
+    matchedFileCount: ground.matchedFileCount,
+    unmappedCodeFiles,
+    emptyZones: ground.emptyZones,
+    observedEdges: ground.observedEdges,
+    undeclaredEdges: ground.undeclaredEdges,
+    unusedDeclaredEdges,
+    suggestions,
   };
 }

@@ -1,6 +1,6 @@
-# Fly-by-Wire Progression Language (`*.fbw`) — Specification v1.2
+# Fly-by-Wire Progression Language (`*.fbw`) — Specification v2.0
 
-`*.fbw` is a declarative **progression language** for agentic software engineering, paired with a deterministic **Preflight Compiler**, an **Exhaustive Formal Prover** (`fbw prove`), **Map Grounding** (`fbw map-check`), and the **Conductor Runtime Host** (`fbw run`).
+`*.fbw` is a declarative **progression language** for agentic software engineering, paired with a deterministic **Preflight Compiler**, an **Exhaustive Formal Prover** (`fbw prove`), **Map Grounding & Closed-Loop Sync** (`fbw map-check`, `fbw map-sync`), a **Control Tower** (`fbw tower`), **Multi-Airport Airspace Federation** (`fbw airspace`), and the **Conductor Runtime Host** (`fbw run`).
 
 It borrows **structure** from musical progression (horizontal barlines, polyphonic chords, multi-rate counterpoint, harmonic tension, explicit rests, and bounded voltas) and **vocabulary** from aviation and systems engineering (`envelope`, `map`, `zone`, `beacon`, `destination`, `flight`, `frame`, `lane`, `lanes`, `pulse`, `vote`, `bar`, `freeze`, `under`, `on flutter`, `on shock`, `on clash`, `manual`, `abort`, `~soak`, `land`, `wake`).
 
@@ -192,6 +192,12 @@ All v1.2 reuse primitives expand **totally and deterministically in Phase-1** be
 | `E_PROOF_STATE_LIMIT` | Bounded Verification | Finite-state exploration exceeded `maxStates` without concluding (`INCONCLUSIVE`; fail-closed). |
 | `E_IMPORT_CYCLE` | Acyclic Module Imports | Recursive `use` import cycle or import chain depth exceeding `MAX_IMPORT_DEPTH` (`16`). |
 | `E_TEMPLATE_ERROR` | Total Declarative Templates | Missing/unknown/empty `map_template` or `procedure` argument, wrong parameter type, ambiguous selective import, invalid `back prev` on bar 1, or uncharted lane in `auto_waves()`. |
+| `E_TOWER_HOLD` | Gate Hold / EDCT Separation | Control Tower denied pre-takeoff zone clearance (`HOLD` on direct zone overlap or `HOLD_FOR_WAKE` on causal upstream/downstream conflict). |
+| `E_TOWER_CONFLICT` | Atomic Tower / Wave Safety | Tower lock/state conflict, invalid flight ID, or explicit airspace wave scheduling multiple concurrent legs on the same airport. |
+| `E_AIRSPACE_CYCLE` | Acyclic Multi-Airport DAG | `airspace` airport `depends` edges or `mission` leg `after` edges form a cycle or violate topological wave ordering. |
+| `E_AIRWAY_BROKEN` | Versioned Airway Integrity | Empty airway `via` contract, failed `compat_cmd` / `publish_cmd`, or missing published `artifact`. |
+| `E_AIRSPACE_PROOF_FAILED` | Multi-Airport Airworthiness | Exhaustive En-Route Airspace Prover (`fbw airspace prove`) refuted `T7`–`T9` with a concrete counterexample. |
+| `E_GO_AROUND_EXHAUSTED` | Bounded VFR Recovery | Concurrent or VFR traffic on `main` exceeded `max_go_arounds`, aborting cleanly without mutating the repository (`T5`/`T9`). |
 
 ---
 
@@ -260,13 +266,76 @@ The Conductor (`runFlight`) re-verifies all static IR invariants (`validateCompi
 
 ---
 
-## 7. CLI Reference
+## 7. Control Tower, Closed-Loop VFR Go-Around & Multi-Airport Airspace (v2.0)
+
+Version 2.0 extends single-flight Fly-by-Wire to **shared-repository multi-pilot coordination** (`fbw tower`, `fbw map-sync`, `fbw run --tower`) and **multi-repository federation** (`airspace.fbw`, `fbw airspace`):
+
+### 7.1 Control Tower (`fbw tower`) & Closed-Loop Go-Around
+- **Git-Native Atomic Store (`GitNativeTowerStore`):** Persists active clearances and NOTAMs under `<git-common-dir>/fbw-tower/state.json` (shared across all worktrees of the repo) using POSIX `O_EXCL` lockfiles with stale lock recovery, atomic rename swaps, an append-only `tower-log.ndjson`, and a Git blob ref mirror at `refs/fbw/tower`. Pluggable `TowerStore` interface supports custom backends.
+- **Deterministic Zone Separation:** Given a flight's `owns` mapped onto `repo.map.fbw` zones (`zones` and transitive `upstreamZones`):
+  - Disjoint and causally independent → **`CLEARED`** (parallel worktree execution).
+  - Direct zone overlap → **`HOLD`** (`E_TOWER_HOLD`).
+  - Causal upstream or downstream dependency overlap → **`HOLD_FOR_WAKE`** (`E_TOWER_HOLD`).
+  - Expired TTL leases are pruned automatically and logged as `CLEARANCE_EXPIRED`.
+- **Live VFR Traffic Classification & Autonomous Bounded `GO_AROUND`:** Inside the serialized Tower runway lock before `git merge --ff-only`, Conductor compares live `HEAD` against takeoff `baseSha` and classifies the diff against `repo.map.fbw`:
+  - `CLEAR` (`HEAD === baseSha`): fast-forward lands atomically and posts a `LANDED` NOTAM.
+  - `REBASE_OK` (diff touches strictly disjoint mapped zones and no locks): automatically rebases lane commits onto live `HEAD`, re-grounds `T0`, emits `GO_AROUND` (`disjoint_rebase`), and lands.
+  - `GO_AROUND` (diff touches flight zones, transitive `upstreamZones`, uncharted files, or locks): posts a `VFR_TRAFFIC` NOTAM, rebases lane commits onto live `HEAD`, re-grounds `T0`, **re-executes every `vote` bar to restore fresh `T3` beacons**, emits `GO_AROUND` (`causal_reverify`), and lands only if all quorums pass. Exceeding `max_go_arounds` or hitting a conflict aborts cleanly (`!LANDED -> repo_unmutated`).
+- **Loopback HTTP Tower (`fbw tower serve`):** Zero-dependency `node:http` server defaulting to `127.0.0.1`, enforcing optional timing-safe Bearer token auth (`--token` / `FBW_TOWER_TOKEN`) and 64 KB JSON body caps over `/status`, `/clearance`, `/release`, `/notam`, and `/log`.
+- **Closed-Loop Map Sync (`fbw map-sync`):** Scans on-disk files and relative imports against `repo.map.fbw`, reporting undeclared edges (`add_depend`), unmapped code files (`map_file`), empty zones (`remove_empty_zone`), and unused declared dependencies (`remove_unused_depend`), also attached to `WakeReport.mapSync`.
+
+### 7.2 Multi-Airport Airspace Grammar (`*.airspace.fbw`)
+
+```ebnf
+airspace_program ::= ( airspace_decl | mission_decl )* EOF
+
+airspace_decl ::= "airspace" IDENT "{" airport_decl+ "}"
+airport_decl  ::= "airport" IDENT
+                  "repo" STRING
+                  "map" STRING
+                  ( "envelope" STRING )?
+                  ( "depends" "[" airport_dep ( "," airport_dep )* "]" )?
+airport_dep   ::= IDENT "via" STRING
+
+mission_decl  ::= "mission" IDENT "over" IDENT "{" mission_item* "}"
+mission_item  ::= "budget" "<=" BUDGET
+                | "max_go_arounds" "<=" NUMBER
+                | "slot_ttl" DURATION
+                | leg_decl
+                | schedule_decl
+
+leg_decl      ::= "leg" IDENT "on" IDENT "{" leg_item* "}"
+leg_item      ::= "flight" STRING
+                | "airway" ( "expand_only" | "leaf" | "breaking_with_alternate" )
+                | "compat_cmd" STRING
+                | "publish_cmd" STRING
+                | "artifact" STRING
+                | "alternate" STRING
+                | "after" ident_or_list
+                | "budget" BUDGET
+
+schedule_decl ::= "schedule" "auto_waves" ( "(" "mode" ":" "topological" ")" )?
+                | "schedule" "{" ( "wave" NUMBER ":" ( IDENT ( "||" IDENT )* | "(" IDENT ( "||" IDENT )* ")" ) )+ "}"
+```
+
+### 7.3 En-Route Airspace Formal Theorems (`T7`–`T9`, `airspace-proof/v2`)
+1. **`T7_BACKWARD_COMPAT_AIRWAY`** (`AG (PARTIAL_ABORT -> all_landed_nonleaf_airways_expand_only_or_compensated)`): Every non-leaf upstream leg with downstream mission dependents must declare either `airway expand_only` with `compat_cmd`, or a compensating `alternate` rollback flight so downstream failure never strands a breaking upstream contract.
+2. **`T8_DEADLOCK_FREE_SLOTS`** (`AG (slot_order_acyclic & bounded_ttl & cost <= budget) & EF LANDED & AG (!terminal -> EX any)`): Global topological airport slot-booking order (`slotOrder`: upstream strictly before downstream) plus atomic EDCT all-or-nothing booking eliminates cross-tower circular wait; worst-case spend (including compensating rollback cost) stays within mission `budget`, with zero deadlocks.
+3. **`T9_MIXED_TRAFFIC_CONTAINMENT`** (`AG (VFR_DISTURBANCE -> (GO_AROUND_REVERIFIED | CLEAN_ABORT))`): Every target airport binds a grounded map and adversarial VFR traffic at any wave triggers bounded `GO_AROUND` re-verification or clean abort—never a VFR-tainted `LANDED` state.
+4. **External Solver Exports:** `fbw airspace prove --tla <dir> --smt <file.smt2>` emits `<Mission>_AirspaceProof.tla`/`.cfg` for **TLC** and exact-horizon `QF_LIA` `.smt2` for **Z3 / CVC5** (`unsat` proves `T7`–`T9` + budget + termination).
+
+---
+
+## 8. CLI Reference
 
 ```sh
 fbw map-check <map.fbw> [--repo <dir>] [--strict] [--json]
+fbw map-sync  <map.fbw> [--repo <dir>] [--json]
 fbw prove     <flight.fbw|ir.json> [--map <map.fbw>] [--envelope <env.fbw>] [--repo <dir>] [--strict-map] [--out <proof.json>] [--tla <dir>] [--smt <file.smt2>] [--json]
 fbw check     <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--json]
 fbw compile   <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--out <ir.json>]
-fbw run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
+fbw run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--tower] [--max-go-arounds <n>] [--lease-ttl <ms>] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
 fbw trace     <flight-log.ndjson>
+fbw tower     status|notam|release|serve [arg] [--repo <dir>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--kind ADVISORY] [--json]
+fbw airspace  check|prove|compile|run <airspace.fbw|ir.json> [--root <dir>] [--out <file>] [--tla <dir>] [--smt <file.smt2>] [--adapter shell|dry-run] [--apply] [--no-soak] [--strict-map] [--require-proof] [--log <dir>] [--json]
 ```

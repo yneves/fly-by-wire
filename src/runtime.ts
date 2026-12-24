@@ -5,9 +5,10 @@ import { createDryRunAdapter, createHumanAdapter, createShellAdapter } from './a
 import { FbwError } from './errors.ts';
 import { matchGlob } from './globs.ts';
 import { computePreProofIrHash, validateCompiledIr, verifyIrHash } from './ir.ts';
-import { groundMapToRepo } from './map.ts';
+import { computeMapSyncReport, groundMapToRepo } from './map.ts';
 import { proveFlight, verifyProofHash } from './prover.ts';
 import { FlightRecorder } from './recorder.ts';
+import { ControlTower, deriveFlightZonesFromMap } from './tower.ts';
 import {
   createWorktree,
   extractAstSymbolsDelta,
@@ -19,6 +20,7 @@ import {
   hashError,
   measureDiffLoc,
   removeWorktree,
+  runCleanCommand,
   snapshotLocks,
   verifyLocks,
 } from './sandbox.ts';
@@ -39,6 +41,9 @@ import type {
   RunFlightOptions,
   RunFlightResult,
   ShockPhase,
+  TowerClearance,
+  TowerController,
+  VoteIr,
   WakeReport,
 } from './types.ts';
 
@@ -120,8 +125,16 @@ function isRealPathInside(rootDir: string, targetDir: string): boolean {
 }
 
 function hasSymlinkComponentUnder(rootDir: string, relPath: string): boolean {
-  const parts = String(relPath ?? '').replaceAll('\\', '/').split('/').filter(Boolean);
-  let cur = path.resolve(rootDir);
+  const parts = String(relPath ?? '')
+    .replaceAll('\\', '/')
+    .split('/')
+    .filter((p) => p.length > 0 && p !== '.');
+  let cur: string;
+  try {
+    cur = fs.realpathSync(path.resolve(rootDir));
+  } catch {
+    cur = path.resolve(rootDir);
+  }
   for (const part of parts) {
     cur = path.join(cur, part);
     if (!fs.existsSync(cur)) {
@@ -260,8 +273,50 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
   let wtSeq = 0;
   const backCounts = new Map<number, number>();
   const enforceStale = Boolean(opts.enforceStale || ir.envelope.staleExplicit);
+  const tower: TowerController | null = opts.tower === 'local' ? new ControlTower(repoRoot) : (opts.tower ?? null);
+  const maxGoArounds = Math.max(0, Math.floor(opts.maxGoArounds ?? 2));
+  let towerClearance: TowerClearance | null = null;
+  let towerReleased = false;
+  let goArounds = 0;
+  let preLandCmdExecuted = false;
+  let takeoffBaseSha: string | null = null;
+  let flightZones: string[] = [];
+  let flightUpstreamZones: string[] = [];
+
+  const releaseTowerIfHeld = (outcome: 'LANDED' | 'ABORTED' | 'MANUAL_HANDOFF', landedSha: string | null): void => {
+    if (!tower || !towerClearance || towerReleased) return;
+    if (outcome === 'LANDED' && opts.retainPrebookedClearance) {
+      towerReleased = true;
+      if (landedSha) {
+        tower.updateClearanceBase(runId, landedSha);
+        tower.postNotam({
+          kind: 'LANDED',
+          flightId: runId,
+          headSha: landedSha,
+          zones: flightZones,
+          summary: `Flight ${ir.name} landed ${landedSha.slice(0, 8)} (retaining mission slot ${towerClearance.id})`,
+        });
+      }
+      return;
+    }
+    towerReleased = true;
+    tower.releaseClearance(runId, outcome, landedSha, flightZones);
+    recorder.emit('TOWER_RELEASE', {
+      flightId: runId,
+      clearanceId: towerClearance.id,
+      outcome,
+      landedSha,
+      landedZones: flightZones,
+    });
+  };
 
   const cleanup = (): void => {
+    if (tower && towerClearance && !towerReleased) {
+      towerReleased = true;
+      try {
+        tower.releaseClearance(runId, 'ABORTED', null, []);
+      } catch {}
+    }
     for (const wt of createdWorktrees) {
       removeWorktree(repoRoot, wt);
     }
@@ -279,6 +334,7 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
     reason: string,
     status: 'ABORTED' | 'MANUAL_HANDOFF' = 'ABORTED'
   ): Promise<RunFlightResult> => {
+    releaseTowerIfHeld(status, null);
     recorder.emit(status === 'MANUAL_HANDOFF' ? 'MANUAL' : 'ABORT', { reason });
     recorder.emit('COMPLETE', {
       status,
@@ -298,6 +354,8 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
       flutters,
       shocks,
       clashes,
+      goArounds,
+      towerClearanceId: towerClearance?.id ?? null,
       riskPacket: null,
       wakeReport: null,
       events: recorder.events,
@@ -321,6 +379,7 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
     if (!isDry) {
       tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), `fbw-${ir.name}-`));
       integrationRef = git(['rev-parse', 'HEAD'], repoRoot);
+      takeoffBaseSha = integrationRef;
       if (enforceStale && ir.envelope.staleFreezeMs > 0) {
         const headAgeMs = getHeadAgeMs(repoRoot);
         if (headAgeMs > ir.envelope.staleFreezeMs) {
@@ -333,6 +392,118 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
       integrationWorktree = path.join(tempRoot, 'integration');
       createWorktree(repoRoot, integrationWorktree, integrationRef);
       createdWorktrees.push(integrationWorktree);
+    }
+
+    // Closed-loop ATC Pre-Takeoff Gate Hold & Zone Lease Acquisition
+    if (tower) {
+      const derived = deriveFlightZonesFromMap(ir.lanes, activeMap);
+      flightZones = derived.zones;
+      flightUpstreamZones = derived.upstreamZones;
+      const waitDeadline = Date.now() + Math.max(0, opts.waitForClearanceMs ?? 0);
+      let decision = tower.requestClearance({
+        flightId: runId,
+        flightName: ir.name,
+        irHash: ir.irHash,
+        mapHash: activeMap?.mapHash ?? null,
+        baseSha: takeoffBaseSha ?? 'dry-run',
+        zones: flightZones,
+        upstreamZones: flightUpstreamZones,
+        ttlMs: opts.leaseTtlMs,
+        existingClearanceId: opts.prebookedClearanceId,
+      });
+      while (decision.decision !== 'CLEARED' && Date.now() < waitDeadline) {
+        await new Promise<void>((r) => setTimeout(r, 50));
+        if (!isDry) {
+          const freshHead = git(['rev-parse', 'HEAD'], repoRoot);
+          if (freshHead !== takeoffBaseSha && integrationWorktree !== null) {
+            git(['reset', '--hard', freshHead], integrationWorktree);
+            integrationRef = freshHead;
+            takeoffBaseSha = freshHead;
+          }
+        }
+        decision = tower.requestClearance({
+          flightId: runId,
+          flightName: ir.name,
+          irHash: ir.irHash,
+          mapHash: activeMap?.mapHash ?? null,
+          baseSha: takeoffBaseSha ?? 'dry-run',
+          zones: flightZones,
+          upstreamZones: flightUpstreamZones,
+          ttlMs: opts.leaseTtlMs,
+          existingClearanceId: opts.prebookedClearanceId,
+        });
+      }
+      recorder.emit('TOWER_CLEARANCE', {
+        flightId: runId,
+        decision: decision.decision,
+        zones: flightZones,
+        upstreamZones: flightUpstreamZones,
+        clearanceId: decision.clearance?.id ?? null,
+        blockers: decision.blockers.map((b) => b.flightId),
+        reason: decision.reason,
+      });
+      if (decision.decision !== 'CLEARED' || !decision.clearance) {
+        return await abortFlight(`[E_TOWER_HOLD] ${decision.reason}`);
+      }
+      towerClearance = decision.clearance;
+    }
+
+    async function evaluateVoteBar(
+      bar: BarIr,
+      vote: VoteIr,
+      attemptNum: number
+    ): Promise<{ readonly quorumOk: boolean; readonly failedChannels: string[] }> {
+      const results: Array<{ readonly channel: string; readonly ok: boolean; readonly res: CommandResult }> = [];
+      for (const ch of vote.channels) {
+        let voteWt = repoRoot;
+        if (!isDry && tempRoot !== null && integrationRef !== null) {
+          wtSeq += 1;
+          voteWt = path.join(tempRoot, `bar${bar.number}-vote-${ch.kind.replace(/[^a-zA-Z0-9_-]/g, '_')}-w${wtSeq}`);
+          createWorktree(repoRoot, voteWt, integrationRef);
+        }
+        let res: CommandResult;
+        try {
+          res = await adapter.runChannel({
+            channel: ch,
+            worktree: voteWt,
+            attempt: attemptNum,
+          });
+        } finally {
+          if (!isDry) removeWorktree(repoRoot, voteWt);
+        }
+        let ok = res.exitCode === 0;
+        let measuredKillRate: number | null = null;
+        if (ok && ch.minKillRate !== null && ch.minKillRate !== undefined) {
+          if (typeof ch.minKillRate !== 'number' || !Number.isFinite(ch.minKillRate)) {
+            ok = false;
+          } else if (!isDry) {
+            measuredKillRate = parseKillRatePercent(`${res.stdout}\n${res.stderr}`);
+            if (measuredKillRate === null || measuredKillRate < ch.minKillRate) {
+              ok = false;
+            }
+          }
+        }
+        recorder.emit('VOTE_CHANNEL', {
+          bar: bar.number,
+          vote: vote.name,
+          channel: ch.kind,
+          kind: ch.kind,
+          ok,
+          killRate: measuredKillRate,
+          durationMs: res.durationMs,
+        });
+        results.push({ channel: ch.kind, ok, res });
+      }
+      const passedCount = results.filter((r) => r.ok).length;
+      const passedKinds = new Set(results.filter((r) => r.ok).map((r) => r.channel));
+      const quorumOk =
+        vote.quorum === 'unanimous'
+          ? passedCount === results.length && passedKinds.size >= ir.envelope.minVoteChannels
+          : passedCount >= Math.floor(results.length / 2) + 1 && passedKinds.size >= ir.envelope.minVoteChannels;
+      return {
+        quorumOk,
+        failedChannels: results.filter((r) => !r.ok).map((r) => r.channel),
+      };
     }
 
     async function executeLane(bar: BarIr, lane: LaneIr, pulse: PulseIr | null): Promise<ExecuteLaneResult> {
@@ -874,54 +1045,7 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
         const vote = voteName !== undefined ? voteMap.get(voteName) : undefined;
         if (!vote) return await abortFlight(`Unknown vote "${voteName ?? ''}"`);
 
-        const results: Array<{ readonly channel: string; readonly ok: boolean; readonly res: CommandResult }> = [];
-        for (const ch of vote.channels) {
-          let voteWt = repoRoot;
-          if (!isDry && tempRoot !== null && integrationRef !== null) {
-            wtSeq += 1;
-            voteWt = path.join(tempRoot, `bar${bar.number}-vote-${ch.kind.replace(/[^a-zA-Z0-9_-]/g, '_')}-w${wtSeq}`);
-            createWorktree(repoRoot, voteWt, integrationRef);
-          }
-          let res: CommandResult;
-          try {
-            res = await adapter.runChannel({
-              channel: ch,
-              worktree: voteWt,
-              attempt: (backCounts.get(bar.number) ?? 0) + 1,
-            });
-          } finally {
-            if (!isDry) removeWorktree(repoRoot, voteWt);
-          }
-          let ok = res.exitCode === 0;
-          let measuredKillRate: number | null = null;
-          if (ok && ch.minKillRate !== null && ch.minKillRate !== undefined) {
-            if (typeof ch.minKillRate !== 'number' || !Number.isFinite(ch.minKillRate)) {
-              ok = false;
-            } else if (!isDry) {
-              measuredKillRate = parseKillRatePercent(`${res.stdout}\n${res.stderr}`);
-              if (measuredKillRate === null || measuredKillRate < ch.minKillRate) {
-                ok = false;
-              }
-            }
-          }
-          recorder.emit('VOTE_CHANNEL', {
-            bar: bar.number,
-            vote: vote.name,
-            channel: ch.kind,
-            kind: ch.kind,
-            ok,
-            killRate: measuredKillRate,
-            durationMs: res.durationMs,
-          });
-          results.push({ channel: ch.kind, ok, res });
-        }
-
-        const passedCount = results.filter((r) => r.ok).length;
-        const passedKinds = new Set(results.filter((r) => r.ok).map((r) => r.channel));
-        const quorumOk =
-          vote.quorum === 'unanimous'
-            ? passedCount === results.length && passedKinds.size >= ir.envelope.minVoteChannels
-            : passedCount >= Math.floor(results.length / 2) + 1 && passedKinds.size >= ir.envelope.minVoteChannels;
+        const { quorumOk, failedChannels } = await evaluateVoteBar(bar, vote, (backCounts.get(bar.number) ?? 0) + 1);
 
         if (!quorumOk) {
           clashes += 1;
@@ -930,7 +1054,7 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
           failureClasses.push({
             kind: 'vote_clash',
             vote: vote.name,
-            failed: results.filter((r) => !r.ok).map((r) => r.channel),
+            failed: failedChannels,
           });
           if (clashHandler?.action === 'back' && clashHandler.targetBar !== null && used < (clashHandler.max ?? 1)) {
             backCounts.set(bar.number, used + 1);
@@ -959,7 +1083,7 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
             action: clashHandler?.action === 'manual' ? 'manual' : 'abort',
           });
           return await abortFlight(
-            `Vote "${vote.name}" clash (${results.filter((r) => !r.ok).map((r) => r.channel).join(', ')})`,
+            `Vote "${vote.name}" clash (${failedChannels.join(', ')})`,
             clashHandler?.action === 'manual' ? 'MANUAL_HANDOFF' : 'ABORTED'
           );
         }
@@ -1041,11 +1165,152 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
               });
             }
             if (opts.applyToRepo && integrationRef) {
-              try {
-                git(['merge', '--ff-only', integrationRef], repoRoot);
-              } catch (err) {
-                const message = err instanceof Error ? err.message : String(err);
-                return await abortFlight(`Cannot fast-forward target branch: ${message}`);
+              if (tower && takeoffBaseSha !== null && integrationWorktree !== null) {
+                const activeTower = tower;
+                const activeIntWt = integrationWorktree;
+                const landOutcome = await activeTower.withRunwayLock(async (): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> => {
+                  while (true) {
+                    const baseShaNow = takeoffBaseSha ?? '';
+                    const traffic = activeTower.checkTraffic({
+                      flightId: runId,
+                      baseSha: baseShaNow,
+                      zones: flightZones,
+                      upstreamZones: flightUpstreamZones,
+                      locks: ir.envelope.locks,
+                      compiledMap: activeMap,
+                      repoRoot,
+                    });
+                    if (traffic.status === 'CLEAR') {
+                      if (!integrationRef) {
+                        return { ok: false, reason: 'Missing integrationRef before fast-forward landing' };
+                      }
+                      if (opts.preLandCmd) {
+                        preLandCmdExecuted = true;
+                        const cRes = await runCleanCommand(opts.preLandCmd, { cwd: activeIntWt, timeoutMs: 60_000 });
+                        if (cRes.exitCode !== 0) {
+                          return {
+                            ok: false,
+                            reason: `[E_AIRWAY_BROKEN] Pre-land compat_cmd failed (exit ${cRes.exitCode}): ${(cRes.stderr || cRes.stdout).trim().slice(0, 200)}`,
+                          };
+                        }
+                      }
+                      try {
+                        git(['merge', '--ff-only', integrationRef], repoRoot);
+                      } catch (err) {
+                        const message = err instanceof Error ? err.message : String(err);
+                        return { ok: false, reason: `Cannot fast-forward target branch under Tower runway lock: ${message}` };
+                      }
+                      return { ok: true };
+                    }
+
+                    recorder.emit('TOWER_NOTAM', {
+                      notamId: `vfr-${goArounds + 1}`,
+                      kind: 'VFR_TRAFFIC',
+                      headSha: traffic.headSha,
+                      zones: traffic.changedZones,
+                      summary: traffic.reason,
+                    });
+
+                    if (goArounds >= maxGoArounds) {
+                      return {
+                        ok: false,
+                        reason: `[E_GO_AROUND_EXHAUSTED] Exceeded max go-arounds (${maxGoArounds}): ${traffic.reason}`,
+                      };
+                    }
+                    goArounds += 1;
+
+                    // Rebase integrationWorktree onto live HEAD by replaying lane commits in deterministic order
+                    try {
+                      git(['reset', '--hard', traffic.headSha], activeIntWt);
+                      git(['clean', '-fd'], activeIntWt);
+                      for (const info of laneCommits.values()) {
+                        if (!info.sha) continue;
+                        git(['cherry-pick', info.sha], activeIntWt);
+                        info.integratedSha = git(['rev-parse', '--short', 'HEAD'], activeIntWt);
+                      }
+                      integrationRef = git(['rev-parse', 'HEAD'], activeIntWt);
+                    } catch (err) {
+                      try {
+                        git(['cherry-pick', '--abort'], activeIntWt);
+                      } catch {}
+                      const msg = err instanceof Error ? err.message : String(err);
+                      return { ok: false, reason: `Go-around rebase conflict against ${traffic.headSha.slice(0, 8)}: ${msg}` };
+                    }
+
+                    // Re-verify T0 map grounding on rebased worktree (blocks VFR map drift)
+                    if (activeMap && opts.groundMap !== false) {
+                      const reGround = groundMapToRepo(activeMap, activeIntWt, { strict: Boolean(opts.strictMap) });
+                      if (!reGround.ok) {
+                        const first = reGround.diagnostics[0];
+                        return {
+                          ok: false,
+                          reason: `Go-around map re-grounding failed: [${first?.code ?? 'E_MAP_DRIFT'}] ${first?.message ?? 'Map drift detected'}`,
+                        };
+                      }
+                    }
+
+                    // Causal/sensitive VFR traffic invalidates T3 beacons: MUST re-run all vote bars on rebased tree!
+                    const reVerifiedVotes: string[] = [];
+                    if (traffic.status === 'GO_AROUND') {
+                      for (const vBar of ir.bars) {
+                        if (vBar.kind !== 'vote') continue;
+                        const vName = vBar.targets[0];
+                        const vDef = vName !== undefined ? voteMap.get(vName) : undefined;
+                        if (!vDef) continue;
+                        const vCheck = await evaluateVoteBar(vBar, vDef, goArounds + 1);
+                        if (!vCheck.quorumOk) {
+                          clashes += 1;
+                          failureClasses.push({ kind: 'vote_clash', vote: vDef.name, failed: vCheck.failedChannels });
+                          return {
+                            ok: false,
+                            reason: `Go-around T3 beacon re-verification failed on vote "${vDef.name}" (${vCheck.failedChannels.join(', ')})`,
+                          };
+                        }
+                        reVerifiedVotes.push(vDef.name);
+                      }
+                    }
+
+                    const prevSha = baseShaNow;
+                    takeoffBaseSha = traffic.headSha;
+                    activeTower.updateClearanceBase(runId, traffic.headSha);
+                    recorder.emit('GO_AROUND', {
+                      attempt: goArounds,
+                      maxGoArounds,
+                      mode: traffic.status === 'REBASE_OK' ? 'disjoint_rebase' : 'causal_reverify',
+                      fromSha: prevSha,
+                      toSha: traffic.headSha,
+                      affectedZones: traffic.affectedZones,
+                      reVerifiedVotes,
+                    });
+                  }
+                });
+                if (!landOutcome.ok) {
+                  return await abortFlight(landOutcome.reason);
+                }
+              } else {
+                if (opts.preLandCmd && integrationWorktree !== null) {
+                  preLandCmdExecuted = true;
+                  const cRes = await runCleanCommand(opts.preLandCmd, { cwd: integrationWorktree, timeoutMs: 60_000 });
+                  if (cRes.exitCode !== 0) {
+                    return await abortFlight(
+                      `[E_AIRWAY_BROKEN] Pre-land compat_cmd failed (exit ${cRes.exitCode}): ${(cRes.stderr || cRes.stdout).trim().slice(0, 200)}`
+                    );
+                  }
+                }
+                try {
+                  git(['merge', '--ff-only', integrationRef], repoRoot);
+                } catch (err) {
+                  const message = err instanceof Error ? err.message : String(err);
+                  return await abortFlight(`Cannot fast-forward target branch: ${message}`);
+                }
+              }
+            } else if (!isDry && !opts.applyToRepo && opts.preLandCmd && integrationWorktree !== null) {
+              preLandCmdExecuted = true;
+              const cRes = await runCleanCommand(opts.preLandCmd, { cwd: integrationWorktree, timeoutMs: 60_000 });
+              if (cRes.exitCode !== 0) {
+                return await abortFlight(
+                  `[E_AIRWAY_BROKEN] Pre-land compat_cmd failed (exit ${cRes.exitCode}): ${(cRes.stderr || cRes.stdout).trim().slice(0, 200)}`
+                );
               }
             }
           }
@@ -1101,6 +1366,10 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
             fs.writeFileSync(distilledPath, `${JSON.stringify({ flight: ir.name, failureClasses }, null, 2)}\n`, 'utf8');
             distilledCount = failureClasses.length;
           }
+          const mapSync =
+            activeMap && !isDry
+              ? computeMapSyncReport(activeMap, opts.applyToRepo ? repoRoot : (integrationWorktree ?? repoRoot))
+              : null;
           wakeReport = {
             subtract: bar.wake.subtract,
             netLoc: totalAdded - totalDeleted,
@@ -1111,11 +1380,25 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
             distilledCount,
             distilledPath,
             failureClasses,
+            ...(mapSync ? { mapSync } : {}),
           };
           recorder.emit('WAKE', wakeReport);
         }
       }
     }
+
+    if (!isDry && opts.preLandCmd && !preLandCmdExecuted && integrationWorktree !== null) {
+      preLandCmdExecuted = true;
+      const cRes = await runCleanCommand(opts.preLandCmd, { cwd: integrationWorktree, timeoutMs: 60_000 });
+      if (cRes.exitCode !== 0) {
+        return await abortFlight(
+          `[E_AIRWAY_BROKEN] Pre-land compat_cmd failed (exit ${cRes.exitCode}): ${(cRes.stderr || cRes.stdout).trim().slice(0, 200)}`
+        );
+      }
+    }
+
+    const landedHeadSha = !isDry && opts.applyToRepo ? git(['rev-parse', 'HEAD'], repoRoot) : integrationRef;
+    releaseTowerIfHeld('LANDED', landedHeadSha);
 
     recorder.emit('COMPLETE', {
       status: 'LANDED',
@@ -1135,6 +1418,8 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
       flutters,
       shocks,
       clashes,
+      goArounds,
+      towerClearanceId: towerClearance?.id ?? null,
       riskPacket,
       wakeReport,
       events: recorder.events,

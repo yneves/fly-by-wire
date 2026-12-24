@@ -34,10 +34,12 @@ jobs:
       - name: Run full test suite
         run: pnpm test
 
-      - name: Ground repository airspace map (strict)
-        run: pnpm run map:check
+      - name: Ground repository airspace map (strict) & closed-loop map-sync
+        run: |
+          pnpm run map:check
+          pnpm run map:sync
 
-      - name: Formally prove dogfood flights & export TLA+/SMT-LIB2
+      - name: Formally prove dogfood flights & airspace mission (export TLA+/SMT-LIB2)
         run: |
           pnpm fbw prove examples/proven-flight.fbw \
             --envelope examples/repo.envelope.fbw \
@@ -51,6 +53,10 @@ jobs:
             --out /tmp/reuse-proof.json \
             --tla /tmp/reuse-tla \
             --smt /tmp/reuse-flight.smt2
+          pnpm fbw airspace prove examples/airspace.fbw \
+            --out /tmp/airspace-proof.json \
+            --tla /tmp/airspace-tla \
+            --smt /tmp/airspace.smt2
 
       - name: Independently verify exported SMT-LIB2 (Z3) and TLA+ (TLC)
         if: matrix.node-version == 24
@@ -62,6 +68,9 @@ jobs:
           Z3_REUSE_OUT="$(z3 /tmp/reuse-flight.smt2)"
           echo "Z3 reuse-flight result: $Z3_REUSE_OUT"
           test "$Z3_REUSE_OUT" = "unsat"
+          Z3_AIRSPACE_OUT="$(z3 /tmp/airspace.smt2)"
+          echo "Z3 airspace result: $Z3_AIRSPACE_OUT"
+          test "$Z3_AIRSPACE_OUT" = "unsat"
           command -v java >/dev/null || sudo apt-get install -y -qq default-jre-headless >/dev/null
           curl -fsSL -o /tmp/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
           (cd /tmp/tla && java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
@@ -70,6 +79,9 @@ jobs:
           (cd /tmp/reuse-tla && java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
             -config reuse_dogfood_FlightProof.cfg \
             reuse_dogfood_FlightProof.tla)
+          (cd /tmp/airspace-tla && java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
+            -config checkout_v2_AirspaceProof.cfg \
+            checkout_v2_AirspaceProof.tla)
 
       - name: Compile proof-carrying IR & dry-run Conductor
         run: |

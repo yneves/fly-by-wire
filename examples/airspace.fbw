@@ -1,0 +1,45 @@
+# Fly-by-Wire v2.0 Multi-Airport Airspace & En-Route Mission Example
+# Demonstrates:
+#   - 3 layered airports (schemas -> payments -> web) linked by explicit versioned airways
+#   - Global topological EDCT slot booking order [schemas -> payments -> web] (T8 deadlock-free)
+#   - Expand-only backward-compatible airways + compensating alternate rollback flight (T7)
+#   - Bounded GO_AROUND protection under adversarial VFR traffic across every airport (T9)
+#   - Kahn topological `schedule auto_waves(mode: topological)`
+airspace acme_commerce {
+  airport schemas  repo "./repos/schemas"  map "repo.map.fbw" envelope "repo.envelope.fbw"
+  airport payments repo "./repos/payments" map "repo.map.fbw" envelope "repo.envelope.fbw"
+    depends [schemas via "pkg:@acme/schemas"]
+  airport web      repo "./repos/web"      map "repo.map.fbw" envelope "repo.envelope.fbw"
+    depends [payments via "openapi:/v2/charge"]
+}
+
+mission checkout_v2 over acme_commerce {
+  budget <= $50.00
+  max_go_arounds <= 2
+  slot_ttl 15m
+
+  leg schemas_expand on schemas {
+    flight      "flights/expand-schema.fbw"
+    airway      expand_only
+    compat_cmd  "node scripts/check-compat.mjs"
+    publish_cmd "node scripts/emit-contract.mjs"
+    artifact    "dist/schema-contract.json"
+    alternate   "flights/revert-schema.fbw"
+    budget      $10.00
+  }
+
+  leg payments_v2 on payments {
+    flight      "flights/payments-v2.fbw"
+    airway      expand_only
+    compat_cmd  "node scripts/check-openapi.mjs"
+    budget      $15.00
+  }
+
+  leg web_checkout on web {
+    flight      "flights/web-checkout.fbw"
+    airway      leaf
+    budget      $10.00
+  }
+
+  schedule auto_waves(mode: topological)
+}

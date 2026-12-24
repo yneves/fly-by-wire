@@ -1,19 +1,25 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { compileAirspaceFile } from './airspace.ts';
+import { exportAirspaceSmtLib2, exportAirspaceTlaPlus, proveAirspace, verifyAirspaceIrHash } from './airspace-prover.ts';
+import { runAirspaceMission } from './airspace-runtime.ts';
 import { unifyEnvelopes } from './checker.ts';
 import { FbwError, formatDiagnostics } from './errors.ts';
 import { exportSmtLib2, exportTlaPlus } from './exporters.ts';
 import { globsMayOverlap, isEmptyOrDotPath, isUnsafeRepoPath, normalizePosix } from './globs.ts';
 import { compileFlightFile, validateCompiledIr, verifyIrHash } from './ir.ts';
 import { loadProgramFile } from './loader.ts';
-import { checkMap, groundMapToRepo } from './map.ts';
+import { checkMap, computeMapSyncReport, groundMapToRepo } from './map.ts';
 import { proveFlight } from './prover.ts';
 import { readFlightLog } from './recorder.ts';
 import { runFlight } from './runtime.ts';
 import { instantiateMaps, sanitizeQualifiedName } from './templates.ts';
+import { ControlTower, startTowerServer } from './tower.ts';
 import { renderTrace } from './trace.ts';
 import type {
   AdapterName,
+  AirspaceIr,
+  AirspaceProof,
   CompiledMap,
   Diagnostic,
   EnvelopeAst,
@@ -21,6 +27,7 @@ import type {
   FlightProof,
   MapGroundingResult,
   SourceLoc,
+  TowerNotamKind,
 } from './types.ts';
 
 interface CliOptions {
@@ -38,6 +45,15 @@ interface CliOptions {
   strictMap: boolean;
   requireProof: boolean;
   json: boolean;
+  tower: boolean;
+  maxGoArounds: number;
+  leaseTtlMs: number | undefined;
+  root: string | null;
+  host: string;
+  port: number;
+  token: string | null;
+  zones: string[];
+  kind: TowerNotamKind;
   prove?: boolean;
   allowRefuted?: boolean;
 }
@@ -82,6 +98,15 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     strictMap: false,
     requireProof: false,
     json: false,
+    tower: false,
+    maxGoArounds: 2,
+    leaseTtlMs: undefined,
+    root: null,
+    host: '127.0.0.1',
+    port: 4720,
+    token: null,
+    zones: [],
+    kind: 'ADVISORY',
   };
 
   const requireValue = (flag: string, idx: number): string => {
@@ -124,7 +149,47 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     else if (a === '--enforce-stale') opts.enforceStale = true;
     else if (a === '--strict-map' || a === '--strict') opts.strictMap = true;
     else if (a === '--require-proof') opts.requireProof = true;
-    else if (a === '--json') opts.json = true;
+    else if (a === '--tower') opts.tower = true;
+    else if (a === '--max-go-arounds') {
+      const n = Number(requireValue(a, i));
+      if (!Number.isInteger(n) || n < 0) throw new FbwError('E_CLI', `--max-go-arounds must be a non-negative integer`);
+      opts.maxGoArounds = n;
+      i += 1;
+    } else if (a === '--lease-ttl') {
+      const n = Number(requireValue(a, i));
+      if (!Number.isFinite(n) || n <= 0) throw new FbwError('E_CLI', `--lease-ttl must be positive milliseconds`);
+      opts.leaseTtlMs = n;
+      i += 1;
+    } else if (a === '--root') {
+      opts.root = requireValue(a, i);
+      i += 1;
+    } else if (a === '--host') {
+      opts.host = requireValue(a, i);
+      i += 1;
+    } else if (a === '--port') {
+      const p = Number(requireValue(a, i));
+      if (!Number.isInteger(p) || p < 0 || p > 65535) throw new FbwError('E_CLI', `--port must be an integer in [0, 65535]`);
+      opts.port = p;
+      i += 1;
+    } else if (a === '--token') {
+      const tok = requireValue(a, i);
+      if (tok.trim().length === 0) throw new FbwError('E_CLI', `--token must be non-empty`);
+      opts.token = tok;
+      i += 1;
+    } else if (a === '--zones') {
+      opts.zones = requireValue(a, i)
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      i += 1;
+    } else if (a === '--kind') {
+      const k = requireValue(a, i);
+      if (k !== 'LANDED' && k !== 'VFR_TRAFFIC' && k !== 'FREEZE' && k !== 'ADVISORY') {
+        throw new FbwError('E_CLI', `Invalid NOTAM --kind "${k}"`);
+      }
+      opts.kind = k;
+      i += 1;
+    } else if (a === '--json') opts.json = true;
     else if (a === '--help' || a === '-h') return { cmd: 'help', positional, opts };
     else if (a.startsWith('-')) throw new FbwError('E_CLI', `Unknown flag "${a}"`);
     else positional.push(a);
@@ -396,16 +461,59 @@ function formatProofReport(proof: FlightProof): string {
   return lines.join('\n');
 }
 
+function formatAirspaceProofReport(proof: AirspaceProof): string {
+  const lines: string[] = [];
+  lines.push(
+    `AIRSPACE PROOF ${proof.status}  mission=${proof.mission}  airspace=${proof.airspace}  ir=${proof.irHash.slice(0, 12)}  proof=${proof.proofHash.slice(0, 12)}`
+  );
+  lines.push(
+    `  slotOrder=[${proof.bounds.slotOrder.join(' -> ')}]  states=${proof.bounds.statesExplored}  maxSteps=${proof.bounds.maxSteps}  maxGoArounds=${proof.bounds.maxGoArounds}  worstCaseCost=$${proof.bounds.worstCaseCostUsd.toFixed(2)}` +
+      (proof.bounds.budgetCapUsd !== null ? ` / $${proof.bounds.budgetCapUsd.toFixed(2)}` : '')
+  );
+  lines.push('-'.repeat(72));
+  for (const t of proof.theorems) {
+    lines.push(`  [${t.status.padEnd(12)}] ${t.id}`);
+    lines.push(`                 ${t.formula}`);
+    lines.push(`                 ${t.evidence}`);
+  }
+  if (proof.shortestWitness && proof.status === 'PROVEN') {
+    lines.push('-'.repeat(72));
+    lines.push('  Shortest witness to LANDED:');
+    for (const step of proof.shortestWitness) lines.push(`    -> ${step}`);
+  }
+  if (proof.counterexamples.length > 0) {
+    lines.push('-'.repeat(72));
+    lines.push('  Counterexamples:');
+    for (const cx of proof.counterexamples) {
+      lines.push(`    ! ${cx.theorem}: ${cx.detail}`);
+      for (const step of cx.trace) lines.push(`        ${step}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function loadAirspaceOrIr(targetPath: string): AirspaceIr {
+  const abs = path.resolve(targetPath);
+  if (abs.endsWith('.json')) {
+    const raw: unknown = JSON.parse(fs.readFileSync(abs, 'utf8'));
+    return verifyAirspaceIrHash(raw);
+  }
+  return compileAirspaceFile(abs);
+}
+
 function printHelp(): void {
-  console.log(`fbw — Fly-by-Wire Progression Language Compiler, Prover & Conductor Runtime
+  console.log(`fbw — Fly-by-Wire v2.0 Progression Language, Air Traffic Control, Formal Prover & Conductor
 
 Usage:
   fbw map-check <map.fbw> [--repo <dir>] [--strict] [--json]
+  fbw map-sync  <map.fbw> [--repo <dir>] [--json]
   fbw prove     <flight.fbw|ir.json> [--map <map.fbw>] [--envelope <env.fbw>] [--repo <dir>] [--strict-map] [--out <proof.json>] [--tla <dir>] [--smt <file.smt2>] [--json]
   fbw check     <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--json]
   fbw compile   <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--out <ir.json>]
-  fbw run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
-  fbw trace     <flight-log.ndjson>`);
+  fbw run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--tower] [--max-go-arounds <n>] [--lease-ttl <ms>] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
+  fbw trace     <flight-log.ndjson>
+  fbw tower     status|notam|release|serve [arg] [--repo <dir>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--kind ADVISORY] [--json]
+  fbw airspace  check|prove|compile|run <airspace.fbw|ir.json> [--root <dir>] [--out <file>] [--tla <dir>] [--smt <file.smt2>] [--adapter shell|dry-run] [--apply] [--no-soak] [--strict-map] [--require-proof] [--log <dir>] [--json]`);
 }
 
 export async function main(argv: readonly string[] = process.argv): Promise<number> {
@@ -416,9 +524,205 @@ export async function main(argv: readonly string[] = process.argv): Promise<numb
     jsonOutput = opts.json;
 
     const firstTarget = positional[0];
-    if (cmd === 'help' || !firstTarget) {
+    if (cmd === 'help' || (!firstTarget && cmd !== 'tower')) {
       printHelp();
       return cmd === 'help' ? 0 : 1;
+    }
+
+    if (cmd === 'tower') {
+      const sub = firstTarget ?? 'status';
+      const tower = new ControlTower(opts.repo);
+      if (sub === 'status') {
+        const state = tower.getStatus();
+        if (opts.json) {
+          console.log(JSON.stringify(state, null, 2));
+        } else {
+          console.log(`TOWER STATUS  repo=${state.repoRoot}  clearances=${state.clearances.length}  notams=${state.notams.length}  seq=${state.seq}`);
+          for (const c of state.clearances) {
+            console.log(`  [CLEARED] ${c.id}  flight=${c.flightId}  zones=[${c.zones.join(', ')}]  expires=${c.expiresAt}`);
+          }
+          for (const n of state.notams.slice(-5)) {
+            console.log(`  [NOTAM ${n.kind}] ${n.id}  zones=[${n.zones.join(', ')}]  ${n.summary}`);
+          }
+        }
+        return 0;
+      }
+      if (sub === 'notam') {
+        const summary = positional.slice(1).join(' ').trim();
+        if (!summary) throw new FbwError('E_CLI', 'fbw tower notam requires a message string');
+        const created = tower.postNotam({
+          kind: opts.kind,
+          flightId: null,
+          headSha: null,
+          zones: opts.zones,
+          summary,
+        });
+        if (opts.json) console.log(JSON.stringify(created, null, 2));
+        else console.log(`NOTAM POSTED  id=${created.id}  kind=${created.kind}  zones=[${created.zones.join(', ')}]`);
+        return 0;
+      }
+      if (sub === 'release') {
+        const targetId = positional[1];
+        if (!targetId) throw new FbwError('E_CLI', 'fbw tower release requires a flightId or clearanceId');
+        const released = tower.releaseClearance(targetId, 'RELEASED', null, []);
+        if (opts.json) console.log(JSON.stringify({ ok: Boolean(released), released }, null, 2));
+        else console.log(released ? `RELEASED  id=${released.id}  flight=${released.flightId}` : `NO ACTIVE CLEARANCE FOR ${targetId}`);
+        return released ? 0 : 1;
+      }
+      if (sub === 'serve') {
+        const token = opts.token ?? process.env['FBW_TOWER_TOKEN'] ?? null;
+        const handle = await startTowerServer(tower, { host: opts.host, port: opts.port, token });
+        console.log(`FBW TOWER LISTENING  url=${handle.url}  repo=${tower.repoRoot}  auth=${token ? 'bearer' : 'none'}`);
+        await new Promise<void>((resolve) => {
+          const shutdown = (): void => {
+            void handle.close().finally(resolve);
+          };
+          process.once('SIGINT', shutdown);
+          process.once('SIGTERM', shutdown);
+        });
+        return 0;
+      }
+      throw new FbwError('E_CLI', `Unknown tower subcommand "${sub}" (expected status, notam, release, serve)`);
+    }
+
+    if (cmd === 'airspace') {
+      const sub = positional[0];
+      const target = positional[1];
+      if (!sub || !target) {
+        printHelp();
+        return 1;
+      }
+      const ir = loadAirspaceOrIr(target);
+      if (sub === 'check') {
+        const proof = opts.requireProof ? proveAirspace(ir) : null;
+        if (proof && proof.status !== 'PROVEN') {
+          throw new FbwError('E_AIRSPACE_PROOF_FAILED', `Airspace mission "${ir.mission.name}" proof ${proof.status}`);
+        }
+        if (opts.json) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: true,
+                airspace: ir.airspace.name,
+                mission: ir.mission.name,
+                irHash: ir.irHash,
+                slotOrder: ir.mission.slotOrder,
+                waves: ir.mission.waves,
+                ...(proof ? { proofStatus: proof.status, proofHash: proof.proofHash } : {}),
+              },
+              null,
+              2
+            )
+          );
+        } else {
+          console.log(
+            `AIRSPACE OK  mission=${ir.mission.name}  airspace=${ir.airspace.name}  airports=${ir.airspace.airports.length}  legs=${ir.mission.legs.length}  waves=${ir.mission.waves.length}  slotOrder=[${ir.mission.slotOrder.join(' -> ')}]  ir=${ir.irHash.slice(0, 12)}` +
+              (proof ? `  proof=${proof.status}:${proof.proofHash.slice(0, 12)}` : '')
+          );
+        }
+        return 0;
+      }
+      if (sub === 'prove') {
+        const proof = proveAirspace(ir);
+        const exported: Record<string, string> = {};
+        if (opts.tlaDir) {
+          const tlaRes = exportAirspaceTlaPlus(ir, proof);
+          const dir = path.resolve(opts.tlaDir);
+          fs.mkdirSync(dir, { recursive: true });
+          const tlaPath = path.join(dir, `${tlaRes.moduleName}.tla`);
+          const cfgPath = path.join(dir, `${tlaRes.moduleName}.cfg`);
+          fs.writeFileSync(tlaPath, tlaRes.tla, 'utf8');
+          fs.writeFileSync(cfgPath, tlaRes.cfg, 'utf8');
+          exported['tla'] = tlaPath;
+          exported['cfg'] = cfgPath;
+        }
+        if (opts.smtOut) {
+          const smt = exportAirspaceSmtLib2(ir, proof);
+          const smtPath = path.resolve(opts.smtOut);
+          fs.mkdirSync(path.dirname(smtPath), { recursive: true });
+          fs.writeFileSync(smtPath, smt, 'utf8');
+          exported['smt'] = smtPath;
+        }
+        if (opts.out) {
+          const outPath = path.resolve(opts.out);
+          fs.mkdirSync(path.dirname(outPath), { recursive: true });
+          fs.writeFileSync(outPath, `${JSON.stringify(proof, null, 2)}\n`, 'utf8');
+          exported['proof'] = outPath;
+        }
+        if (opts.json) {
+          console.log(JSON.stringify({ ...proof, ...(Object.keys(exported).length > 0 ? { exported } : {}) }, null, 2));
+        } else {
+          console.log(formatAirspaceProofReport(proof));
+          for (const [k, v] of Object.entries(exported)) console.log(`Exported ${k}: ${v}`);
+        }
+        return proof.status === 'PROVEN' ? 0 : 1;
+      }
+      if (sub === 'compile') {
+        const proof = opts.requireProof ? proveAirspace(ir) : null;
+        if (proof && proof.status !== 'PROVEN') {
+          throw new FbwError('E_AIRSPACE_PROOF_FAILED', `Airspace mission "${ir.mission.name}" proof ${proof.status}`);
+        }
+        const outIr: AirspaceIr = proof ? { ...ir, proof } : ir;
+        const json = `${JSON.stringify(outIr, null, 2)}\n`;
+        if (opts.out) {
+          const outPath = path.resolve(opts.out);
+          fs.mkdirSync(path.dirname(outPath), { recursive: true });
+          fs.writeFileSync(outPath, json, 'utf8');
+          console.log(`Compiled airspace ${ir.mission.name} -> ${outPath} (ir=${ir.irHash.slice(0, 12)})`);
+        } else {
+          process.stdout.write(json);
+        }
+        return 0;
+      }
+      if (sub === 'run') {
+        const res = await runAirspaceMission(ir, {
+          airspaceRoot: opts.root ?? path.dirname(path.resolve(target)),
+          adapter: opts.adapter,
+          applyToRepo: opts.applyToRepo,
+          noSoak: opts.noSoak,
+          strictMap: opts.strictMap,
+          requireProof: opts.requireProof,
+          logDir: opts.logDir,
+        });
+        if (opts.json) {
+          console.log(JSON.stringify(res, null, 2));
+        } else {
+          console.log(
+            `AIRSPACE ${res.status}  mission=${res.mission}  airspace=${res.airspace}  slotOrder=[${res.slotOrder.join(' -> ')}]`
+          );
+          for (const l of res.legs) {
+            console.log(`  [${l.status.padEnd(11)}] ${l.leg} @ ${l.airport}  goArounds=${l.goArounds}${l.reason ? `  (${l.reason})` : ''}`);
+          }
+          console.log(`Log: ${res.logPath}`);
+        }
+        return res.status === 'LANDED' ? 0 : 1;
+      }
+      throw new FbwError('E_CLI', `Unknown airspace subcommand "${sub}" (expected check, prove, compile, run)`);
+    }
+
+    if (cmd === 'map-sync') {
+      if (!firstTarget) {
+        printHelp();
+        return 1;
+      }
+      const mapCompiled = loadAuthoritativeMap(firstTarget, null, null, opts.repo);
+      const report = computeMapSyncReport(mapCompiled, opts.repo);
+      if (opts.json) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(
+          `MAP SYNC ${report.ok ? 'CLEAN' : 'DRIFT'}  map=${report.map}  matched=${report.matchedFileCount}  unmapped=${report.unmappedCodeFiles.length}  undeclared=${report.undeclaredEdges.length}  unusedDeps=${report.unusedDeclaredEdges.length}  emptyZones=${report.emptyZones.length}`
+        );
+        for (const s of report.suggestions) {
+          console.log(`  [${s.kind}] ${s.detail}`);
+        }
+      }
+      return report.ok ? 0 : 1;
+    }
+
+    if (!firstTarget) {
+      printHelp();
+      return 1;
     }
 
     if (cmd === 'map-check') {
@@ -592,6 +896,9 @@ export async function main(argv: readonly string[] = process.argv): Promise<numb
         noSoak: opts.noSoak,
         applyToRepo: opts.applyToRepo,
         enforceStale: opts.enforceStale,
+        tower: opts.tower ? 'local' : null,
+        maxGoArounds: opts.maxGoArounds,
+        leaseTtlMs: opts.leaseTtlMs,
       });
       if (opts.json) {
         console.log(JSON.stringify(result, null, 2));

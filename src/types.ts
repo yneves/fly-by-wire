@@ -25,6 +25,12 @@ export type DiagnosticCode =
   | 'E_PROOF_STATE_LIMIT'
   | 'E_IMPORT_CYCLE'
   | 'E_TEMPLATE_ERROR'
+  | 'E_TOWER_HOLD'
+  | 'E_TOWER_CONFLICT'
+  | 'E_AIRSPACE_CYCLE'
+  | 'E_AIRWAY_BROKEN'
+  | 'E_AIRSPACE_PROOF_FAILED'
+  | 'E_GO_AROUND_EXHAUSTED'
   | 'E_CLI';
 
 export interface SourceLoc {
@@ -1044,6 +1050,7 @@ export interface WakeReport {
   readonly distilledCount: number;
   readonly distilledPath: string | null;
   readonly failureClasses: FailureClass[];
+  readonly mapSync?: MapSyncReport | null;
 }
 
 export interface FlightEventPayloadMap {
@@ -1156,6 +1163,38 @@ export interface FlightEventPayloadMap {
   };
   readonly RISK_PACKET: RiskPacket;
   readonly WAKE: WakeReport;
+  readonly TOWER_CLEARANCE: {
+    readonly flightId: string;
+    readonly decision: TowerClearanceStatus;
+    readonly zones: string[];
+    readonly upstreamZones: string[];
+    readonly clearanceId: string | null;
+    readonly blockers: string[];
+    readonly reason: string;
+  };
+  readonly TOWER_NOTAM: {
+    readonly notamId: string;
+    readonly kind: TowerNotamKind;
+    readonly headSha: string;
+    readonly zones: string[];
+    readonly summary: string;
+  };
+  readonly GO_AROUND: {
+    readonly attempt: number;
+    readonly maxGoArounds: number;
+    readonly mode: 'disjoint_rebase' | 'causal_reverify';
+    readonly fromSha: string;
+    readonly toSha: string;
+    readonly affectedZones: string[];
+    readonly reVerifiedVotes: string[];
+  };
+  readonly TOWER_RELEASE: {
+    readonly flightId: string;
+    readonly clearanceId: string;
+    readonly outcome: FlightRunStatus;
+    readonly landedSha: string | null;
+    readonly landedZones: string[];
+  };
   readonly MANUAL: {
     readonly reason: string;
   };
@@ -1243,6 +1282,13 @@ export interface RunFlightOptions {
   readonly strictMap?: boolean | undefined;
   readonly requireProof?: boolean | undefined;
   readonly groundMap?: boolean | undefined;
+  readonly tower?: TowerController | 'local' | null | undefined;
+  readonly maxGoArounds?: number | undefined;
+  readonly leaseTtlMs?: number | undefined;
+  readonly waitForClearanceMs?: number | undefined;
+  readonly prebookedClearanceId?: string | null | undefined;
+  readonly retainPrebookedClearance?: boolean | undefined;
+  readonly preLandCmd?: string | null | undefined;
 }
 
 export interface RunFlightBaseResult {
@@ -1253,6 +1299,8 @@ export interface RunFlightBaseResult {
   readonly flutters: number;
   readonly shocks: number;
   readonly clashes: number;
+  readonly goArounds?: number;
+  readonly towerClearanceId?: string | null;
   readonly riskPacket: RiskPacket | null;
   readonly wakeReport: WakeReport | null;
   readonly events: FlightEvent[];
@@ -1261,3 +1309,364 @@ export interface RunFlightBaseResult {
 export type RunFlightResult =
   | (RunFlightBaseResult & { readonly status: 'LANDED' })
   | (RunFlightBaseResult & { readonly status: 'ABORTED' | 'MANUAL_HANDOFF'; readonly reason: string });
+
+// =============================================================================
+// v2.0 Closed-Loop Map Sync, Control Tower & Multi-Airport Airspace Types
+// =============================================================================
+
+export interface UnusedDeclaredEdge {
+  readonly fromZone: string;
+  readonly toZone: string;
+}
+
+export interface MapSyncSuggestion {
+  readonly kind: 'add_depend' | 'remove_unused_depend' | 'map_file' | 'remove_empty_zone';
+  readonly zone: string | null;
+  readonly target: string;
+  readonly detail: string;
+}
+
+export interface MapSyncReport {
+  readonly ok: boolean;
+  readonly map: string;
+  readonly mapHash: string;
+  readonly repoRoot: string;
+  readonly matchedFileCount: number;
+  readonly unmappedCodeFiles: string[];
+  readonly emptyZones: string[];
+  readonly observedEdges: ObservedZoneEdge[];
+  readonly undeclaredEdges: ObservedZoneEdge[];
+  readonly unusedDeclaredEdges: UnusedDeclaredEdge[];
+  readonly suggestions: MapSyncSuggestion[];
+}
+
+export type TowerClearanceStatus = 'CLEARED' | 'HOLD' | 'HOLD_FOR_WAKE';
+export type TowerNotamKind = 'LANDED' | 'VFR_TRAFFIC' | 'FREEZE' | 'ADVISORY';
+export type VfrTrafficStatus = 'CLEAR' | 'REBASE_OK' | 'GO_AROUND';
+
+export interface TowerClearance {
+  readonly id: string;
+  readonly flightId: string;
+  readonly flightName: string;
+  readonly irHash: string;
+  readonly mapHash: string | null;
+  readonly baseSha: string;
+  readonly zones: string[];
+  readonly upstreamZones: string[];
+  readonly acquiredAt: string;
+  readonly expiresAt: string;
+  readonly expiresAtMs: number;
+  readonly missionId: string | null;
+}
+
+export interface TowerNotam {
+  readonly id: string;
+  readonly ts: string;
+  readonly kind: TowerNotamKind;
+  readonly flightId: string | null;
+  readonly headSha: string | null;
+  readonly zones: string[];
+  readonly summary: string;
+}
+
+export interface TowerState {
+  readonly schema: 'fbw-tower/v2';
+  readonly repoRoot: string;
+  readonly updatedAt: string;
+  readonly seq: number;
+  readonly clearances: TowerClearance[];
+  readonly notams: TowerNotam[];
+}
+
+export interface TowerLogEvent {
+  readonly seq: number;
+  readonly ts: string;
+  readonly type: 'CLEARANCE_GRANTED' | 'CLEARANCE_HELD' | 'CLEARANCE_RELEASED' | 'CLEARANCE_EXPIRED' | 'NOTAM' | 'VFR_CHECK';
+  readonly flightId: string | null;
+  readonly data: Record<string, unknown>;
+}
+
+export interface TowerClearanceRequest {
+  readonly flightId: string;
+  readonly flightName: string;
+  readonly irHash: string;
+  readonly mapHash: string | null;
+  readonly baseSha: string;
+  readonly zones: readonly string[];
+  readonly upstreamZones: readonly string[];
+  readonly ttlMs?: number | undefined;
+  readonly missionId?: string | null | undefined;
+  readonly existingClearanceId?: string | null | undefined;
+}
+
+export interface TowerClearanceDecision {
+  readonly decision: TowerClearanceStatus;
+  readonly clearance: TowerClearance | null;
+  readonly blockers: TowerClearance[];
+  readonly reason: string;
+}
+
+export interface VfrTrafficAssessment {
+  readonly status: VfrTrafficStatus;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly changedFiles: string[];
+  readonly changedZones: string[];
+  readonly affectedZones: string[];
+  readonly unchartedFiles: string[];
+  readonly lockTouchedFiles: string[];
+  readonly reason: string;
+}
+
+export interface TowerStore {
+  readonly kind: string;
+  readonly logPath: string;
+  readState(): TowerState;
+  withTransaction<T>(fn: (state: TowerState) => { readonly state: TowerState; readonly result: T }): T;
+  appendLog(event: Omit<TowerLogEvent, 'seq' | 'ts'>): TowerLogEvent;
+  readLog(): TowerLogEvent[];
+}
+
+export interface TowerController {
+  readonly repoRoot: string;
+  readonly store: TowerStore;
+  getStatus(): TowerState;
+  requestClearance(req: TowerClearanceRequest): TowerClearanceDecision;
+  releaseClearance(
+    flightId: string,
+    outcome: FlightRunStatus | 'RELEASED',
+    landedSha?: string | null,
+    landedZones?: readonly string[]
+  ): TowerClearance | null;
+  updateClearanceBase(flightId: string, newBaseSha: string): TowerClearance | null;
+  postNotam(notam: Omit<TowerNotam, 'id' | 'ts'>): TowerNotam;
+  checkTraffic(params: {
+    readonly flightId: string;
+    readonly baseSha: string;
+    readonly zones: readonly string[];
+    readonly upstreamZones: readonly string[];
+    readonly locks: readonly string[];
+    readonly compiledMap: CompiledMap | null;
+    readonly repoRoot: string;
+  }): VfrTrafficAssessment;
+  withRunwayLock<T>(fn: () => Promise<T> | T): Promise<T>;
+}
+
+export interface TowerServerOptions {
+  readonly host?: string | undefined;
+  readonly port?: number | undefined;
+  readonly token?: string | null | undefined;
+}
+
+export interface TowerServerHandle {
+  readonly host: string;
+  readonly port: number;
+  readonly url: string;
+  close(): Promise<void>;
+}
+
+// --- Multi-Airport Airspace Language & En-Route Prover (v2.0) ---
+
+export type AirwayMode = 'expand_only' | 'leaf' | 'breaking_with_alternate';
+
+export interface AirportDependencyAst {
+  readonly airport: string;
+  readonly via: string;
+  readonly loc: SourceLoc;
+}
+
+export interface AirportAst {
+  readonly name: string;
+  readonly repo: string;
+  readonly mapPath: string;
+  readonly envelopePath: string | null;
+  readonly depends: AirportDependencyAst[];
+  readonly loc: SourceLoc;
+}
+
+export interface AirspaceAst {
+  readonly kind: 'airspace';
+  readonly name: string;
+  readonly airports: AirportAst[];
+  readonly loc: SourceLoc;
+}
+
+export interface MissionLegAst {
+  readonly name: string;
+  readonly airport: string;
+  readonly flightPath: string;
+  readonly airway: AirwayMode;
+  readonly compatCmd: string | null;
+  readonly publishCmd: string | null;
+  readonly artifact: string | null;
+  readonly alternatePath: string | null;
+  readonly after: string[];
+  readonly budgetUsd: number;
+  readonly loc: SourceLoc;
+}
+
+export interface MissionExplicitWaveAst {
+  readonly number: number;
+  readonly legs: string[];
+  readonly loc: SourceLoc;
+}
+
+export type MissionScheduleAst =
+  | { readonly kind: 'auto_waves'; readonly mode: 'topological'; readonly loc: SourceLoc }
+  | { readonly kind: 'explicit'; readonly waves: MissionExplicitWaveAst[]; readonly loc: SourceLoc };
+
+export interface MissionAst {
+  readonly kind: 'mission';
+  readonly name: string;
+  readonly airspaceName: string;
+  readonly budgetUsd: number | null;
+  readonly maxGoArounds: number;
+  readonly slotTtlMs: number;
+  readonly legs: MissionLegAst[];
+  readonly schedule: MissionScheduleAst;
+  readonly loc: SourceLoc;
+}
+
+export interface ParsedAirspaceProgram {
+  readonly airspaces: AirspaceAst[];
+  readonly missions: MissionAst[];
+}
+
+export interface CompiledAirport {
+  readonly name: string;
+  readonly repo: string;
+  readonly mapPath: string;
+  readonly envelopePath: string | null;
+  readonly depends: Array<{ readonly airport: string; readonly via: string }>;
+  readonly upstream: string[];
+  readonly downstream: string[];
+}
+
+export interface CompiledMissionLeg {
+  readonly name: string;
+  readonly airport: string;
+  readonly flightPath: string;
+  readonly airway: AirwayMode;
+  readonly compatCmd: string | null;
+  readonly publishCmd: string | null;
+  readonly artifact: string | null;
+  readonly alternatePath: string | null;
+  readonly after: string[];
+  readonly budgetUsd: number;
+  readonly budgetMicro: number;
+  readonly isNonLeaf: boolean;
+}
+
+export interface CompiledMissionWave {
+  readonly number: number;
+  readonly legs: string[];
+}
+
+export interface AirspaceIrCore {
+  readonly schema: 'airspace-ir/v2';
+  readonly airspace: {
+    readonly name: string;
+    readonly airports: CompiledAirport[];
+  };
+  readonly mission: {
+    readonly name: string;
+    readonly budgetUsd: number | null;
+    readonly budgetMicro: number | null;
+    readonly maxGoArounds: number;
+    readonly slotTtlMs: number;
+    readonly slotOrder: string[];
+    readonly legs: CompiledMissionLeg[];
+    readonly waves: CompiledMissionWave[];
+  };
+}
+
+export interface AirspaceIr extends AirspaceIrCore {
+  readonly irHash: string;
+  readonly proof?: AirspaceProof | null;
+}
+
+export type AirspaceTheoremId =
+  | 'T7_BACKWARD_COMPAT_AIRWAY'
+  | 'T8_DEADLOCK_FREE_SLOTS'
+  | 'T9_MIXED_TRAFFIC_CONTAINMENT';
+
+export interface AirspaceTheoremResult {
+  readonly id: AirspaceTheoremId;
+  readonly title: string;
+  readonly formula: string;
+  readonly status: TheoremStatus;
+  readonly evidence: string;
+}
+
+export interface AirspaceCounterexample {
+  readonly theorem: AirspaceTheoremId;
+  readonly trace: string[];
+  readonly detail: string;
+}
+
+export interface AirspaceProofBounds {
+  readonly statesExplored: number;
+  readonly transitionsExplored: number;
+  readonly maxSteps: number;
+  readonly worstCaseCostMicro: number;
+  readonly worstCaseCostUsd: number;
+  readonly budgetCapUsd: number | null;
+  readonly maxGoArounds: number;
+  readonly slotOrder: string[];
+  readonly truncated: boolean;
+}
+
+export interface AirspaceProof {
+  readonly schema: 'airspace-proof/v2';
+  readonly mission: string;
+  readonly airspace: string;
+  readonly irHash: string;
+  readonly status: ProofStatus;
+  readonly theorems: AirspaceTheoremResult[];
+  readonly counterexamples: AirspaceCounterexample[];
+  readonly shortestWitness: string[] | null;
+  readonly bounds: AirspaceProofBounds;
+  readonly proofHash: string;
+}
+
+export interface AirspaceTlaExportResult {
+  readonly moduleName: string;
+  readonly tla: string;
+  readonly cfg: string;
+}
+
+export interface AirspaceLegRunResult {
+  readonly leg: string;
+  readonly airport: string;
+  readonly status: 'LANDED' | 'ABORTED' | 'MANUAL_HANDOFF' | 'ROLLED_BACK' | 'SKIPPED';
+  readonly goArounds: number;
+  readonly compatOk: boolean;
+  readonly publishedArtifact: string | null;
+  readonly alternateStatus: FlightRunStatus | null;
+  readonly reason: string | null;
+}
+
+export type AirspaceRunStatus = 'LANDED' | 'ABORTED' | 'ROLLED_BACK';
+
+export interface AirspaceRunOptions {
+  readonly airspaceRoot?: string | undefined;
+  readonly adapter?: AdapterName | undefined;
+  readonly applyToRepo?: boolean | undefined;
+  readonly noSoak?: boolean | undefined;
+  readonly strictMap?: boolean | undefined;
+  readonly requireProof?: boolean | undefined;
+  readonly logDir?: string | null | undefined;
+  readonly runId?: string | undefined;
+}
+
+export interface AirspaceRunResult {
+  readonly status: AirspaceRunStatus;
+  readonly mission: string;
+  readonly airspace: string;
+  readonly irHash: string;
+  readonly proofHash: string | null;
+  readonly slotOrder: string[];
+  readonly legs: AirspaceLegRunResult[];
+  readonly logPath: string;
+  readonly reason: string | null;
+}

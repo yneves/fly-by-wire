@@ -1,0 +1,1220 @@
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { FbwError } from './errors.ts';
+import { globsMayOverlap, matchGlob, normalizePosix } from './globs.ts';
+import { classifyFilesToZones } from './map.ts';
+import { git } from './sandbox.ts';
+import type {
+  CompiledMap,
+  FlightRunStatus,
+  TowerClearance,
+  TowerClearanceDecision,
+  TowerClearanceRequest,
+  TowerController,
+  TowerLogEvent,
+  TowerNotam,
+  TowerServerHandle,
+  TowerServerOptions,
+  TowerState,
+  TowerStore,
+  VfrTrafficAssessment,
+} from './types.ts';
+
+const DEFAULT_LEASE_TTL_MS = 15 * 60_000;
+const LOCK_STALE_MS = 30_000;
+const DEAD_PID_STALE_MS = 500;
+const LOCK_HEARTBEAT_MS = 5_000;
+const MAX_NOTAMS = 200;
+const MAX_HTTP_BODY_BYTES = 64 * 1024;
+const TOWER_REF = 'refs/fbw/tower';
+const SAFE_ID_RE = /^[A-Za-z0-9_.:/-]+$/;
+const LOOPBACK_HOSTS = new Set<string>(['127.0.0.1', '::1', 'localhost']);
+
+const inProcessRunwayQueues = new Map<string, Promise<void>>();
+
+class PayloadTooLargeError extends Error {
+  readonly statusCode = 413;
+  constructor(limitBytes: number) {
+    super(`Request body exceeded ${limitBytes} bytes`);
+    this.name = 'PayloadTooLargeError';
+  }
+}
+
+function resolveGitCommonDir(repoRoot: string): string {
+  const absRoot = path.resolve(repoRoot);
+  try {
+    const raw = git(['rev-parse', '--git-common-dir'], absRoot);
+    return path.resolve(absRoot, raw);
+  } catch {
+    return path.join(absRoot, '.fbw');
+  }
+}
+
+function emptyTowerState(repoRoot: string): TowerState {
+  return {
+    schema: 'fbw-tower/v2',
+    repoRoot: path.resolve(repoRoot),
+    updatedAt: new Date().toISOString(),
+    seq: 0,
+    clearances: [],
+    notams: [],
+  };
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return code === 'EPERM';
+  }
+}
+
+function readLockPayload(lockPath: string): { readonly pid: number; readonly token: string; readonly ts: number } | null {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    if (
+      isRecord(parsed) &&
+      typeof parsed['pid'] === 'number' &&
+      typeof parsed['token'] === 'string' &&
+      typeof parsed['ts'] === 'number'
+    ) {
+      return { pid: parsed['pid'], token: parsed['token'], ts: parsed['ts'] };
+    }
+  } catch {}
+  return null;
+}
+
+function tryRecoverStaleLock(lockPath: string): boolean {
+  try {
+    const st = fs.statSync(lockPath);
+    const ageMs = Date.now() - st.mtimeMs;
+    const payload = readLockPayload(lockPath);
+    const ownerDead = payload !== null ? !isPidAlive(payload.pid) : false;
+    const stale = (ownerDead && ageMs > DEAD_PID_STALE_MS) || (!ownerDead && ageMs > LOCK_STALE_MS);
+    if (!stale) return false;
+    // Re-check payload token right before unlink so we never stomp a freshly replaced lock
+    const latest = readLockPayload(lockPath);
+    if (payload && latest && latest.token !== payload.token) return false;
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function releaseLockIfOwned(lockPath: string, expectedToken: string): void {
+  try {
+    const payload = readLockPayload(lockPath);
+    if (payload === null || payload.token === expectedToken) {
+      fs.unlinkSync(lockPath);
+    }
+  } catch {}
+}
+
+function sleepSync(ms: number): void {
+  const sab = new SharedArrayBuffer(4);
+  const view = new Int32Array(sab);
+  Atomics.wait(view, 0, 0, Math.max(1, ms));
+}
+
+function acquireExclusiveLock(lockPath: string, timeoutMs = 10_000): () => void {
+  const deadline = Date.now() + timeoutMs;
+  const token = crypto.randomBytes(8).toString('hex');
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        fs.writeSync(fd, JSON.stringify({ pid: process.pid, token, ts: Date.now() }));
+      } finally {
+        fs.closeSync(fd);
+      }
+      return () => releaseLockIfOwned(lockPath, token);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== 'EEXIST') throw err;
+      if (tryRecoverStaleLock(lockPath)) continue;
+      if (Date.now() >= deadline) {
+        throw new FbwError('E_TOWER_CONFLICT', `Timed out acquiring Tower lock at ${lockPath}`);
+      }
+      sleepSync(15);
+    }
+  }
+}
+
+async function acquireExclusiveLockAsync(lockPath: string, timeoutMs = 30_000): Promise<() => void> {
+  const deadline = Date.now() + timeoutMs;
+  const token = crypto.randomBytes(8).toString('hex');
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        fs.writeSync(fd, JSON.stringify({ pid: process.pid, token, ts: Date.now() }));
+      } finally {
+        fs.closeSync(fd);
+      }
+      // Heartbeat keeps lock mtime fresh during long async GO_AROUND vote runs so live holders are never stomped
+      const hb = setInterval(() => {
+        try {
+          const payload = readLockPayload(lockPath);
+          if (payload?.token === token) {
+            const now = new Date();
+            fs.utimesSync(lockPath, now, now);
+          }
+        } catch {}
+      }, LOCK_HEARTBEAT_MS);
+      hb.unref();
+      return () => {
+        clearInterval(hb);
+        releaseLockIfOwned(lockPath, token);
+      };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== 'EEXIST') throw err;
+      if (tryRecoverStaleLock(lockPath)) continue;
+      if (Date.now() >= deadline) {
+        throw new FbwError('E_TOWER_CONFLICT', `Timed out acquiring Tower runway lock at ${lockPath}`);
+      }
+      await new Promise<void>((r) => setTimeout(r, 15));
+    }
+  }
+}
+
+function mirrorTowerStateToGitRef(repoRoot: string, jsonPayload: string): void {
+  try {
+    const absRoot = path.resolve(repoRoot);
+    git(['rev-parse', '--git-dir'], absRoot);
+    const blobSha = execFileSync('git', ['hash-object', '-w', '--stdin'], {
+      cwd: absRoot,
+      input: jsonPayload,
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'ignore'],
+    }).trim();
+    if (/^[0-9a-f]{40,64}$/i.test(blobSha)) {
+      git(['update-ref', TOWER_REF, blobSha], absRoot);
+    }
+  } catch {
+    // Non-git or read-only mirror failure never breaks atomic local store
+  }
+}
+
+/**
+ * Parse `git diff --name-status -z` output, capturing BOTH source and destination
+ * paths for renames (R*) and copies (C*) so moved-out files are never hidden.
+ */
+function parseNameStatusZ(raw: string): string[] {
+  const tokens = raw.split('\0');
+  const files: string[] = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const status = tokens[i];
+    if (!status) {
+      i += 1;
+      continue;
+    }
+    const kind = status[0];
+    if (kind === 'R' || kind === 'C') {
+      const oldPath = tokens[i + 1];
+      const newPath = tokens[i + 2];
+      if (oldPath) files.push(normalizePosix(oldPath));
+      if (newPath) files.push(normalizePosix(newPath));
+      i += 3;
+    } else {
+      const p = tokens[i + 1];
+      if (p) files.push(normalizePosix(p));
+      i += 2;
+    }
+  }
+  return [...new Set(files.filter(Boolean))].sort();
+}
+
+/**
+ * Zero-dependency Git-native atomic TowerStore backed by:
+ *   - `<git-common-dir>/fbw-tower/state.json` (shared across all worktrees of the repo!)
+ *   - `<git-common-dir>/fbw-tower/state.lock` (POSIX O_EXCL atomic lock + PID/token-verified stale recovery)
+ *   - `<git-common-dir>/fbw-tower/tower-log.ndjson` (append-only ATC telemetry log)
+ *   - `refs/fbw/tower` (non-branch Git blob ref mirror for `git show refs/fbw/tower`)
+ */
+export class GitNativeTowerStore implements TowerStore {
+  readonly kind = 'git-native';
+  readonly repoRoot: string;
+  readonly dir: string;
+  readonly statePath: string;
+  readonly lockPath: string;
+  readonly logPath: string;
+
+  constructor(repoRoot: string, customDir?: string) {
+    this.repoRoot = path.resolve(repoRoot);
+    const commonDir = customDir ? path.resolve(customDir) : path.join(resolveGitCommonDir(this.repoRoot), 'fbw-tower');
+    this.dir = commonDir;
+    this.statePath = path.join(commonDir, 'state.json');
+    this.lockPath = path.join(commonDir, 'state.lock');
+    this.logPath = path.join(commonDir, 'tower-log.ndjson');
+  }
+
+  private readStateUnlocked(): TowerState {
+    if (!fs.existsSync(this.statePath)) {
+      return emptyTowerState(this.repoRoot);
+    }
+    const raw = fs.readFileSync(this.statePath, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      !isRecord(parsed) ||
+      parsed['schema'] !== 'fbw-tower/v2' ||
+      !Array.isArray(parsed['clearances']) ||
+      !Array.isArray(parsed['notams'])
+    ) {
+      throw new FbwError('E_TOWER_CONFLICT', `Corrupt Tower state file at ${this.statePath}`);
+    }
+    return parsed as unknown as TowerState;
+  }
+
+  readState(): TowerState {
+    const release = acquireExclusiveLock(this.lockPath);
+    try {
+      return this.readStateUnlocked();
+    } finally {
+      release();
+    }
+  }
+
+  withTransaction<T>(fn: (state: TowerState) => { readonly state: TowerState; readonly result: T }): T {
+    const release = acquireExclusiveLock(this.lockPath);
+    try {
+      const current = this.readStateUnlocked();
+      const { state: next, result } = fn(current);
+      const serialized = `${JSON.stringify(next, null, 2)}\n`;
+      fs.mkdirSync(this.dir, { recursive: true });
+      const tmpPath = `${this.statePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+      fs.writeFileSync(tmpPath, serialized, 'utf8');
+      fs.renameSync(tmpPath, this.statePath);
+      mirrorTowerStateToGitRef(this.repoRoot, serialized);
+      return result;
+    } finally {
+      release();
+    }
+  }
+
+  appendLog(event: Omit<TowerLogEvent, 'seq' | 'ts'>): TowerLogEvent {
+    const release = acquireExclusiveLock(`${this.logPath}.lock`);
+    try {
+      fs.mkdirSync(this.dir, { recursive: true });
+      let seq = 1;
+      if (fs.existsSync(this.logPath)) {
+        const lines = fs.readFileSync(this.logPath, 'utf8').split('\n').filter(Boolean);
+        seq = lines.length + 1;
+      }
+      const entry: TowerLogEvent = {
+        seq,
+        ts: new Date().toISOString(),
+        type: event.type,
+        flightId: event.flightId,
+        data: event.data,
+      };
+      fs.appendFileSync(this.logPath, `${JSON.stringify(entry)}\n`, 'utf8');
+      return entry;
+    } finally {
+      release();
+    }
+  }
+
+  readLog(): TowerLogEvent[] {
+    if (!fs.existsSync(this.logPath)) return [];
+    const lines = fs.readFileSync(this.logPath, 'utf8').split('\n').filter(Boolean);
+    return lines.map((line) => JSON.parse(line) as TowerLogEvent);
+  }
+}
+
+function setsIntersect(a: readonly string[], b: readonly string[]): string[] {
+  const bSet = new Set(b);
+  return a.filter((item) => bSet.has(item));
+}
+
+function zonesOverlap(a: readonly string[], b: readonly string[]): boolean {
+  if (a.includes('__repo_all__') || b.includes('__repo_all__')) return true;
+  if (setsIntersect(a, b).length > 0) return true;
+  const globA = a.filter((z) => z.startsWith('__glob:')).map((z) => z.slice(7));
+  const globB = b.filter((z) => z.startsWith('__glob:')).map((z) => z.slice(7));
+  for (const ga of globA) {
+    for (const gb of globB) {
+      if (globsMayOverlap(ga, gb)) return true;
+    }
+  }
+  return false;
+}
+
+function uniqueSorted(items: readonly string[]): string[] {
+  return [...new Set(items.filter((s) => s.length > 0))].sort();
+}
+
+export function deriveFlightZonesFromMap(
+  lanes: ReadonlyArray<{ readonly owns: readonly string[] }>,
+  compiledMap: CompiledMap | null
+): { readonly zones: string[]; readonly upstreamZones: string[] } {
+  if (!compiledMap) {
+    return { zones: ['__repo_all__'], upstreamZones: [] };
+  }
+  const zones = new Set<string>();
+  for (const lane of lanes) {
+    for (const ownGlob of lane.owns) {
+      const norm = normalizePosix(ownGlob);
+      let matchedAny = false;
+      for (const z of compiledMap.zones) {
+        if (z.globs.some((zg) => globsMayOverlap(norm, normalizePosix(zg)))) {
+          zones.add(z.name);
+          matchedAny = true;
+        }
+      }
+      if (!matchedAny) zones.add(`__glob:${norm}`);
+    }
+  }
+  const upstream = new Set<string>();
+  for (const z of zones) {
+    for (const u of compiledMap.upstream[z] ?? []) {
+      if (!zones.has(u)) upstream.add(u);
+    }
+  }
+  return {
+    zones: [...zones].sort(),
+    upstreamZones: [...upstream].sort(),
+  };
+}
+
+/**
+ * Deterministic Air Traffic Control Tower for a repository.
+ * Enforces spatial + causal zone separation (CLEARED / HOLD / HOLD_FOR_WAKE),
+ * TTL lease expiration, live VFR traffic classification (CLEAR / REBASE_OK / GO_AROUND),
+ * NOTAM broadcast, and non-blocking serialized runway touchdown locking.
+ */
+export class ControlTower implements TowerController {
+  readonly repoRoot: string;
+  readonly store: TowerStore;
+  private readonly runwayLockPath: string;
+
+  constructor(repoRoot: string, store?: TowerStore) {
+    this.repoRoot = path.resolve(repoRoot);
+    this.store = store ?? new GitNativeTowerStore(this.repoRoot);
+    const commonDir = resolveGitCommonDir(this.repoRoot);
+    this.runwayLockPath = path.join(commonDir, 'fbw-tower', 'runway.lock');
+  }
+
+  private pruneExpired(state: TowerState, nowMs: number): { readonly active: TowerClearance[]; readonly expired: TowerClearance[] } {
+    const active: TowerClearance[] = [];
+    const expired: TowerClearance[] = [];
+    for (const c of state.clearances) {
+      if (c.expiresAtMs <= nowMs) expired.push(c);
+      else active.push(c);
+    }
+    return { active, expired };
+  }
+
+  getStatus(): TowerState {
+    const nowMs = Date.now();
+    return this.store.withTransaction((state) => {
+      const { active, expired } = this.pruneExpired(state, nowMs);
+      if (expired.length === 0) return { state, result: state };
+      const next: TowerState = {
+        ...state,
+        updatedAt: new Date(nowMs).toISOString(),
+        seq: state.seq + 1,
+        clearances: active,
+      };
+      return { state: next, result: next };
+    });
+  }
+
+  requestClearance(req: TowerClearanceRequest): TowerClearanceDecision {
+    if (!req.flightId || !SAFE_ID_RE.test(req.flightId)) {
+      throw new FbwError('E_TOWER_CONFLICT', `Invalid Tower flightId "${String(req.flightId)}"`);
+    }
+    const normalizedZones = uniqueSorted(req.zones.map((z) => z.trim()));
+    const zones = normalizedZones.length > 0 ? normalizedZones : ['__repo_all__'];
+    const upstreamZones = uniqueSorted(req.upstreamZones.map((z) => z.trim()));
+    const ttlMs = Math.max(1_000, Math.min(req.ttlMs ?? DEFAULT_LEASE_TTL_MS, 24 * 3_600_000));
+    const nowMs = Date.now();
+
+    const { decision, expired } = this.store.withTransaction<{
+      readonly decision: TowerClearanceDecision;
+      readonly expired: TowerClearance[];
+    }>((state) => {
+      const { active, expired: pruned } = this.pruneExpired(state, nowMs);
+
+      // Re-entry / prebooked EDCT slot validation (strictly verify flightId ownership!)
+      if (req.existingClearanceId) {
+        const existing = active.find((c) => c.id === req.existingClearanceId);
+        if (!existing) {
+          return {
+            state: pruned.length > 0 ? { ...state, updatedAt: new Date(nowMs).toISOString(), seq: state.seq + 1, clearances: active } : state,
+            result: {
+              expired: pruned,
+              decision: {
+                decision: 'HOLD' as const,
+                clearance: null,
+                blockers: [],
+                reason: `Prebooked clearance "${req.existingClearanceId}" was not found or expired`,
+              },
+            },
+          };
+        }
+        const ownerMismatch =
+          existing.flightId !== req.flightId ||
+          (req.missionId !== undefined && req.missionId !== null && existing.missionId !== req.missionId);
+        if (ownerMismatch) {
+          return {
+            state: pruned.length > 0 ? { ...state, updatedAt: new Date(nowMs).toISOString(), seq: state.seq + 1, clearances: active } : state,
+            result: {
+              expired: pruned,
+              decision: {
+                decision: 'HOLD' as const,
+                clearance: null,
+                blockers: [existing],
+                reason: `Prebooked clearance "${req.existingClearanceId}" belongs to flight "${existing.flightId}", not "${req.flightId}"`,
+              },
+            },
+          };
+        }
+        const missing = zones.filter((z) => !existing.zones.includes(z) && !existing.zones.includes('__repo_all__'));
+        if (missing.length > 0) {
+          return {
+            state: pruned.length > 0 ? { ...state, updatedAt: new Date(nowMs).toISOString(), seq: state.seq + 1, clearances: active } : state,
+            result: {
+              expired: pruned,
+              decision: {
+                decision: 'HOLD' as const,
+                clearance: null,
+                blockers: [existing],
+                reason: `Prebooked clearance "${req.existingClearanceId}" does not cover requested zone(s): [${missing.join(', ')}]`,
+              },
+            },
+          };
+        }
+        const refreshed: TowerClearance = {
+          ...existing,
+          flightName: req.flightName,
+          irHash: req.irHash,
+          baseSha: req.baseSha,
+          expiresAtMs: nowMs + ttlMs,
+          expiresAt: new Date(nowMs + ttlMs).toISOString(),
+        };
+        const nextClearances = active.map((c) => (c.id === existing.id ? refreshed : c));
+        const nextState: TowerState = {
+          ...state,
+          updatedAt: new Date(nowMs).toISOString(),
+          seq: state.seq + 1,
+          clearances: nextClearances,
+        };
+        return {
+          state: nextState,
+          result: {
+            expired: pruned,
+            decision: {
+              decision: 'CLEARED' as const,
+              clearance: refreshed,
+              blockers: [],
+              reason: `Prebooked EDCT clearance ${refreshed.id} confirmed for zones [${zones.join(', ')}]`,
+            },
+          },
+        };
+      }
+
+      // Check separation against every active flight (excluding same flightId re-request)
+      const others = active.filter((c) => c.flightId !== req.flightId);
+      const overlapBlockers: TowerClearance[] = [];
+      const wakeBlockers: TowerClearance[] = [];
+
+      for (const other of others) {
+        const directOverlap = zonesOverlap(zones, other.zones);
+        if (directOverlap) {
+          overlapBlockers.push(other);
+          continue;
+        }
+        const upstreamWake = setsIntersect(upstreamZones, other.zones).length > 0;
+        const downstreamWake = setsIntersect(zones, other.upstreamZones).length > 0;
+        if (upstreamWake || downstreamWake) {
+          wakeBlockers.push(other);
+        }
+      }
+
+      if (overlapBlockers.length > 0) {
+        const nextState: TowerState =
+          pruned.length > 0
+            ? { ...state, updatedAt: new Date(nowMs).toISOString(), seq: state.seq + 1, clearances: active }
+            : state;
+        const names = overlapBlockers.map((b) => `${b.flightId}(${b.zones.join(',')})`).join('; ');
+        return {
+          state: nextState,
+          result: {
+            expired: pruned,
+            decision: {
+              decision: 'HOLD' as const,
+              clearance: null,
+              blockers: overlapBlockers,
+              reason: `Direct zone overlap with active clearance(s): ${names}`,
+            },
+          },
+        };
+      }
+
+      if (wakeBlockers.length > 0) {
+        const nextState: TowerState =
+          pruned.length > 0
+            ? { ...state, updatedAt: new Date(nowMs).toISOString(), seq: state.seq + 1, clearances: active }
+            : state;
+        const names = wakeBlockers.map((b) => `${b.flightId}(${b.zones.join(',')})`).join('; ');
+        return {
+          state: nextState,
+          result: {
+            expired: pruned,
+            decision: {
+              decision: 'HOLD_FOR_WAKE' as const,
+              clearance: null,
+              blockers: wakeBlockers,
+              reason: `Causal wake dependency with active clearance(s): ${names}`,
+            },
+          },
+        };
+      }
+
+      const id = `clr-${crypto.randomBytes(6).toString('hex')}`;
+      const clearance: TowerClearance = {
+        id,
+        flightId: req.flightId,
+        flightName: req.flightName,
+        irHash: req.irHash,
+        mapHash: req.mapHash,
+        baseSha: req.baseSha,
+        zones,
+        upstreamZones,
+        acquiredAt: new Date(nowMs).toISOString(),
+        expiresAt: new Date(nowMs + ttlMs).toISOString(),
+        expiresAtMs: nowMs + ttlMs,
+        missionId: req.missionId ?? null,
+      };
+      const nextState: TowerState = {
+        ...state,
+        updatedAt: new Date(nowMs).toISOString(),
+        seq: state.seq + 1,
+        clearances: [...others, clearance],
+      };
+      return {
+        state: nextState,
+        result: {
+          expired: pruned,
+          decision: {
+            decision: 'CLEARED' as const,
+            clearance,
+            blockers: [],
+            reason: `Cleared for zones [${zones.join(', ')}] (TTL ${Math.round(ttlMs / 1000)}s)`,
+          },
+        },
+      };
+    });
+
+    for (const ex of expired) {
+      this.store.appendLog({
+        type: 'CLEARANCE_EXPIRED',
+        flightId: ex.flightId,
+        data: { clearanceId: ex.id, zones: ex.zones, expiresAt: ex.expiresAt },
+      });
+    }
+    this.store.appendLog({
+      type: decision.decision === 'CLEARED' ? 'CLEARANCE_GRANTED' : 'CLEARANCE_HELD',
+      flightId: req.flightId,
+      data: {
+        decision: decision.decision,
+        clearanceId: decision.clearance?.id ?? null,
+        zones,
+        upstreamZones,
+        blockers: decision.blockers.map((b) => b.flightId),
+        reason: decision.reason,
+      },
+    });
+    return decision;
+  }
+
+  updateClearanceBase(flightId: string, newBaseSha: string): TowerClearance | null {
+    const nowMs = Date.now();
+    return this.store.withTransaction((state) => {
+      let updated: TowerClearance | null = null;
+      const nextClearances = state.clearances.map((c) => {
+        if (c.flightId !== flightId) return c;
+        updated = { ...c, baseSha: newBaseSha };
+        return updated;
+      });
+      if (!updated) return { state, result: null };
+      const nextState: TowerState = {
+        ...state,
+        updatedAt: new Date(nowMs).toISOString(),
+        seq: state.seq + 1,
+        clearances: nextClearances,
+      };
+      return { state: nextState, result: updated };
+    });
+  }
+
+  releaseClearance(
+    flightId: string,
+    outcome: FlightRunStatus | 'RELEASED',
+    landedSha: string | null = null,
+    landedZones: readonly string[] = []
+  ): TowerClearance | null {
+    const nowMs = Date.now();
+    const { released, notam } = this.store.withTransaction((state) => {
+      const found = state.clearances.find((c) => c.flightId === flightId || c.id === flightId) ?? null;
+      const remaining = found ? state.clearances.filter((c) => c.id !== found.id) : state.clearances;
+      let createdNotam: TowerNotam | null = null;
+      const nextNotams = [...state.notams];
+      if (outcome === 'LANDED' && landedSha) {
+        const zones = uniqueSorted(landedZones.length > 0 ? landedZones : (found?.zones ?? []));
+        createdNotam = {
+          id: `ntm-${crypto.randomBytes(5).toString('hex')}`,
+          ts: new Date(nowMs).toISOString(),
+          kind: 'LANDED',
+          flightId: found?.flightId ?? flightId,
+          headSha: landedSha,
+          zones,
+          summary: `Flight ${found?.flightName ?? flightId} landed ${landedSha.slice(0, 8)} touching zones [${zones.join(', ')}]`,
+        };
+        nextNotams.push(createdNotam);
+        while (nextNotams.length > MAX_NOTAMS) nextNotams.shift();
+      }
+      if (!found && !createdNotam) return { state, result: { released: null, notam: null } };
+      const nextState: TowerState = {
+        ...state,
+        updatedAt: new Date(nowMs).toISOString(),
+        seq: state.seq + 1,
+        clearances: remaining,
+        notams: nextNotams,
+      };
+      return { state: nextState, result: { released: found, notam: createdNotam } };
+    });
+
+    if (released) {
+      this.store.appendLog({
+        type: 'CLEARANCE_RELEASED',
+        flightId: released.flightId,
+        data: { clearanceId: released.id, outcome, landedSha, landedZones: [...landedZones] },
+      });
+    }
+    if (notam) {
+      this.store.appendLog({
+        type: 'NOTAM',
+        flightId: notam.flightId,
+        data: { notamId: notam.id, kind: notam.kind, headSha: notam.headSha, zones: notam.zones, summary: notam.summary },
+      });
+    }
+    return released;
+  }
+
+  postNotam(notam: Omit<TowerNotam, 'id' | 'ts'>): TowerNotam {
+    const nowMs = Date.now();
+    const created: TowerNotam = {
+      id: `ntm-${crypto.randomBytes(5).toString('hex')}`,
+      ts: new Date(nowMs).toISOString(),
+      kind: notam.kind,
+      flightId: notam.flightId,
+      headSha: notam.headSha,
+      zones: uniqueSorted(notam.zones),
+      summary: notam.summary,
+    };
+    this.store.withTransaction((state) => {
+      const nextNotams = [...state.notams, created];
+      while (nextNotams.length > MAX_NOTAMS) nextNotams.shift();
+      return {
+        state: {
+          ...state,
+          updatedAt: new Date(nowMs).toISOString(),
+          seq: state.seq + 1,
+          notams: nextNotams,
+        },
+        result: created,
+      };
+    });
+    this.store.appendLog({
+      type: 'NOTAM',
+      flightId: created.flightId,
+      data: { notamId: created.id, kind: created.kind, headSha: created.headSha, zones: created.zones, summary: created.summary },
+    });
+    return created;
+  }
+
+  checkTraffic(params: {
+    readonly flightId: string;
+    readonly baseSha: string;
+    readonly zones: readonly string[];
+    readonly upstreamZones: readonly string[];
+    readonly locks: readonly string[];
+    readonly compiledMap: CompiledMap | null;
+    readonly repoRoot: string;
+  }): VfrTrafficAssessment {
+    const absRepo = path.resolve(params.repoRoot);
+    const headSha = git(['rev-parse', 'HEAD'], absRepo);
+    if (headSha === params.baseSha) {
+      return {
+        status: 'CLEAR',
+        baseSha: params.baseSha,
+        headSha,
+        changedFiles: [],
+        changedZones: [],
+        affectedZones: [],
+        unchartedFiles: [],
+        lockTouchedFiles: [],
+        reason: 'HEAD unchanged since takeoff; runway clear',
+      };
+    }
+
+    // Verify true linear ancestry (catches force-push / rewound / amended HEADs!)
+    let isAncestor = false;
+    try {
+      git(['merge-base', '--is-ancestor', params.baseSha, headSha], absRepo);
+      isAncestor = true;
+    } catch {
+      isAncestor = false;
+    }
+
+    if (!isAncestor) {
+      const reason = `HEAD ${headSha.slice(0, 8)} is not a descendant of takeoff base ${params.baseSha.slice(0, 8)} (history rewritten)`;
+      this.postNotam({
+        kind: 'VFR_TRAFFIC',
+        flightId: params.flightId,
+        headSha,
+        zones: ['__history_rewritten__'],
+        summary: reason,
+      });
+      const assessment: VfrTrafficAssessment = {
+        status: 'GO_AROUND',
+        baseSha: params.baseSha,
+        headSha,
+        changedFiles: [],
+        changedZones: ['__history_rewritten__'],
+        affectedZones: [...params.zones],
+        unchartedFiles: [],
+        lockTouchedFiles: [],
+        reason,
+      };
+      this.store.appendLog({ type: 'VFR_CHECK', flightId: params.flightId, data: { ...assessment } });
+      return assessment;
+    }
+
+    // Use --name-status -z so renames/copies include BOTH source and destination files!
+    let changedFiles: string[] = [];
+    try {
+      const raw = git(['diff', '--name-status', '-z', `${params.baseSha}..${headSha}`], absRepo, { trim: false });
+      changedFiles = parseNameStatusZ(raw);
+    } catch {
+      const reason = `Failed to diff ${params.baseSha.slice(0, 8)}..${headSha.slice(0, 8)}; forcing GO_AROUND`;
+      const assessment: VfrTrafficAssessment = {
+        status: 'GO_AROUND',
+        baseSha: params.baseSha,
+        headSha,
+        changedFiles: [],
+        changedZones: ['__diff_error__'],
+        affectedZones: [...params.zones],
+        unchartedFiles: [],
+        lockTouchedFiles: [],
+        reason,
+      };
+      this.store.appendLog({ type: 'VFR_CHECK', flightId: params.flightId, data: { ...assessment } });
+      return assessment;
+    }
+
+    const lockTouchedFiles = changedFiles.filter((fp) => params.locks.some((lg) => matchGlob(lg, fp)));
+
+    if (!params.compiledMap) {
+      const assessment: VfrTrafficAssessment = {
+        status: 'GO_AROUND',
+        baseSha: params.baseSha,
+        headSha,
+        changedFiles,
+        changedZones: ['__unmapped__'],
+        affectedZones: [...params.zones],
+        unchartedFiles: changedFiles,
+        lockTouchedFiles,
+        reason: `HEAD moved (${params.baseSha.slice(0, 8)} -> ${headSha.slice(0, 8)}) with no airspace map to prove disjointness`,
+      };
+      this.store.appendLog({ type: 'VFR_CHECK', flightId: params.flightId, data: { ...assessment } });
+      return assessment;
+    }
+
+    const classified = classifyFilesToZones(params.compiledMap, changedFiles);
+    // Sensitive zones include flight's own zones, transitive UPSTREAM dependencies, AND transitive DOWNSTREAM dependents!
+    const sensitiveZones = new Set<string>([...params.zones, ...params.upstreamZones]);
+    for (const z of params.zones) {
+      for (const dz of params.compiledMap.downstream[z] ?? []) {
+        sensitiveZones.add(dz);
+      }
+    }
+    const affectedZones = classified.zones.filter((z) => sensitiveZones.has(z));
+    const causalOrUnsafe =
+      affectedZones.length > 0 ||
+      classified.uncharted.length > 0 ||
+      lockTouchedFiles.length > 0 ||
+      params.zones.includes('__repo_all__');
+
+    const status = causalOrUnsafe ? 'GO_AROUND' : 'REBASE_OK';
+    const reason = causalOrUnsafe
+      ? `VFR/concurrent traffic (${params.baseSha.slice(0, 8)} -> ${headSha.slice(0, 8)}) touched sensitive zone(s) [${affectedZones.join(', ')}]${
+          classified.uncharted.length > 0 ? ` / uncharted [${classified.uncharted.join(', ')}]` : ''
+        }${lockTouchedFiles.length > 0 ? ` / locks [${lockTouchedFiles.join(', ')}]` : ''}; beacons invalidated -> GO_AROUND`
+      : `VFR/concurrent traffic (${params.baseSha.slice(0, 8)} -> ${headSha.slice(0, 8)}) touched strictly disjoint zone(s) [${classified.zones.join(', ')}]; safe to rebase`;
+
+    if (causalOrUnsafe) {
+      this.postNotam({
+        kind: 'VFR_TRAFFIC',
+        flightId: params.flightId,
+        headSha,
+        zones: classified.zones,
+        summary: reason,
+      });
+    }
+
+    const assessment: VfrTrafficAssessment = {
+      status,
+      baseSha: params.baseSha,
+      headSha,
+      changedFiles,
+      changedZones: classified.zones,
+      affectedZones,
+      unchartedFiles: classified.uncharted,
+      lockTouchedFiles,
+      reason,
+    };
+    this.store.appendLog({ type: 'VFR_CHECK', flightId: params.flightId, data: { ...assessment } });
+    return assessment;
+  }
+
+  async withRunwayLock<T>(fn: () => Promise<T> | T): Promise<T> {
+    const key = path.resolve(this.runwayLockPath);
+    const prev = inProcessRunwayQueues.get(key) ?? Promise.resolve();
+    let releaseQueue: () => void = () => {};
+    const gate = new Promise<void>((r) => {
+      releaseQueue = r;
+    });
+    const nextChain = prev.then(() => gate);
+    inProcessRunwayQueues.set(key, nextChain);
+
+    await prev;
+    let releaseFs: (() => void) | null = null;
+    try {
+      releaseFs = await acquireExclusiveLockAsync(key, 30_000);
+      return await fn();
+    } finally {
+      if (releaseFs) releaseFs();
+      releaseQueue();
+      if (inProcessRunwayQueues.get(key) === nextChain) {
+        inProcessRunwayQueues.delete(key);
+      }
+    }
+  }
+}
+
+function timingSafeBearerMatch(expected: string, headerVal: string | undefined): boolean {
+  if (!headerVal || !headerVal.startsWith('Bearer ')) return false;
+  const provided = headerVal.slice('Bearer '.length);
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(provided, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function formatHostForUrl(host: string): string {
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+}
+
+function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let tooLarge = false;
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > MAX_HTTP_BODY_BYTES) {
+        tooLarge = true;
+        chunks.length = 0;
+        return;
+      }
+      if (!tooLarge) chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (tooLarge) {
+        reject(new PayloadTooLargeError(MAX_HTTP_BODY_BYTES));
+        return;
+      }
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error('Invalid JSON payload'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res: http.ServerResponse, status: number, payload: unknown, closeConn = false): void {
+  const body = `${JSON.stringify(payload)}\n`;
+  const headers: Record<string, string | number> = {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+  };
+  if (closeConn) headers['connection'] = 'close';
+  res.writeHead(status, headers);
+  res.end(body);
+}
+
+/**
+ * Optional zero-dependency loopback HTTP server for `fbw tower serve`.
+ * Binds strictly to 127.0.0.1 by default, supports IPv6 `::1`, enforces non-empty
+ * timing-safe Bearer token auth (mandatory for non-loopback binds), returns clean
+ * HTTP 413 on bodies exceeding 64 KB, and exposes only typed Tower transitions.
+ */
+export async function startTowerServer(
+  tower: ControlTower,
+  opts: TowerServerOptions = {}
+): Promise<TowerServerHandle> {
+  const host = opts.host ?? '127.0.0.1';
+  const port = opts.port ?? 0;
+  const rawToken = opts.token;
+  if (rawToken !== undefined && rawToken !== null && rawToken.trim().length === 0) {
+    throw new FbwError('E_CLI', 'Tower server Bearer token must be non-empty when provided');
+  }
+  const token = rawToken ?? null;
+  if (!LOOPBACK_HOSTS.has(host) && !token) {
+    throw new FbwError('E_CLI', `Non-loopback Tower server host "${host}" requires a non-empty Bearer token`);
+  }
+  const urlHost = formatHostForUrl(host);
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      if (token !== null && !timingSafeBearerMatch(token, req.headers.authorization)) {
+        sendJson(res, 401, { ok: false, error: 'Unauthorized: missing or invalid Bearer token' });
+        return;
+      }
+      const url = new URL(req.url ?? '/', `http://${urlHost}`);
+      const method = req.method ?? 'GET';
+
+      if (method === 'GET' && url.pathname === '/status') {
+        sendJson(res, 200, { ok: true, state: tower.getStatus() });
+        return;
+      }
+      if (method === 'GET' && url.pathname === '/log') {
+        sendJson(res, 200, { ok: true, events: tower.store.readLog() });
+        return;
+      }
+      if (method === 'POST' && url.pathname === '/clearance') {
+        const body = await readJsonBody(req);
+        if (
+          !isRecord(body) ||
+          typeof body['flightId'] !== 'string' ||
+          typeof body['flightName'] !== 'string' ||
+          typeof body['irHash'] !== 'string' ||
+          typeof body['baseSha'] !== 'string' ||
+          !Array.isArray(body['zones']) ||
+          !body['zones'].every((z): z is string => typeof z === 'string')
+        ) {
+          sendJson(res, 400, { ok: false, error: 'Invalid clearance request payload' });
+          return;
+        }
+        const upRaw = body['upstreamZones'];
+        if (
+          upRaw !== undefined &&
+          upRaw !== null &&
+          (!Array.isArray(upRaw) || !upRaw.every((z): z is string => typeof z === 'string'))
+        ) {
+          sendJson(res, 400, { ok: false, error: 'Invalid upstreamZones: expected string array' });
+          return;
+        }
+        const upstreamZones: string[] = Array.isArray(upRaw) ? upRaw : [];
+        const exRaw = body['existingClearanceId'];
+        if (exRaw !== undefined && exRaw !== null && typeof exRaw !== 'string') {
+          sendJson(res, 400, { ok: false, error: 'Invalid existingClearanceId: expected string' });
+          return;
+        }
+        const missionRaw = body['missionId'];
+        if (missionRaw !== undefined && missionRaw !== null && typeof missionRaw !== 'string') {
+          sendJson(res, 400, { ok: false, error: 'Invalid missionId: expected string' });
+          return;
+        }
+        const mapHashRaw = body['mapHash'];
+        if (mapHashRaw !== undefined && mapHashRaw !== null && typeof mapHashRaw !== 'string') {
+          sendJson(res, 400, { ok: false, error: 'Invalid mapHash: expected string' });
+          return;
+        }
+        const ttlRaw = body['ttlMs'];
+        if (ttlRaw !== undefined && ttlRaw !== null && (typeof ttlRaw !== 'number' || !Number.isFinite(ttlRaw) || ttlRaw <= 0)) {
+          sendJson(res, 400, { ok: false, error: 'Invalid ttlMs: expected finite positive number' });
+          return;
+        }
+        const decision = tower.requestClearance({
+          flightId: body['flightId'],
+          flightName: body['flightName'],
+          irHash: body['irHash'],
+          mapHash: typeof mapHashRaw === 'string' ? mapHashRaw : null,
+          baseSha: body['baseSha'],
+          zones: body['zones'],
+          upstreamZones,
+          ttlMs: typeof ttlRaw === 'number' ? ttlRaw : undefined,
+          missionId: typeof missionRaw === 'string' ? missionRaw : null,
+          existingClearanceId: typeof exRaw === 'string' ? exRaw : null,
+        });
+        sendJson(res, decision.decision === 'CLEARED' ? 200 : 409, { ok: decision.decision === 'CLEARED', ...decision });
+        return;
+      }
+      if (method === 'POST' && url.pathname === '/release') {
+        const body = await readJsonBody(req);
+        if (!isRecord(body) || typeof body['flightId'] !== 'string') {
+          sendJson(res, 400, { ok: false, error: 'Missing flightId' });
+          return;
+        }
+        const lzRaw = body['landedZones'];
+        if (
+          lzRaw !== undefined &&
+          lzRaw !== null &&
+          (!Array.isArray(lzRaw) || !lzRaw.every((z): z is string => typeof z === 'string'))
+        ) {
+          sendJson(res, 400, { ok: false, error: 'Invalid landedZones: expected string array' });
+          return;
+        }
+        const shaRaw = body['landedSha'];
+        if (shaRaw !== undefined && shaRaw !== null && typeof shaRaw !== 'string') {
+          sendJson(res, 400, { ok: false, error: 'Invalid landedSha: expected string' });
+          return;
+        }
+        const outcomeRaw = body['outcome'];
+        const outcome: FlightRunStatus | 'RELEASED' =
+          outcomeRaw === 'LANDED' || outcomeRaw === 'ABORTED' || outcomeRaw === 'MANUAL_HANDOFF' ? outcomeRaw : 'RELEASED';
+        const landedZones: string[] = Array.isArray(lzRaw) ? lzRaw : [];
+        const released = tower.releaseClearance(
+          body['flightId'],
+          outcome,
+          typeof shaRaw === 'string' ? shaRaw : null,
+          landedZones
+        );
+        sendJson(res, 200, { ok: true, released });
+        return;
+      }
+      if (method === 'POST' && url.pathname === '/notam') {
+        const body = await readJsonBody(req);
+        if (!isRecord(body) || typeof body['summary'] !== 'string') {
+          sendJson(res, 400, { ok: false, error: 'Missing summary' });
+          return;
+        }
+        const zRaw = body['zones'];
+        if (zRaw !== undefined && zRaw !== null && (!Array.isArray(zRaw) || !zRaw.every((z): z is string => typeof z === 'string'))) {
+          sendJson(res, 400, { ok: false, error: 'Invalid zones: expected string array' });
+          return;
+        }
+        const kindRaw = body['kind'];
+        const kind =
+          kindRaw === 'LANDED' || kindRaw === 'VFR_TRAFFIC' || kindRaw === 'FREEZE' || kindRaw === 'ADVISORY'
+            ? kindRaw
+            : 'ADVISORY';
+        const zones: string[] = Array.isArray(zRaw) ? zRaw : [];
+        const created = tower.postNotam({
+          kind,
+          flightId: typeof body['flightId'] === 'string' ? body['flightId'] : null,
+          headSha: typeof body['headSha'] === 'string' ? body['headSha'] : null,
+          zones,
+          summary: body['summary'],
+        });
+        sendJson(res, 201, { ok: true, notam: created });
+        return;
+      }
+      sendJson(res, 404, { ok: false, error: `Unknown endpoint ${method} ${url.pathname}` });
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        sendJson(res, 413, { ok: false, error: err.message }, true);
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      sendJson(res, 400, { ok: false, error: msg });
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  const actualPort = typeof addr === 'object' && addr !== null ? addr.port : port;
+  return {
+    host,
+    port: actualPort,
+    url: `http://${urlHost}:${actualPort}`,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      }),
+  };
+}
+
+/**
+ * Typed HTTP client talking to a live `fbw tower serve` endpoint.
+ */
+export class HttpTowerClient {
+  readonly baseUrl: string;
+  private readonly token: string | null;
+
+  constructor(baseUrl: string, token: string | null = null) {
+    this.baseUrl = baseUrl.replace(/\/+$/, '');
+    this.token = token;
+  }
+
+  private async requestJson<T>(method: 'GET' | 'POST', pathname: string, body?: unknown): Promise<T> {
+    const headers: Record<string, string> = {};
+    if (this.token) headers['authorization'] = `Bearer ${this.token}`;
+    let payload: string | undefined;
+    if (body !== undefined) {
+      headers['content-type'] = 'application/json';
+      payload = JSON.stringify(body);
+    }
+    const res = await fetch(`${this.baseUrl}${pathname}`, {
+      method,
+      headers,
+      ...(payload !== undefined ? { body: payload } : {}),
+    });
+    const text = await res.text();
+    const parsed = JSON.parse(text) as T;
+    return parsed;
+  }
+
+  async getStatus(): Promise<{ readonly ok: boolean; readonly state: TowerState }> {
+    return await this.requestJson('GET', '/status');
+  }
+
+  async requestClearance(req: TowerClearanceRequest): Promise<TowerClearanceDecision & { readonly ok: boolean }> {
+    return await this.requestJson('POST', '/clearance', req);
+  }
+
+  async releaseClearance(
+    flightId: string,
+    outcome: FlightRunStatus | 'RELEASED',
+    landedSha: string | null = null,
+    landedZones: readonly string[] = []
+  ): Promise<{ readonly ok: boolean; readonly released: TowerClearance | null }> {
+    return await this.requestJson('POST', '/release', { flightId, outcome, landedSha, landedZones });
+  }
+
+  async postNotam(notam: Omit<TowerNotam, 'id' | 'ts'>): Promise<{ readonly ok: boolean; readonly notam: TowerNotam }> {
+    return await this.requestJson('POST', '/notam', notam);
+  }
+}

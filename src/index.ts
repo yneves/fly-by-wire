@@ -1,3 +1,18 @@
+export {
+  compileAirspaceFile,
+  compileAirspaceMission,
+  computePreProofAirspaceIrHash,
+  parseAirspaceSource,
+} from './airspace.ts';
+export {
+  exportAirspaceSmtLib2,
+  exportAirspaceTlaPlus,
+  proveAirspace,
+  validateCompiledAirspaceIr,
+  verifyAirspaceIrHash,
+  verifyAirspaceProofHash,
+} from './airspace-prover.ts';
+export { runAirspaceMission } from './airspace-runtime.ts';
 export { checkFlight, unifyEnvelopes } from './checker.ts';
 export { FbwError, formatDiagnostics, makeDiagnostic } from './errors.ts';
 export { expandFlight } from './expander.ts';
@@ -21,7 +36,15 @@ export {
 } from './ir.ts';
 export { tokenize } from './lexer.ts';
 export { loadProgramFile, MAX_IMPORT_DEPTH } from './loader.ts';
-export { checkMap, computeMapHash, extractRelativeImports, groundMapToRepo, verifyCompiledMap } from './map.ts';
+export {
+  checkMap,
+  classifyFilesToZones,
+  computeMapHash,
+  computeMapSyncReport,
+  extractRelativeImports,
+  groundMapToRepo,
+  verifyCompiledMap,
+} from './map.ts';
 export { parseSource } from './parser.ts';
 export {
   buildFlightModel,
@@ -35,5 +58,6 @@ export {
 export { FlightRecorder, readFlightLog } from './recorder.ts';
 export { runFlight } from './runtime.ts';
 export { expandTemplatesAndWaves, instantiateMaps, sanitizeQualifiedName } from './templates.ts';
+export { ControlTower, deriveFlightZonesFromMap, GitNativeTowerStore, HttpTowerClient, startTowerServer } from './tower.ts';
 export { renderTrace } from './trace.ts';
 export type * from './types.ts';
