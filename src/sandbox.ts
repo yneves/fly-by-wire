@@ -367,6 +367,8 @@ export function finalizeLaneCommit(dir: string, baseRef: string, message: string
   }
   const staged = git(['diff', '--cached', '--name-only'], dir);
   if (!staged) return null;
-  git(['commit', '-m', message], dir);
+  // Conductor already enforced lock integrity, lane ownership, and diff-LOC shock caps;
+  // bypass repo pre-commit hooks so detached worktree commits never crash or mutate post-gate.
+  git(['commit', '--no-verify', '-m', message], dir);
   return git(['rev-parse', '--short', 'HEAD'], dir);
 }

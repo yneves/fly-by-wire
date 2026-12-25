@@ -1,14 +1,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { FbwError } from './errors.ts';
-import { isEmptyOrDotPath, isUnsafeRepoPath, listRepoFiles, normalizePosix } from './globs.ts';
-import { checkMap, extractRelativeImports, groundMapToRepo } from './map.ts';
+import { installGitHooks, syncGitAttributes, validateSafeFbwDir } from './git-native.ts';
+import { listRepoFiles, normalizePosix } from './globs.ts';
+import { loadProgramFile } from './loader.ts';
+import {
+  checkMap,
+  extractAndResolveRepoImports,
+  groundMapToRepo,
+  isSupportedCodeFile,
+  readGoModulePath,
+} from './map.ts';
 import { parseSource } from './parser.ts';
 import { FBW_MINOR_VERSION } from './types.ts';
-import type { AgentPresetName, InitRepoOptions, InitRepoResult } from './types.ts';
+import type { AgentPresetName, CompiledMap, InitRepoOptions, InitRepoResult } from './types.ts';
 
-const CODE_EXTS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
-const IGNORED_TOP_DIRS = new Set(['.git', '.fbw', 'node_modules', 'dist', 'build', 'coverage', '.next', '.turbo']);
+const IGNORED_TOP_DIRS = new Set(['.git', '.fbw', 'node_modules', 'dist', 'build', 'coverage', '.next', '.turbo', 'target', '__pycache__', '.venv', 'venv', 'vendor']);
 
 export const AGENT_PRESETS: readonly AgentPresetName[] = ['agy', 'claude', 'grok', 'codex', 'shell'];
 
@@ -133,27 +140,6 @@ function classifyInitialZone(relPosix: string): { readonly zone: string; readonl
     return { zone: 'tooling', tier: 'internal', restricted: false };
   }
   return { zone: sanitizeIdent(first), tier: 'internal', restricted: false };
-}
-
-function resolveImportToRepoFile(fromFile: string, spec: string, knownSet: ReadonlySet<string>): string | null {
-  const baseDir = path.posix.dirname(fromFile);
-  const rawJoined = normalizePosix(path.posix.join(baseDir, spec));
-  if (knownSet.has(rawJoined)) return rawJoined;
-
-  const candidates: string[] = [];
-  const ext = path.posix.extname(rawJoined);
-  if (ext === '.js' || ext === '.mjs' || ext === '.cjs' || ext === '.jsx') {
-    const stem = rawJoined.slice(0, -ext.length);
-    candidates.push(`${stem}.ts`, `${stem}.tsx`, `${stem}.mts`, `${stem}.cts`, `${stem}.js`, `${stem}.jsx`, `${stem}.mjs`, `${stem}.cjs`);
-  } else if (!ext) {
-    for (const e of ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']) {
-      candidates.push(`${rawJoined}${e}`, `${rawJoined}/index${e}`);
-    }
-  }
-  for (const c of candidates) {
-    if (knownSet.has(c)) return c;
-  }
-  return null;
 }
 
 /** Tarjan SCC condensation so even legacy repos with circular imports bootstrap into an acyclic map. */
@@ -414,13 +400,7 @@ export function initRepository(opts: InitRepoOptions = {}): InitRepoResult {
   const agent: AgentPresetName = opts.agent ?? 'agy';
   const coldAgent: AgentPresetName = opts.coldAgent ?? defaultColdAgentFor(agent);
   const rawOutDir = opts.outDir ?? 'fbw';
-  if (isEmptyOrDotPath(rawOutDir) || isUnsafeRepoPath(rawOutDir)) {
-    throw new FbwError(
-      'E_LOCK_VIOLATION',
-      `Invalid outDir "${rawOutDir}": must be a non-empty relative path contained inside repository root`
-    );
-  }
-  const outRel = normalizePosix(rawOutDir);
+  const outRel = validateSafeFbwDir(rawOutDir);
   const outDir = path.resolve(repoRoot, outRel);
   const resolveNearestReal = (targetPath: string): string => {
     const abs = path.resolve(targetPath);
@@ -455,7 +435,7 @@ export function initRepository(opts: InitRepoOptions = {}): InitRepoResult {
     const first = rel.split('/')[0] ?? '';
     if (IGNORED_TOP_DIRS.has(first)) return false;
     if (rel === outRel || rel.startsWith(`${outRel}/`)) return false;
-    return CODE_EXTS.has(path.posix.extname(rel));
+    return isSupportedCodeFile(rel);
   });
 
   // Group discovered code files into initial zones
@@ -479,6 +459,7 @@ export function initRepository(opts: InitRepoOptions = {}): InitRepoResult {
   const knownSet = new Set(repoFiles);
   const rawEdges = new Map<string, Set<string>>();
   for (const z of zoneFiles.keys()) rawEdges.set(z, new Set());
+  const goModulePrefix = readGoModulePath(repoRoot);
 
   for (const rel of repoFiles) {
     const srcZone = fileToZone.get(rel);
@@ -490,10 +471,8 @@ export function initRepository(opts: InitRepoOptions = {}): InitRepoResult {
     } catch {
       continue;
     }
-    for (const imp of extractRelativeImports(content)) {
-      const target = resolveImportToRepoFile(rel, imp.spec, knownSet);
-      if (!target) continue;
-      const dstZone = fileToZone.get(target);
+    for (const { targetFile } of extractAndResolveRepoImports(rel, content, knownSet, goModulePrefix)) {
+      const dstZone = fileToZone.get(targetFile);
       if (dstZone && dstZone !== srcZone) {
         rawEdges.get(srcZone)?.add(dstZone);
       }
@@ -596,6 +575,8 @@ envelope repo {
   const primaryZone = finalZones.find((z) => !z.restricted) ?? finalZones[0];
   const sampleOwn = primaryZone?.paths[0] ?? 'src/index.ts';
   const reachZone = primaryZone?.name ?? 'app';
+  const lanePromptArg = `'${`Implement the scoped change in ${sampleOwn}`.replaceAll("'", "'\"'\"'")}'`;
+  const laneCmd = `bash ${outRel}/adapters/run-lane.sh ${lanePromptArg}`;
 
   const starterFlightSource = `# Starter Fly-by-Wire flight wired to ${agent} (lanes) + ${coldAgent} (blind cold audit)
 # Prove before takeoff:
@@ -606,7 +587,7 @@ flight starter_flight in repo {
   destination initial_change_verified on ${mapName} {
     reach    [${reachZone}]${hasSpecsZone ? '\n    preserve [specs]' : ''}
     require  beacons [unit_suite, mut_guard, cold_audit]
-    intent   "Starter proven flight for ${path.basename(repoRoot)} using ${agent} lanes and ${coldAgent} cold audit"
+    intent   ${JSON.stringify(`Starter proven flight for ${path.basename(repoRoot)} using ${agent} lanes and ${coldAgent} cold audit`)}
     exclude  ["untracked dependency upgrades", "locked spec edits"]
   }
 
@@ -614,7 +595,7 @@ flight starter_flight in repo {
     agent  "${agent}"
     owns   [${JSON.stringify(sampleOwn)}]
     budget $2.00
-    cmd    "bash ${outRel}/adapters/run-lane.sh 'Implement the scoped change in ${sampleOwn}'"
+    cmd    ${JSON.stringify(laneCmd)}
   }
 
   pulse fast {
@@ -717,12 +698,14 @@ flight starter_flight in repo {
   // Verify the generated (or existing) map grounds cleanly on disk
   let groundingFileCount = 0;
   let undeclaredEdges = 0;
+  let compiledMap: CompiledMap | null = null;
   try {
     const parsedMapProg = parseSource(fs.readFileSync(path.join(outDir, 'repo.map.fbw'), 'utf8'), path.join(outDir, 'repo.map.fbw'));
     const m0 = parsedMapProg.maps[0];
     if (m0) {
       const checked = checkMap(m0);
       if (checked.ok) {
+        compiledMap = checked.compiledMap;
         const grounded = groundMapToRepo(checked.compiledMap, repoRoot, { strict: false });
         groundingFileCount = grounded.matchedFileCount;
         undeclaredEdges = grounded.undeclaredEdges.length;
@@ -730,6 +713,38 @@ flight starter_flight in repo {
     }
   } catch {
     // Non-fatal if user kept a custom existing map without --force
+  }
+
+  let hooksInstalled: readonly string[] | undefined;
+  let gitAttributesUpdated: boolean | undefined;
+  let locks: string[] = hasSpecsZone ? ['tests/spec/**'] : [];
+  try {
+    const envPath = path.join(outDir, 'repo.envelope.fbw');
+    if (fs.existsSync(envPath)) {
+      const parsedEnv = loadProgramFile(envPath, { repoRoot });
+      const env0 = parsedEnv.envelopes[0];
+      if (env0) {
+        locks = (env0.locks ?? []).map(normalizePosix).filter(Boolean);
+      }
+    }
+  } catch {
+    // Keep synthesized lock fallback if existing envelope fails to parse
+  }
+  if (opts.installHooks) {
+    const hookRes = installGitHooks(
+      {
+        repoRoot,
+        force,
+        syncGitAttributes: Boolean(opts.syncGitAttributes),
+        fbwDir: outRel,
+      },
+      compiledMap,
+      locks
+    );
+    hooksInstalled = hookRes.installed;
+    if (opts.syncGitAttributes) gitAttributesUpdated = hookRes.gitAttributesUpdated;
+  } else if (opts.syncGitAttributes) {
+    gitAttributesUpdated = syncGitAttributes(repoRoot, compiledMap, locks);
   }
 
   return {
@@ -744,5 +759,7 @@ flight starter_flight in repo {
     filesSkipped,
     groundingFileCount,
     undeclaredEdges,
+    ...(hooksInstalled !== undefined ? { hooksInstalled } : {}),
+    ...(gitAttributesUpdated !== undefined ? { gitAttributesUpdated } : {}),
   };
 }

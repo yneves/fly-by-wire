@@ -6,7 +6,7 @@ First-class plugin bundle for **Antigravity (`agy`)**, **Claude Code**, **Cursor
 
 | Component | Path | Purpose |
 | :--- | :--- | :--- |
-| **MCP Server** | `mcp_config.json` (`fly-by-wire-mcp`) | Exposes 11 zero-dependency tools (`fbw_init`, `fbw_map_check`, `fbw_map_sync`, `fbw_prove`, `fbw_airspace_prove`, `fbw_airspace_run`, `fbw_tower_status`, `fbw_tower_notam`, `fbw_tower_release`, `fbw_run`, `fbw_trace`) over stdio JSON-RPC 2.0. |
+| **MCP Server** | `mcp_config.json` (`fly-by-wire-mcp`) | Exposes 13 zero-dependency tools (`fbw_init`, `fbw_hooks_install`, `fbw_verify_commit`, `fbw_map_check`, `fbw_map_sync`, `fbw_prove`, `fbw_airspace_prove`, `fbw_airspace_run`, `fbw_tower_status`, `fbw_tower_notam`, `fbw_tower_release`, `fbw_run`, `fbw_trace`) over stdio JSON-RPC 2.0. |
 | **Skill** | `skills/fly-by-wire/SKILL.md` | Operational workflow for bootstrapping repos, grounding maps, proving `T0`–`T9`, and running Tower-coordinated flights. |
 | **Always-On Rules** | `rules/AGENTS.md` | Keeps agents aligned with `fbw/repo.map.fbw`, envelope locks, and prove-before-takeoff discipline. |
 | **Lock Guard Hook** | `hooks.json` + `hooks/lock-guard.sh` | `PreToolUse` guard that automatically blocks writes to paths locked in `<workspace>/fbw/repo.envelope.fbw`. |

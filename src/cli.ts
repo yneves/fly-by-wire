@@ -6,6 +6,15 @@ import { runAirspaceMission } from './airspace-runtime.ts';
 import { unifyEnvelopes } from './checker.ts';
 import { FbwError, formatDiagnostics } from './errors.ts';
 import { exportSmtLib2, exportTlaPlus } from './exporters.ts';
+import {
+  getGitHooksStatus,
+  installGitHooks,
+  runPreCommitGuard,
+  runPrePushGuard,
+  uninstallGitHooks,
+  validateSafeFbwDir,
+  verifyCommitRange,
+} from './git-native.ts';
 import { globsMayOverlap, isEmptyOrDotPath, isUnsafeRepoPath, normalizePosix } from './globs.ts';
 import { AGENT_PRESETS, initRepository, isAgentPreset } from './init.ts';
 import { compileFlightFile, validateCompiledIr, verifyIrHash } from './ir.ts';
@@ -16,7 +25,7 @@ import { proveFlight } from './prover.ts';
 import { readFlightLog } from './recorder.ts';
 import { runFlight } from './runtime.ts';
 import { instantiateMaps, sanitizeQualifiedName } from './templates.ts';
-import { ControlTower, startTowerServer } from './tower.ts';
+import { ControlTower, GitRemoteCasTowerStore, startTowerServer } from './tower.ts';
 import { renderTrace } from './trace.ts';
 import { FBW_MINOR_VERSION, FBW_VERSION } from './types.ts';
 import type {
@@ -62,6 +71,12 @@ interface CliOptions {
   coldAgent: AgentPresetName | undefined;
   outDir: string;
   force: boolean;
+  hooks: boolean;
+  gitAttributes: boolean;
+  remote: string | null;
+  towerRemote: string | null;
+  allowOverride: boolean;
+  noGitNotes: boolean;
   prove?: boolean;
   allowRefuted?: boolean;
 }
@@ -119,6 +134,12 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     coldAgent: undefined,
     outDir: 'fbw',
     force: false,
+    hooks: false,
+    gitAttributes: false,
+    remote: null,
+    towerRemote: null,
+    allowOverride: false,
+    noGitNotes: false,
   };
 
   const requireValue = (flag: string, idx: number): string => {
@@ -220,6 +241,21 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       i += 1;
     } else if (a === '--force') {
       opts.force = true;
+    } else if (a === '--hooks') {
+      opts.hooks = true;
+    } else if (a === '--gitattributes') {
+      opts.gitAttributes = true;
+    } else if (a === '--remote') {
+      opts.remote = requireValue(a, i);
+      i += 1;
+    } else if (a === '--tower-remote') {
+      opts.towerRemote = requireValue(a, i);
+      opts.tower = true;
+      i += 1;
+    } else if (a === '--allow-override') {
+      opts.allowOverride = true;
+    } else if (a === '--no-git-notes') {
+      opts.noGitNotes = true;
     } else if (a === '--json') opts.json = true;
     else if (a === '--version' || a === '-v') return { cmd: 'version', positional, opts };
     else if (a === '--help' || a === '-h') return { cmd: 'help', positional, opts };
@@ -533,30 +569,86 @@ function loadAirspaceOrIr(targetPath: string): AirspaceIr {
   return compileAirspaceFile(abs);
 }
 
-function printHelp(): void {
-  console.log(`fbw — Fly-by-Wire ${FBW_MINOR_VERSION} (${FBW_VERSION}) Progression Language, Air Traffic Control, Formal Prover, Conductor & MCP Server
+function loadOptionalRepoPolicy(
+  repoRoot: string,
+  envelopeArg: string | null,
+  mapArg: string | null,
+  fbwDir = 'fbw'
+): { readonly locks: string[]; readonly measureLoc: number | null; readonly compiledMap: CompiledMap | null } {
+  const absRoot = path.resolve(repoRoot);
+  const safeDir = validateSafeFbwDir(fbwDir);
+  const envFile = envelopeArg
+    ? path.resolve(absRoot, envelopeArg)
+    : path.join(absRoot, safeDir, 'repo.envelope.fbw');
+  const mapFile = mapArg
+    ? path.resolve(absRoot, mapArg)
+    : path.join(absRoot, safeDir, 'repo.map.fbw');
 
-Usage:
-  fbw --version [--json]
-  fbw init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir fbw] [--force] [--json]
-  fbw mcp       (starts zero-dependency JSON-RPC 2.0 MCP stdio server for Antigravity, Claude Code, Cursor & IDEs)
-  fbw map-check <map.fbw> [--repo <dir>] [--strict] [--json]
-  fbw map-sync  <map.fbw> [--repo <dir>] [--json]
-  fbw prove     <flight.fbw|ir.json> [--map <map.fbw>] [--envelope <env.fbw>] [--repo <dir>] [--strict-map] [--out <proof.json>] [--tla <dir>] [--smt <file.smt2>] [--json]
-  fbw check     <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--json]
-  fbw compile   <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--out <ir.json>]
-  fbw run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--tower] [--max-go-arounds <n>] [--lease-ttl <ms>] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
-  fbw trace     <flight-log.ndjson>
-  fbw tower     status|notam|release|serve [arg] [--repo <dir>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--kind ADVISORY] [--json]
-  fbw airspace  check|prove|compile|run <airspace.fbw|ir.json> [--root <dir>] [--out <file>] [--tla <dir>] [--smt <file.smt2>] [--adapter shell|dry-run] [--apply] [--no-soak] [--strict-map] [--require-proof] [--log <dir>] [--json]`);
+  if (envelopeArg !== null && !fs.existsSync(envFile)) {
+    throw new FbwError('E_CLI', `Explicit envelope file not found: ${envFile}`);
+  }
+  if (mapArg !== null && !fs.existsSync(mapFile)) {
+    throw new FbwError('E_CLI', `Explicit map file not found: ${mapFile}`);
+  }
+
+  let locks: string[] = [];
+  let measureLoc: number | null = null;
+  if (fs.existsSync(envFile)) {
+    const parsedEnv = loadProgramFile(envFile, { repoRoot: absRoot });
+    const env0 = parsedEnv.envelopes[0];
+    if (env0) {
+      locks = (env0.locks ?? []).map(normalizePosix).filter(Boolean);
+      measureLoc = env0.measureLoc ?? null;
+    }
+  }
+
+  let compiledMap: CompiledMap | null = null;
+  if (fs.existsSync(mapFile)) {
+    compiledMap = loadAuthoritativeMap(mapFile, null, null, absRoot);
+  }
+  return { locks, measureLoc, compiledMap };
 }
 
-export async function main(argv: readonly string[] = process.argv): Promise<number> {
+function printHelp(progName = 'fbw'): void {
+  console.log(`${progName} — Fly-by-Wire ${FBW_MINOR_VERSION} (${FBW_VERSION}) Git-Native Progression Language, Polyglot T0 Grounding, Proof-Carrying Commits, Control Tower, Formal Prover & MCP Server
+
+Usage:
+  ${progName} --version [--json]
+  ${progName} init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir fbw] [--hooks] [--gitattributes] [--force] [--json]
+  ${progName} hooks     install|status|uninstall|pre-commit|pre-push [--repo <dir>] [--out-dir fbw] [--gitattributes] [--remote origin] [--require-proof] [--force] [--json]
+  ${progName} verify    [rev-range] [--repo <dir>] [--envelope <env.fbw>] [--map <map.fbw>] [--out-dir fbw] [--require-proof] [--allow-override] [--json]
+  ${progName} mcp       (starts zero-dependency 13-tool JSON-RPC 2.0 MCP stdio server for Antigravity, Claude Code, Cursor & IDEs)
+  ${progName} map-check <map.fbw> [--repo <dir>] [--strict] [--json]
+  ${progName} map-sync  <map.fbw> [--repo <dir>] [--json]
+  ${progName} prove     <flight.fbw|ir.json> [--map <map.fbw>] [--envelope <env.fbw>] [--repo <dir>] [--strict-map] [--out <proof.json>] [--tla <dir>] [--smt <file.smt2>] [--json]
+  ${progName} check     <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--json]
+  ${progName} compile   <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--out <ir.json>]
+  ${progName} run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--tower] [--tower-remote origin] [--max-go-arounds <n>] [--lease-ttl <ms>] [--no-git-notes] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
+  ${progName} trace     <flight-log.ndjson>
+  ${progName} tower     status|notam|release|serve [arg] [--repo <dir>] [--remote <origin>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--kind ADVISORY] [--json]
+  ${progName} airspace  check|prove|compile|run <airspace.fbw|ir.json> [--root <dir>] [--out <file>] [--tla <dir>] [--smt <file.smt2>] [--adapter shell|dry-run] [--apply] [--no-soak] [--strict-map] [--require-proof] [--log <dir>] [--json]`);
+}
+
+export async function main(
+  argv: readonly string[] = process.argv,
+  cliMeta: { readonly progName?: string } = {}
+): Promise<number> {
+  const progName = cliMeta.progName ?? 'fbw';
   let jsonOutput = argv.includes('--json');
   try {
     const parsed = parseCliArgs(argv);
-    const { cmd, positional, opts } = parsed;
+    let { cmd, positional } = parsed;
+    const { opts } = parsed;
     jsonOutput = opts.json;
+
+    // Ergonomic `git fly <flight.fbw>` / `git fly <mission.airspace.fbw>` shorthand
+    if (cmd.endsWith('.airspace.fbw')) {
+      positional = ['run', cmd, ...positional];
+      cmd = 'airspace';
+    } else if (cmd.endsWith('.fbw') && !cmd.endsWith('.map.fbw') && !cmd.endsWith('.envelope.fbw')) {
+      positional = [cmd, ...positional];
+      cmd = 'run';
+    }
 
     if (cmd === 'version' || cmd === '--version' || cmd === '-v') {
       if (opts.json) {
@@ -580,6 +672,8 @@ export async function main(argv: readonly string[] = process.argv): Promise<numb
         coldAgent: opts.coldAgent,
         outDir: opts.outDir,
         force: opts.force,
+        installHooks: opts.hooks,
+        syncGitAttributes: opts.gitAttributes,
       });
       if (opts.json) {
         console.log(JSON.stringify(res, null, 2));
@@ -589,19 +683,132 @@ export async function main(argv: readonly string[] = process.argv): Promise<numb
         );
         for (const f of res.filesWritten) console.log(`  + ${f}`);
         for (const f of res.filesSkipped) console.log(`  = ${f} (kept; pass --force to overwrite)`);
+        if (res.hooksInstalled && res.hooksInstalled.length > 0) {
+          console.log(`  + git hooks: ${res.hooksInstalled.join(', ')}`);
+        }
+        if (res.gitAttributesUpdated) console.log('  + .gitattributes (zone & lock attributes synced)');
       }
       return res.ok ? 0 : 1;
     }
 
+    if (cmd === 'verify') {
+      const range = positional[0] ?? 'HEAD';
+      const policy = loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDir);
+      const res = verifyCommitRange(opts.repo, range, {
+        locks: policy.locks,
+        measureLoc: policy.measureLoc,
+        compiledMap: policy.compiledMap,
+        requireProof: opts.requireProof,
+        allowOverride: opts.allowOverride,
+      });
+      if (opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(
+          `VERIFY ${res.ok ? 'PASS' : 'FAIL'}  range=${res.range}  commits=${res.commitsChecked}  proven=${res.provenCommits}  failed=${res.failedCommits}` +
+            (res.mapGrounded !== null ? `  map=${res.mapGrounded ? 'GROUNDED' : 'DRIFT'}` : '')
+        );
+        for (const c of res.results) {
+          console.log(
+            `  [${c.ok ? 'PASS' : 'FAIL'}] ${c.shortSha}  ${c.subject}  (trailers=${c.hasTrailers ? 'yes' : 'no'}, note=${c.hasNote ? 'yes' : 'no'}, loc=${c.diffLoc})`
+          );
+          for (const e of c.errors) console.error(`         ! ${e}`);
+        }
+        if (res.mapError) console.error(`  ! ${res.mapError}`);
+      }
+      return res.ok ? 0 : 1;
+    }
+
+    if (cmd === 'hooks') {
+      const sub = positional[0] ?? 'status';
+      if (sub === 'install') {
+        const policy = loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDir);
+        const res = installGitHooks(
+          {
+            repoRoot: opts.repo,
+            force: opts.force,
+            syncGitAttributes: opts.gitAttributes,
+            fbwDir: opts.outDir,
+          },
+          policy.compiledMap,
+          policy.locks
+        );
+        if (opts.json) {
+          console.log(JSON.stringify(res, null, 2));
+        } else {
+          console.log(
+            `HOOKS INSTALLED  dir=${res.hooksDir}  installed=[${res.installed.join(', ')}]  skipped=[${res.skipped.join(', ')}]  gitattributes=${res.gitAttributesUpdated}`
+          );
+        }
+        return 0;
+      }
+      if (sub === 'status') {
+        const st = getGitHooksStatus(opts.repo);
+        if (opts.json) console.log(JSON.stringify(st, null, 2));
+        else {
+          console.log(
+            `HOOKS STATUS  dir=${st.hooksDir}  pre-commit=${st.preCommitInstalled}  pre-push=${st.prePushInstalled}  gitattributes=${st.gitAttributesManaged}`
+          );
+        }
+        return 0;
+      }
+      if (sub === 'uninstall') {
+        const res = uninstallGitHooks(opts.repo);
+        if (opts.json) console.log(JSON.stringify(res, null, 2));
+        else console.log(`HOOKS UNINSTALLED  removed=[${res.removed.join(', ')}]  kept=[${res.kept.join(', ')}]`);
+        return 0;
+      }
+      if (sub === 'pre-commit') {
+        const policy = loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDir);
+        const res = runPreCommitGuard(opts.repo, { ...policy, strictMap: opts.strictMap });
+        if (opts.json) console.log(JSON.stringify(res, null, 2));
+        else if (!res.ok) {
+          for (const e of res.errors) console.error(`[git-fly pre-commit] ${e}`);
+        }
+        return res.ok ? 0 : 1;
+      }
+      if (sub === 'pre-push') {
+        const policy = loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDir);
+        let stdinText: string | undefined;
+        if (!process.stdin.isTTY) {
+          try {
+            stdinText = fs.readFileSync(0, 'utf8');
+          } catch {
+            stdinText = undefined;
+          }
+        }
+        const res = runPrePushGuard(opts.repo, {
+          remote: opts.remote ?? undefined,
+          locks: policy.locks,
+          measureLoc: policy.measureLoc,
+          compiledMap: policy.compiledMap,
+          requireProof: opts.requireProof,
+          stdinText,
+        });
+        if (opts.json) console.log(JSON.stringify(res, null, 2));
+        else if (!res.ok) {
+          for (const e of res.errors) console.error(`[git-fly pre-push] ${e}`);
+        }
+        return res.ok ? 0 : 1;
+      }
+      throw new FbwError('E_CLI', `Unknown hooks subcommand "${sub}" (expected install, status, uninstall, pre-commit, pre-push)`);
+    }
+
     const firstTarget = positional[0];
-    if (cmd === 'help' || (!firstTarget && cmd !== 'tower')) {
-      printHelp();
-      return cmd === 'help' ? 0 : 1;
+    if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
+      printHelp(progName);
+      return 0;
+    }
+    if (!firstTarget && cmd !== 'tower') {
+      printHelp(progName);
+      return 1;
     }
 
     if (cmd === 'tower') {
       const sub = firstTarget ?? 'status';
-      const tower = new ControlTower(opts.repo);
+      const tower = opts.remote
+        ? new ControlTower(opts.repo, new GitRemoteCasTowerStore(opts.repo, { remote: opts.remote }))
+        : new ControlTower(opts.repo);
       if (sub === 'status') {
         const state = tower.getStatus();
         if (opts.json) {
@@ -659,7 +866,7 @@ export async function main(argv: readonly string[] = process.argv): Promise<numb
       const sub = positional[0];
       const target = positional[1];
       if (!sub || !target) {
-        printHelp();
+        printHelp(progName);
         return 1;
       }
       const ir = loadAirspaceOrIr(target);
@@ -772,7 +979,7 @@ export async function main(argv: readonly string[] = process.argv): Promise<numb
 
     if (cmd === 'map-sync') {
       if (!firstTarget) {
-        printHelp();
+        printHelp(progName);
         return 1;
       }
       const mapCompiled = loadAuthoritativeMap(firstTarget, null, null, opts.repo);
@@ -791,7 +998,7 @@ export async function main(argv: readonly string[] = process.argv): Promise<numb
     }
 
     if (!firstTarget) {
-      printHelp();
+      printHelp(progName);
       return 1;
     }
 
@@ -967,6 +1174,8 @@ export async function main(argv: readonly string[] = process.argv): Promise<numb
         applyToRepo: opts.applyToRepo,
         enforceStale: opts.enforceStale,
         tower: opts.tower ? 'local' : null,
+        towerRemote: opts.towerRemote,
+        gitNotes: !opts.noGitNotes,
         maxGoArounds: opts.maxGoArounds,
         leaseTtlMs: opts.leaseTtlMs,
       });
@@ -986,7 +1195,7 @@ export async function main(argv: readonly string[] = process.argv): Promise<numb
     }
 
     console.error(`Unknown subcommand "${cmd}"`);
-    printHelp();
+    printHelp(progName);
     return 1;
   } catch (err) {
     const diagnostics = err instanceof FbwError ? err.diagnostics : null;

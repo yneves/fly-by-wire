@@ -33,6 +33,7 @@ map fbw_core {
     "src/sandbox.ts",
     "src/adapters.ts",
     "src/tower.ts",
+    "src/git-native.ts",
     "src/runtime.ts",
     "src/airspace-runtime.ts"
   ] tier security depends [foundation, formal, ir]
@@ -42,7 +43,8 @@ map fbw_core {
     "src/mcp.ts",
     "src/cli.ts",
     "src/index.ts",
-    "bin/fbw.ts"
+    "bin/fbw.ts",
+    "bin/git-fly.ts"
   ] tier internal depends [foundation, frontend, formal, ir, runtime]
 
   zone specs [

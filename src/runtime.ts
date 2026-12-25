@@ -3,12 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { createDryRunAdapter, createHumanAdapter, createShellAdapter } from './adapters.ts';
 import { FbwError } from './errors.ts';
+import { formatFbwTrailers, writeCommitProofNote } from './git-native.ts';
 import { matchGlob } from './globs.ts';
 import { computePreProofIrHash, validateCompiledIr, verifyIrHash } from './ir.ts';
 import { computeMapSyncReport, groundMapToRepo } from './map.ts';
 import { proveFlight, verifyProofHash } from './prover.ts';
 import { FlightRecorder } from './recorder.ts';
-import { ControlTower, deriveFlightZonesFromMap } from './tower.ts';
+import { ControlTower, deriveFlightZonesFromMap, GitRemoteCasTowerStore } from './tower.ts';
 import {
   createWorktree,
   extractAstSymbolsDelta,
@@ -53,6 +54,7 @@ interface LaneCommitRecord {
   readonly lane: string;
   readonly sha: string | null;
   integratedSha?: string;
+  integratedFullSha?: string;
   readonly worktree: string | null;
   readonly files: string[];
   readonly loc: number;
@@ -210,6 +212,7 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
 
   // 3. Anti-forgery live proof-carrying takeoff gate & mandatory map repo grounding BEFORE allocating logs or temp dirs!
   //    Always re-prove when destination, --require-proof, OR any embedded `ir.proof` is present!
+  let activeProof = embeddedProof;
   if (ir.destination || opts.requireProof || embeddedProof !== null) {
     if (embeddedProof === null || embeddedProof.status !== 'PROVEN') {
       throw new FbwError('E_PROOF_FAILED', `Flight "${ir.name}" cannot take off without a PROVEN flight-proof/v1 certificate`);
@@ -244,6 +247,8 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
         throw new FbwError('E_IR_TAMPERED', `Flight "${ir.name}" embedded flight-proof/v1 omits or falsifies theorem "${rt.id}"`);
       }
     }
+    // Retain live grounded proof so commits & refs/notes/fbw include T0_MAP_GROUNDING even for groundMap:false IRs
+    activeProof = reproved;
   } else if (activeMap && opts.groundMap !== false) {
     const ground = groundMapToRepo(activeMap, repoRoot, { strict: Boolean(opts.strictMap) });
     if (!ground.ok) {
@@ -273,7 +278,11 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
   let wtSeq = 0;
   const backCounts = new Map<number, number>();
   const enforceStale = Boolean(opts.enforceStale || ir.envelope.staleExplicit);
-  const tower: TowerController | null = opts.tower === 'local' ? new ControlTower(repoRoot) : (opts.tower ?? null);
+  const tower: TowerController | null = opts.towerRemote
+    ? new ControlTower(repoRoot, new GitRemoteCasTowerStore(repoRoot, { remote: opts.towerRemote }))
+    : opts.tower === 'local'
+      ? new ControlTower(repoRoot)
+      : (opts.tower ?? null);
   const maxGoArounds = Math.max(0, Math.floor(opts.maxGoArounds ?? 2));
   let towerClearance: TowerClearance | null = null;
   let towerReleased = false;
@@ -282,6 +291,7 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
   let takeoffBaseSha: string | null = null;
   let flightZones: string[] = [];
   let flightUpstreamZones: string[] = [];
+  let lastVoteSummary = '';
 
   const releaseTowerIfHeld = (outcome: 'LANDED' | 'ABORTED' | 'MANUAL_HANDOFF', landedSha: string | null): void => {
     if (!tower || !towerClearance || towerReleased) return;
@@ -500,6 +510,9 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
         vote.quorum === 'unanimous'
           ? passedCount === results.length && passedKinds.size >= ir.envelope.minVoteChannels
           : passedCount >= Math.floor(results.length / 2) + 1 && passedKinds.size >= ir.envelope.minVoteChannels;
+      if (quorumOk) {
+        lastVoteSummary = results.map((r) => `${r.channel}=${r.ok ? 'PASS' : 'FAIL'}`).join(',');
+      }
       return {
         quorumOk,
         failedChannels: results.filter((r) => !r.ok).map((r) => r.channel),
@@ -914,7 +927,22 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
           // 6. Finalize lane commit (squashes any agent-authored commits + dirty files onto baseRef!)
           let sha: string | null = null;
           if (!isDry && wt !== null && baseRef !== null) {
-            sha = finalizeLaneCommit(wt, baseRef, `fbw(${ir.name}): bar ${bar.number} lane ${lane.name}`);
+            const laneBlastTier = classifyBlastTier(changedFiles, locInfo.total);
+            const theoremsLabel = activeProof
+              ? activeProof.theorems.some((t) => t.id === 'T0_MAP_GROUNDING')
+                ? 'T0-T6 PROVEN'
+                : 'T1-T6 PROVEN'
+              : undefined;
+            const trailers = formatFbwTrailers({
+              flight: ir.name,
+              lane: lane.name,
+              irHash: ir.irHash,
+              proofHash: activeProof?.proofHash ?? null,
+              mapHash: activeMap?.mapHash ?? null,
+              theorems: theoremsLabel,
+              blastTier: laneBlastTier,
+            });
+            sha = finalizeLaneCommit(wt, baseRef, `fbw(${ir.name}): bar ${bar.number} lane ${lane.name}\n\n${trailers}`);
           }
 
           const commitRecord: LaneCommitRecord = {
@@ -978,6 +1006,7 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
           try {
             git(['cherry-pick', res.commitRecord.sha], integrationWorktree);
             integrationRef = git(['rev-parse', 'HEAD'], integrationWorktree);
+            res.commitRecord.integratedFullSha = integrationRef;
             res.commitRecord.integratedSha = git(['rev-parse', '--short', 'HEAD'], integrationWorktree);
           } catch {
             try {
@@ -1026,6 +1055,7 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
             try {
               git(['cherry-pick', rec.sha], integrationWorktree);
               integrationRef = git(['rev-parse', 'HEAD'], integrationWorktree);
+              rec.integratedFullSha = integrationRef;
               rec.integratedSha = git(['rev-parse', '--short', 'HEAD'], integrationWorktree);
             } catch {
               try {
@@ -1164,6 +1194,39 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
                 commit: info.integratedSha ?? info.sha,
               });
             }
+            const attachProofNotes = (): void => {
+              if (isDry || !opts.applyToRepo || opts.gitNotes === false) return;
+              const landedAt = new Date().toISOString();
+              const theoremsLabel = activeProof
+                ? activeProof.theorems.some((t) => t.id === 'T0_MAP_GROUNDING')
+                  ? 'T0-T6 PROVEN'
+                  : 'T1-T6 PROVEN'
+                : 'UNPROVEN';
+              for (const info of laneCommits.values()) {
+                const targetSha = info.integratedFullSha ?? info.sha;
+                if (!targetSha) continue;
+                const laneDef = laneMap.get(info.lane);
+                writeCommitProofNote(repoRoot, targetSha, {
+                  schema: 'fbw-commit-proof/v1',
+                  flight: ir.name,
+                  lane: info.lane,
+                  bar: info.bar,
+                  irHash: ir.irHash,
+                  proofHash: activeProof?.proofHash ?? null,
+                  mapName: activeMap?.name ?? null,
+                  mapHash: activeMap?.mapHash ?? null,
+                  theorems: theoremsLabel,
+                  voteSummary: lastVoteSummary || 'none',
+                  blastTier: classifyBlastTier(info.files, info.loc),
+                  laneOwns: laneDef?.owns ?? [],
+                  files: info.files,
+                  loc: info.loc,
+                  goArounds,
+                  landedAt,
+                  proof: activeProof,
+                });
+              }
+            };
             if (opts.applyToRepo && integrationRef) {
               if (tower && takeoffBaseSha !== null && integrationWorktree !== null) {
                 const activeTower = tower;
@@ -1200,6 +1263,8 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
                         const message = err instanceof Error ? err.message : String(err);
                         return { ok: false, reason: `Cannot fast-forward target branch under Tower runway lock: ${message}` };
                       }
+                      // Attach refs/notes/fbw atomically while holding the runway lock!
+                      attachProofNotes();
                       return { ok: true };
                     }
 
@@ -1226,7 +1291,9 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
                       for (const info of laneCommits.values()) {
                         if (!info.sha) continue;
                         git(['cherry-pick', info.sha], activeIntWt);
-                        info.integratedSha = git(['rev-parse', '--short', 'HEAD'], activeIntWt);
+                        const fullPicked = git(['rev-parse', 'HEAD'], activeIntWt);
+                        info.integratedFullSha = fullPicked;
+                        info.integratedSha = fullPicked.slice(0, 7);
                       }
                       integrationRef = git(['rev-parse', 'HEAD'], activeIntWt);
                     } catch (err) {
@@ -1303,6 +1370,7 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
                   const message = err instanceof Error ? err.message : String(err);
                   return await abortFlight(`Cannot fast-forward target branch: ${message}`);
                 }
+                attachProofNotes();
               }
             } else if (!isDry && !opts.applyToRepo && opts.preLandCmd && integrationWorktree !== null) {
               preLandCmdExecuted = true;
@@ -1316,6 +1384,7 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
           }
 
           const uniqueFiles = [...new Set(mergedFiles)].sort();
+          const finalBlastTier = classifyBlastTier(uniqueFiles, totalLoc);
           riskPacket = {
             flight: ir.name,
             irHash: ir.irHash,
@@ -1325,7 +1394,7 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
             totalLoc,
             added: totalAdded,
             deleted: totalDeleted,
-            blastTier: classifyBlastTier(uniqueFiles, totalLoc),
+            blastTier: finalBlastTier,
             mergedCount,
             ...(bar.land.packet === 'ast'
               ? {

@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-# Fly-by-Wire v2.1 PreToolUse Envelope Lock Guard
+# Fly-by-Wire v2.2 PreToolUse Envelope Lock Guard
 # Reads Antigravity camelCase PreToolUse JSON from stdin and denies writes to any path
 # locked in <workspace>/fbw/repo.envelope.fbw. Fails open ({}) if no envelope exists.
 

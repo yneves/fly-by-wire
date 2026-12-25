@@ -18,6 +18,23 @@ export { FbwError, formatDiagnostics, makeDiagnostic } from './errors.ts';
 export { expandFlight } from './expander.ts';
 export { exportSmtLib2, exportTlaPlus } from './exporters.ts';
 export {
+  FBW_NOTES_REF,
+  formatFbwTrailers,
+  getGitHooksStatus,
+  installGitHooks,
+  parseFbwTrailers,
+  parsePrePushStdinCommits,
+  readCommitProofNote,
+  runPreCommitGuard,
+  runPrePushGuard,
+  syncGitAttributes,
+  uninstallGitHooks,
+  validateSafeFbwDir,
+  verifyCommit,
+  verifyCommitRange,
+  writeCommitProofNote,
+} from './git-native.ts';
+export {
   globsMayOverlap,
   globCoversGlob,
   isEmptyOrDotPath,
@@ -42,8 +59,11 @@ export {
   classifyFilesToZones,
   computeMapHash,
   computeMapSyncReport,
+  extractAndResolveRepoImports,
   extractRelativeImports,
   groundMapToRepo,
+  isSupportedCodeFile,
+  readGoModulePath,
   verifyCompiledMap,
 } from './map.ts';
 export { FBW_MCP_TOOLS, handleMcpRequest, startMcpStdioServer } from './mcp.ts';
@@ -60,7 +80,16 @@ export {
 export { FlightRecorder, readFlightLog } from './recorder.ts';
 export { runFlight } from './runtime.ts';
 export { expandTemplatesAndWaves, instantiateMaps, sanitizeQualifiedName } from './templates.ts';
-export { ControlTower, deriveFlightZonesFromMap, GitNativeTowerStore, HttpTowerClient, startTowerServer } from './tower.ts';
+export {
+  ControlTower,
+  deriveFlightZonesFromMap,
+  GitNativeTowerStore,
+  GitRemoteCasTowerStore,
+  HttpTowerClient,
+  startTowerServer,
+  validateGitRefName,
+  validateGitRemoteName,
+} from './tower.ts';
 export { renderTrace } from './trace.ts';
 export { FBW_MINOR_VERSION, FBW_VERSION } from './types.ts';
 export type * from './types.ts';

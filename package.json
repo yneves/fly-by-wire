@@ -1,7 +1,7 @@
 {
   "name": "@yneves/fbw",
-  "version": "2.1.0",
-  "description": "Fly-by-Wire progression language (*.fbw): Preflight compiler, grounded repo airspace maps, composable reuse libraries, closed-loop Air Traffic Control Tower, multi-airport airspace federation, exhaustive formal provers (T0-T9 with TLA+ & SMT-LIB2), isolated Git worktree Conductor, repo bootstrapper (fbw init), zero-dep MCP stdio server (fbw mcp), and Antigravity/Claude plugins.",
+  "version": "2.2.0",
+  "description": "Fly-by-Wire (`git fly` / `fbw`): Git-native progression language (*.fbw), polyglot T0 airspace maps (JS/TS, Python, Go, Rust), proof-carrying commits (FBW-* trailers & refs/notes/fbw), serverless remote-CAS Control Tower (refs/fbw/tower), Git pre-commit/pre-push hooks, multi-airport federation, exhaustive formal provers (T0-T9, TLA+/SMT-LIB2), isolated worktree Conductor, 13-tool MCP server, and IDE plugins.",
   "type": "module",
   "license": "MIT",
   "author": "Yuri Neves",
@@ -30,10 +30,12 @@
     "claude-code"
   ],
   "bin": {
-    "fbw": "./bin/fbw.ts"
+    "fbw": "./bin/fbw.ts",
+    "git-fly": "./bin/git-fly.ts"
   },
   "exports": {
     ".": "./src/index.ts",
+    "./git-native": "./src/git-native.ts",
     "./init": "./src/init.ts",
     "./mcp": "./src/mcp.ts",
     "./runtime": "./src/runtime.ts",

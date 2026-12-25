@@ -104,20 +104,26 @@ jobs:
             --adapter dry-run --no-soak \
             --log /tmp/fbw-ci-reuse-log
 
-      - name: Smoke-test v2.1 CLI (--version, init, mcp) & Plugin Hook
+      - name: Smoke-test v2.2 git-fly CLI (--version, init --hooks, verify, mcp) & Plugin Hook
         run: |
-          pnpm fbw --version --json
+          node bin/git-fly.ts --version --json
           INIT_DIR="$(mktemp -d)"
+          git -C "$INIT_DIR" init -b main
+          git -C "$INIT_DIR" config user.email "ci@fly-by-wire.local"
+          git -C "$INIT_DIR" config user.name "FBW CI"
           mkdir -p "$INIT_DIR/src"
           printf 'export const ok = true;\n' > "$INIT_DIR/src/index.ts"
-          pnpm fbw init --repo "$INIT_DIR" --agent agy --json >/dev/null
-          pnpm fbw map-check "$INIT_DIR/fbw/repo.map.fbw" --repo "$INIT_DIR" --strict
-          pnpm fbw prove "$INIT_DIR/fbw/starter-flight.fbw" \
+          git -C "$INIT_DIR" add . && git -C "$INIT_DIR" commit -m "init"
+          node bin/git-fly.ts init --repo "$INIT_DIR" --agent agy --hooks --gitattributes --json >/dev/null
+          node bin/git-fly.ts hooks status --repo "$INIT_DIR" --json | grep -q '"preCommitInstalled": true'
+          node bin/git-fly.ts map-check "$INIT_DIR/fbw/repo.map.fbw" --repo "$INIT_DIR" --strict
+          node bin/git-fly.ts prove "$INIT_DIR/fbw/starter-flight.fbw" \
             --envelope "$INIT_DIR/fbw/repo.envelope.fbw" \
             --map "$INIT_DIR/fbw/repo.map.fbw" \
             --repo "$INIT_DIR" --strict-map
+          node bin/git-fly.ts verify HEAD --repo "$INIT_DIR" --json | grep -q '"ok": true'
           printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' \
-            | pnpm fbw mcp | grep -q '"fbw_airspace_run"'
+            | node bin/git-fly.ts mcp | grep -q '"fbw_verify_commit"'
           printf 'envelope repo {\n  lock ["tests/spec/**", "prisma/migrations/**"]\n}\n' > "$INIT_DIR/fbw/repo.envelope.fbw"
           printf '{"cwd":"%s","workspacePaths":["%s"],"hookEventName":"PreToolUse","toolCall":{"id":"ci1","name":"edit_file","args":{"Path":"%s/tests/spec/a.test.ts"}}}\n' \
             "$INIT_DIR" "$INIT_DIR" "$INIT_DIR" | ./plugin/hooks/lock-guard.sh | grep -q '"decision":"deny"'

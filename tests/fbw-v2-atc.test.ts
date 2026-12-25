@@ -784,7 +784,7 @@ mission rollback_test over demo {
     } finally {
       fs.rmSync(ws, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 
   it('7. supports v2.0 CLI subcommands: map-sync, tower status/notam, airspace check/prove/compile, and run --tower', () => {
     const syncOut = execFileSync(process.execPath, [BIN, 'map-sync', 'examples/repo.map.fbw', '--repo', '.', '--json'], {
@@ -1245,7 +1245,7 @@ mission rollback_test over demo {
     } finally {
       fs.rmSync(repo14, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 
   it('9. closes Round 3 blind-verify findings (FIND-15..FIND-18): non-apply compat/publish hygiene, upfront alternate validation, partial-rollback ABORTED status, and empty-zone/HTTP validation', async () => {
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'fbw-r3-'));

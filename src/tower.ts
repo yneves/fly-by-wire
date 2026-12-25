@@ -10,6 +10,7 @@ import { git } from './sandbox.ts';
 import type {
   CompiledMap,
   FlightRunStatus,
+  RemoteTowerStoreOptions,
   TowerClearance,
   TowerClearanceDecision,
   TowerClearanceRequest,
@@ -43,7 +44,7 @@ class PayloadTooLargeError extends Error {
   }
 }
 
-function resolveGitCommonDir(repoRoot: string): string {
+export function resolveGitCommonDir(repoRoot: string): string {
   const absRoot = path.resolve(repoRoot);
   try {
     const raw = git(['rev-parse', '--git-common-dir'], absRoot);
@@ -127,7 +128,7 @@ function sleepSync(ms: number): void {
   Atomics.wait(view, 0, 0, Math.max(1, ms));
 }
 
-function acquireExclusiveLock(lockPath: string, timeoutMs = 10_000): () => void {
+export function acquireExclusiveLock(lockPath: string, timeoutMs = 10_000): () => void {
   const deadline = Date.now() + timeoutMs;
   const token = crypto.randomBytes(8).toString('hex');
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
@@ -333,6 +334,246 @@ export class GitNativeTowerStore implements TowerStore {
     if (!fs.existsSync(this.logPath)) return [];
     const lines = fs.readFileSync(this.logPath, 'utf8').split('\n').filter(Boolean);
     return lines.map((line) => JSON.parse(line) as TowerLogEvent);
+  }
+}
+
+const GIT_REF_SAFE_RE = /^refs\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
+
+/** Validate a Git remote name or safe URL against flag injection and `ext::` helper RCE. */
+export function validateGitRemoteName(rawRemote: string): string {
+  const remote = rawRemote.trim();
+  if (
+    !remote ||
+    remote.startsWith('-') ||
+    /[\x00-\x20\x7f]/.test(remote) ||
+    /^[A-Za-z0-9+.-]+::/i.test(remote) ||
+    /(?:^|\/)ext::/i.test(remote)
+  ) {
+    throw new FbwError(
+      'E_CLI',
+      `Invalid Git remote "${rawRemote}": must not start with "-", contain whitespace/control characters, or use remote-helper prefixes`
+    );
+  }
+  return remote;
+}
+
+/** Validate a Git ref path strictly under `refs/`. */
+export function validateGitRefName(rawRef: string): string {
+  const ref = rawRef.trim();
+  if (
+    !GIT_REF_SAFE_RE.test(ref) ||
+    ref.includes('..') ||
+    ref.includes('/.') ||
+    ref.endsWith('.') ||
+    ref.endsWith('.lock')
+  ) {
+    throw new FbwError('E_CLI', `Invalid Git ref "${rawRef}": must be a safe ref under refs/`);
+  }
+  return ref;
+}
+
+/**
+ * Serverless Distributed Control Tower store backed purely by Git Remote Compare-And-Swap (CAS):
+ *   - Stores each state transition as an immutable orphan commit on `refs/fbw/tower`
+ *     containing `tower-state.json` (giving `git log refs/fbw/tower` full ATC audit history!).
+ *   - Uses `git push --no-verify <remote> --force-with-lease=<ref>:<expectedOid> <newCommit>:<ref>`
+ *     so concurrent flights across different laptops or CI runners serialize atomically
+ *     with ZERO external server, Redis, or database!
+ */
+export class GitRemoteCasTowerStore implements TowerStore {
+  readonly kind = 'git-remote-cas';
+  readonly repoRoot: string;
+  readonly remote: string;
+  readonly ref: string;
+  readonly maxRetries: number;
+  readonly logPath: string;
+  private readonly localTrackingRef: string;
+  private readonly localLogStore: GitNativeTowerStore;
+
+  constructor(repoRoot: string, opts: RemoteTowerStoreOptions = {}) {
+    this.repoRoot = path.resolve(repoRoot);
+    this.remote = validateGitRemoteName(opts.remote ?? 'origin');
+    this.ref = validateGitRefName(opts.ref ?? TOWER_REF);
+    this.maxRetries = Math.max(1, opts.maxRetries ?? 8);
+    const slug =
+      this.remote
+        .replace(/[^A-Za-z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 32) || 'remote';
+    const remoteHash = crypto.createHash('sha256').update(`${this.remote}\0${this.ref}`).digest('hex').slice(0, 12);
+    this.localTrackingRef = `refs/fbw/remote-tower/${slug}-${remoteHash}`;
+    this.localLogStore = new GitNativeTowerStore(this.repoRoot);
+    this.logPath = this.localLogStore.logPath;
+  }
+
+  private gitEnv(): NodeJS.ProcessEnv {
+    return {
+      ...process.env,
+      GIT_AUTHOR_NAME: process.env['GIT_AUTHOR_NAME'] ?? 'fbw-tower',
+      GIT_AUTHOR_EMAIL: process.env['GIT_AUTHOR_EMAIL'] ?? 'tower@fly-by-wire.local',
+      GIT_COMMITTER_NAME: process.env['GIT_COMMITTER_NAME'] ?? 'fbw-tower',
+      GIT_COMMITTER_EMAIL: process.env['GIT_COMMITTER_EMAIL'] ?? 'tower@fly-by-wire.local',
+    };
+  }
+
+  private fetchRemoteOid(): string {
+    // Check whether remote has this exact ref via ls-remote first so missing ref is cleanly ""
+    let lsOut = '';
+    try {
+      lsOut = execFileSync('git', ['ls-remote', '--refs', this.remote, this.ref], {
+        cwd: this.repoRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new FbwError('E_TOWER_CONFLICT', `Cannot reach Git remote "${this.remote}" for CAS Tower: ${msg}`);
+    }
+    if (!lsOut) return '';
+    let oid = '';
+    for (const line of lsOut.split(/\r?\n/)) {
+      const parts = line.trim().split(/\s+/);
+      if (parts[1] === this.ref && parts[0]) {
+        oid = parts[0];
+        break;
+      }
+    }
+    if (!/^[0-9a-f]{40,64}$/i.test(oid)) return '';
+    try {
+      execFileSync('git', ['fetch', '--no-tags', '--quiet', this.remote, `+${this.ref}:${this.localTrackingRef}`], {
+        cwd: this.repoRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return git(['rev-parse', '--verify', this.localTrackingRef], this.repoRoot);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new FbwError('E_TOWER_CONFLICT', `Failed fetching remote CAS Tower ref ${this.remote}:${this.ref}: ${msg}`);
+    }
+  }
+
+  private readStateFromCommit(oid: string): TowerState {
+    if (!oid) return emptyTowerState(this.repoRoot);
+    let raw = '';
+    try {
+      raw = execFileSync('git', ['show', `${oid}:tower-state.json`], {
+        cwd: this.repoRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch {
+      // Backwards compatibility if remote ref currently points directly to a blob
+      raw = execFileSync('git', ['show', oid], {
+        cwd: this.repoRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      !isRecord(parsed) ||
+      parsed['schema'] !== 'fbw-tower/v2' ||
+      !Array.isArray(parsed['clearances']) ||
+      !Array.isArray(parsed['notams'])
+    ) {
+      throw new FbwError('E_TOWER_CONFLICT', `Corrupt remote Tower state at ${this.remote}:${this.ref} (${oid.slice(0, 12)})`);
+    }
+    return parsed as unknown as TowerState;
+  }
+
+  private buildStateCommit(parentOid: string, serializedJson: string, seq: number): string {
+    const env = this.gitEnv();
+    const blobSha = execFileSync('git', ['hash-object', '-w', '--stdin'], {
+      cwd: this.repoRoot,
+      input: serializedJson,
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env,
+    }).trim();
+    const treeSha = execFileSync('git', ['mktree'], {
+      cwd: this.repoRoot,
+      input: `100644 blob ${blobSha}\ttower-state.json\n`,
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env,
+    }).trim();
+    const commitArgs = ['commit-tree', treeSha];
+    if (parentOid) {
+      // Verify parent is actually a commit (not legacy bare blob) before setting -p
+      try {
+        const objType = git(['cat-file', '-t', parentOid], this.repoRoot);
+        if (objType === 'commit') commitArgs.push('-p', parentOid);
+      } catch {}
+    }
+    commitArgs.push('-m', `fbw-tower: seq=${seq}`);
+    return execFileSync('git', commitArgs, {
+      cwd: this.repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env,
+    }).trim();
+  }
+
+  readState(): TowerState {
+    const oid = this.fetchRemoteOid();
+    return this.readStateFromCommit(oid);
+  }
+
+  withTransaction<T>(fn: (state: TowerState) => { readonly state: TowerState; readonly result: T }): T {
+    let lastError = 'CAS retry budget exhausted';
+    for (let attempt = 1; attempt <= this.maxRetries; attempt += 1) {
+      try {
+        const expectedOid = this.fetchRemoteOid();
+        const current = this.readStateFromCommit(expectedOid);
+        const { state: next, result } = fn(current);
+        // Fast path: read-only transaction (e.g., getStatus with 0 expired clearances) needs zero push!
+        if (next === current) {
+          return result;
+        }
+        const serialized = `${JSON.stringify(next, null, 2)}\n`;
+        const newCommitSha = this.buildStateCommit(expectedOid, serialized, next.seq);
+        execFileSync(
+          'git',
+          [
+            'push',
+            '--no-verify',
+            '--quiet',
+            `--force-with-lease=${this.ref}:${expectedOid}`,
+            this.remote,
+            `${newCommitSha}:${this.ref}`,
+          ],
+          {
+            cwd: this.repoRoot,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: this.gitEnv(),
+          }
+        );
+        try {
+          git(['update-ref', this.localTrackingRef, newCommitSha], this.repoRoot);
+          git(['update-ref', this.ref, newCommitSha], this.repoRoot);
+        } catch {}
+        return result;
+      } catch (err) {
+        if (err instanceof FbwError && err.code !== 'E_TOWER_CONFLICT') throw err;
+        lastError = err instanceof Error ? err.message : String(err);
+        if (attempt < this.maxRetries) {
+          sleepSync(20 * attempt + Math.floor(Math.random() * 25));
+        }
+      }
+    }
+    throw new FbwError(
+      'E_TOWER_CONFLICT',
+      `Remote CAS push failed on ${this.remote} (${this.ref}) after ${this.maxRetries} attempts: ${lastError}`
+    );
+  }
+
+  appendLog(event: Omit<TowerLogEvent, 'seq' | 'ts'>): TowerLogEvent {
+    return this.localLogStore.appendLog(event);
+  }
+
+  readLog(): TowerLogEvent[] {
+    return this.localLogStore.readLog();
   }
 }
 

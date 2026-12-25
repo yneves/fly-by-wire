@@ -1,8 +1,8 @@
 {
   "name": "fly-by-wire",
   "displayName": "Fly-by-Wire",
-  "version": "2.1.0",
-  "description": "Formal preflight compiler, grounded airspace maps, Git-native Control Tower, multi-airport federation, and isolated worktree Conductor for agentic software engineering.",
+  "version": "2.2.0",
+  "description": "Git-native Fly-by-Wire (`git fly`): formal preflight compiler (T0-T9), polyglot airspace maps (JS/TS, Python, Go, Rust), proof-carrying commits (FBW-* trailers & refs/notes/fbw), serverless remote-CAS Control Tower, Git hooks, and isolated worktree Conductor.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Yuri Neves",

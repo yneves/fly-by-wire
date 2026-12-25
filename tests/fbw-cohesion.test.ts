@@ -16,6 +16,8 @@ const BIN_PATH = path.join(REPO_ROOT, 'bin', 'fbw.ts');
 
 const EXPECTED_MCP_TOOLS = [
   'fbw_init',
+  'fbw_hooks_install',
+  'fbw_verify_commit',
   'fbw_map_check',
   'fbw_map_sync',
   'fbw_prove',
@@ -28,10 +30,11 @@ const EXPECTED_MCP_TOOLS = [
   'fbw_trace',
 ] as const;
 
-describe('Cross-artifact cohesion gate (v2.1 SSOT, CLI<->MCP parity, manifests, docs)', () => {
+describe('Cross-artifact cohesion gate (v2.2 SSOT, git-fly CLI<->MCP parity, manifests, docs)', () => {
   it('enforces single-source-of-truth version parity across code, CLI, MCP, package, plugins, and SPEC', async () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')) as {
       version: string;
+      bin: Record<string, string>;
       exports: Record<string, string>;
     };
     const agyPlugin = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'plugin/plugin.json'), 'utf8')) as {
@@ -58,20 +61,23 @@ describe('Cross-artifact cohesion gate (v2.1 SSOT, CLI<->MCP parity, manifests, 
     const info = (initResp?.result as { serverInfo: { name: string; version: string } }).serverInfo;
     expect(info).toEqual({ name: 'fly-by-wire-mcp', version: FBW_VERSION });
 
-    // Subpath exports resolve to real files on disk
-    for (const key of ['.', './init', './mcp', './runtime', './trace']) {
+    // Subpath exports & binaries resolve to real executable files on disk
+    for (const key of ['.', './git-native', './init', './mcp', './runtime', './trace']) {
       const target = pkg.exports[key];
       expect(target, `Missing package.json export "${key}"`).toBeTruthy();
       expect(fs.existsSync(path.join(REPO_ROOT, String(target)))).toBe(true);
     }
+    expect(pkg.bin['git-fly']).toBe('./bin/git-fly.ts');
+    expect(fs.statSync(path.join(REPO_ROOT, 'bin/git-fly.ts')).mode & 0o111).not.toBe(0);
 
     // SPEC.md matches current minor version
     const spec = fs.readFileSync(path.join(REPO_ROOT, 'SPEC.md'), 'utf8');
     expect(spec).toContain(`Specification ${FBW_MINOR_VERSION}`);
     expect(spec).not.toContain('Specification v2.0');
+    expect(spec).not.toContain('Specification v2.1');
   });
 
-  it('enforces full 11-tool CLI<->MCP symmetry across code, SPEC, README, plugin README, and SKILL.md', () => {
+  it('enforces full 13-tool CLI<->MCP symmetry across code, SPEC, README, plugin README, and SKILL.md', () => {
     const toolNames = FBW_MCP_TOOLS.map((t) => t.name);
     expect(toolNames).toEqual([...EXPECTED_MCP_TOOLS]);
 

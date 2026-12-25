@@ -1283,12 +1283,14 @@ export interface RunFlightOptions {
   readonly requireProof?: boolean | undefined;
   readonly groundMap?: boolean | undefined;
   readonly tower?: TowerController | 'local' | null | undefined;
+  readonly towerRemote?: string | null | undefined;
   readonly maxGoArounds?: number | undefined;
   readonly leaseTtlMs?: number | undefined;
   readonly waitForClearanceMs?: number | undefined;
   readonly prebookedClearanceId?: string | null | undefined;
   readonly retainPrebookedClearance?: boolean | undefined;
   readonly preLandCmd?: string | null | undefined;
+  readonly gitNotes?: boolean | undefined;
 }
 
 export interface RunFlightBaseResult {
@@ -1675,8 +1677,8 @@ export interface AirspaceRunResult {
 // Fly-by-Wire Canonical Release Metadata, Repo Bootstrap (`fbw init`), Presets & MCP
 // ============================================================================
 
-export const FBW_VERSION = '2.1.0';
-export const FBW_MINOR_VERSION = 'v2.1';
+export const FBW_VERSION = '2.2.0';
+export const FBW_MINOR_VERSION = 'v2.2';
 
 export type AgentPresetName = 'agy' | 'claude' | 'grok' | 'codex' | 'shell';
 
@@ -1686,6 +1688,8 @@ export interface InitRepoOptions {
   readonly coldAgent?: AgentPresetName | undefined;
   readonly outDir?: string | undefined;
   readonly force?: boolean | undefined;
+  readonly installHooks?: boolean | undefined;
+  readonly syncGitAttributes?: boolean | undefined;
 }
 
 export interface InitRepoResult {
@@ -1700,6 +1704,123 @@ export interface InitRepoResult {
   readonly filesSkipped: string[];
   readonly groundingFileCount: number;
   readonly undeclaredEdges: number;
+  readonly hooksInstalled?: readonly string[] | undefined;
+  readonly gitAttributesUpdated?: boolean | undefined;
+}
+
+// ============================================================================
+// Fly-by-Wire v2.2 — `git fly` Git-Native Trailers, Notes, Hooks & Remote CAS
+// ============================================================================
+
+export interface GitProofTrailerRecord {
+  readonly flight: string;
+  readonly lane?: string | undefined;
+  readonly irHash: string;
+  readonly proofHash?: string | null | undefined;
+  readonly mapHash?: string | null | undefined;
+  readonly theorems?: string | undefined;
+  readonly vote?: string | undefined;
+  readonly blastTier?: BlastTier | undefined;
+  readonly override?: string | undefined;
+}
+
+export interface GitProofNotePayload {
+  readonly schema: 'fbw-commit-proof/v1';
+  readonly flight: string;
+  readonly lane: string;
+  readonly bar: number;
+  readonly irHash: string;
+  readonly proofHash: string | null;
+  readonly mapName: string | null;
+  readonly mapHash: string | null;
+  readonly theorems: string;
+  readonly voteSummary: string;
+  readonly blastTier: BlastTier;
+  readonly laneOwns: string[];
+  readonly files: string[];
+  readonly loc: number;
+  readonly goArounds: number;
+  readonly landedAt: string;
+  readonly proof?: FlightProof | null | undefined;
+}
+
+export interface CommitVerifyCheck {
+  readonly name: string;
+  readonly status: 'PASS' | 'FAIL' | 'SKIP';
+  readonly detail: string;
+}
+
+export interface CommitVerifyOptions {
+  readonly repoRoot?: string | undefined;
+  readonly envelopePath?: string | null | undefined;
+  readonly mapPath?: string | null | undefined;
+  readonly requireProof?: boolean | undefined;
+  readonly allowOverride?: boolean | undefined;
+}
+
+export interface CommitVerifyResult {
+  readonly ok: boolean;
+  readonly commit: string;
+  readonly shortSha: string;
+  readonly subject: string;
+  readonly hasTrailers: boolean;
+  readonly hasNote: boolean;
+  readonly trailers: Partial<GitProofTrailerRecord>;
+  readonly note: GitProofNotePayload | null;
+  readonly filesChanged: string[];
+  readonly diffLoc: number;
+  readonly checks: CommitVerifyCheck[];
+  readonly errors: string[];
+}
+
+export interface VerifyRangeResult {
+  readonly ok: boolean;
+  readonly repoRoot: string;
+  readonly range: string;
+  readonly commitsChecked: number;
+  readonly provenCommits: number;
+  readonly failedCommits: number;
+  readonly mapGrounded: boolean | null;
+  readonly mapError: string | null;
+  readonly results: CommitVerifyResult[];
+}
+
+export interface GitHooksInstallOptions {
+  readonly repoRoot?: string | undefined;
+  readonly force?: boolean | undefined;
+  readonly syncGitAttributes?: boolean | undefined;
+  readonly fbwDir?: string | undefined;
+}
+
+export interface GitHooksInstallResult {
+  readonly ok: boolean;
+  readonly repoRoot: string;
+  readonly hooksDir: string;
+  readonly installed: string[];
+  readonly skipped: string[];
+  readonly gitAttributesUpdated: boolean;
+}
+
+export interface GitHooksStatusResult {
+  readonly repoRoot: string;
+  readonly hooksDir: string;
+  readonly preCommitInstalled: boolean;
+  readonly prePushInstalled: boolean;
+  readonly gitAttributesManaged: boolean;
+}
+
+export interface GitHookRunResult {
+  readonly ok: boolean;
+  readonly hook: 'pre-commit' | 'pre-push';
+  readonly repoRoot: string;
+  readonly checks: CommitVerifyCheck[];
+  readonly errors: string[];
+}
+
+export interface RemoteTowerStoreOptions {
+  readonly remote?: string | undefined;
+  readonly ref?: string | undefined;
+  readonly maxRetries?: number | undefined;
 }
 
 export interface McpToolDefinition {

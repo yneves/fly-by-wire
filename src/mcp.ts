@@ -5,6 +5,8 @@ import { exportAirspaceSmtLib2, exportAirspaceTlaPlus, proveAirspace } from './a
 import { runAirspaceMission } from './airspace-runtime.ts';
 import { FbwError } from './errors.ts';
 import { exportSmtLib2, exportTlaPlus } from './exporters.ts';
+import { getGitHooksStatus, installGitHooks, uninstallGitHooks, validateSafeFbwDir, verifyCommitRange } from './git-native.ts';
+import { normalizePosix } from './globs.ts';
 import { initRepository, isAgentPreset } from './init.ts';
 import { compileFlightFile } from './ir.ts';
 import { loadProgramFile } from './loader.ts';
@@ -13,7 +15,7 @@ import { proveFlight } from './prover.ts';
 import { readFlightLog } from './recorder.ts';
 import { runFlight } from './runtime.ts';
 import { instantiateMaps, sanitizeQualifiedName } from './templates.ts';
-import { ControlTower } from './tower.ts';
+import { ControlTower, GitRemoteCasTowerStore } from './tower.ts';
 import { renderTrace } from './trace.ts';
 import { FBW_VERSION } from './types.ts';
 import type {
@@ -49,13 +51,46 @@ export const FBW_MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         outDir: { type: 'string', description: 'Relative directory for generated .fbw files (default: fbw).' },
         force: { type: 'boolean', description: 'Overwrite existing fbw/* files if true.' },
+        installHooks: { type: 'boolean', description: 'Install Git pre-commit and pre-push enforcement hooks.' },
+        syncGitAttributes: { type: 'boolean', description: 'Sync zone/tier/lock annotations into .gitattributes.' },
+      },
+    },
+  },
+  {
+    name: 'fbw_hooks_install',
+    description:
+      'Install, inspect, or uninstall Git-native pre-commit & pre-push enforcement hooks (`git fly hooks`) and optional `.gitattributes` zone/lock sync.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['install', 'status', 'uninstall'], description: 'Hook management action (default: status).' },
+        repoRoot: { type: 'string', description: 'Repository root directory (defaults to cwd).' },
+        fbwDir: { type: 'string', description: 'Relative directory containing repo.map.fbw and repo.envelope.fbw (default: fbw).' },
+        syncGitAttributes: { type: 'boolean', description: 'Sync managed zone/lock attributes into .gitattributes on install.' },
+        force: { type: 'boolean', description: 'Overwrite existing non-managed hooks if true.' },
+      },
+    },
+  },
+  {
+    name: 'fbw_verify_commit',
+    description:
+      'Offline cryptographic and policy verification of a Git commit or range (`git fly verify`): checks FBW-* commit trailers, refs/notes/fbw proof certificates, envelope locks, Area-Rule LOC cap, and T0 map grounding.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        range: { type: 'string', description: 'Git commit SHA, ref, or range like main..HEAD (default: HEAD).' },
+        repoRoot: { type: 'string', description: 'Repository root directory (defaults to cwd).' },
+        envelopePath: { type: 'string', description: 'Optional path to repo.envelope.fbw (auto-discovers fbw/repo.envelope.fbw).' },
+        mapPath: { type: 'string', description: 'Optional path to repo.map.fbw (auto-discovers fbw/repo.map.fbw).' },
+        requireProof: { type: 'boolean', description: 'Fail if commits lack FBW-* trailers and refs/notes/fbw proof note.' },
+        allowOverride: { type: 'boolean', description: 'Honor explicit FBW-Override: lock trailer.' },
       },
     },
   },
   {
     name: 'fbw_map_check',
     description:
-      'Ground a *.map.fbw airspace chart against real on-disk JS/TS/JSX/TSX relative imports (T0_MAP_GROUNDING). Returns matched files, observed cross-zone edges, and any undeclared drift.',
+      'Ground a *.map.fbw airspace chart against real on-disk polyglot imports (JS/TS/JSX/TSX, Python, Go, Rust) (T0_MAP_GROUNDING). Returns matched files, observed cross-zone edges, and any undeclared drift.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -137,6 +172,7 @@ export const FBW_MCP_TOOLS: readonly McpToolDefinition[] = [
       type: 'object',
       properties: {
         repoRoot: { type: 'string', description: 'Repository root directory (defaults to cwd).' },
+        remote: { type: 'string', description: 'Optional Git remote name (e.g. origin) for serverless remote-CAS refs/fbw/tower.' },
       },
     },
   },
@@ -148,6 +184,7 @@ export const FBW_MCP_TOOLS: readonly McpToolDefinition[] = [
       type: 'object',
       properties: {
         repoRoot: { type: 'string', description: 'Repository root directory (defaults to cwd).' },
+        remote: { type: 'string', description: 'Optional Git remote name (e.g. origin) for serverless remote-CAS refs/fbw/tower.' },
         message: { type: 'string', description: 'Human-readable NOTAM notice.' },
         kind: {
           type: 'string',
@@ -171,6 +208,7 @@ export const FBW_MCP_TOOLS: readonly McpToolDefinition[] = [
       type: 'object',
       properties: {
         repoRoot: { type: 'string', description: 'Repository root directory (defaults to cwd).' },
+        remote: { type: 'string', description: 'Optional Git remote name (e.g. origin) for serverless remote-CAS refs/fbw/tower.' },
         targetId: { type: 'string', description: 'Flight ID or clearance ID to release.' },
         outcome: {
           type: 'string',
@@ -195,6 +233,8 @@ export const FBW_MCP_TOOLS: readonly McpToolDefinition[] = [
         adapter: { type: 'string', enum: ['dry-run', 'shell'], description: 'Execution adapter (default: dry-run).' },
         applyToRepo: { type: 'boolean', description: 'Fast-forward landed commits onto repo HEAD (default: false).' },
         tower: { type: 'boolean', description: 'Enable Control Tower clearance + VFR GO_AROUND (default: true).' },
+        towerRemote: { type: 'string', description: 'Optional Git remote name (e.g. origin) for serverless remote-CAS Tower.' },
+        gitNotes: { type: 'boolean', description: 'Attach fbw-commit-proof/v1 notes to refs/notes/fbw on landed commits (default: true).' },
         maxGoArounds: { type: 'number', description: 'Maximum autonomous GO_AROUND attempts (default: 2).' },
         strictMap: { type: 'boolean', description: 'Enforce strict T0 map grounding (default: true).' },
         requireProof: { type: 'boolean', description: 'Require PROVEN T0-T6 certificate before takeoff (default: true).' },
@@ -277,8 +317,78 @@ async function executeMcpTool(name: string, rawArgs: unknown): Promise<{ readonl
         coldAgent,
         outDir: getString(args, 'outDir'),
         force: getBool(args, 'force', false),
+        installHooks: getBool(args, 'installHooks', false),
+        syncGitAttributes: getBool(args, 'syncGitAttributes', false),
       });
       return { text: JSON.stringify(res, null, 2) };
+    }
+
+    if (name === 'fbw_hooks_install') {
+      const action = getString(args, 'action') ?? 'status';
+      const repoRoot = path.resolve(getString(args, 'repoRoot') ?? process.cwd());
+      if (action === 'status') {
+        return { text: JSON.stringify(getGitHooksStatus(repoRoot), null, 2) };
+      }
+      if (action === 'uninstall') {
+        return { text: JSON.stringify(uninstallGitHooks(repoRoot), null, 2) };
+      }
+      if (action === 'install') {
+        const fbwDir = validateSafeFbwDir(getString(args, 'fbwDir') ?? 'fbw');
+        const envPath = path.join(repoRoot, fbwDir, 'repo.envelope.fbw');
+        const mapPath = path.join(repoRoot, fbwDir, 'repo.map.fbw');
+        let locks: string[] = [];
+        if (fs.existsSync(envPath)) {
+          const parsedEnv = loadProgramFile(envPath, { repoRoot });
+          locks = (parsedEnv.envelopes[0]?.locks ?? []).map(normalizePosix).filter(Boolean);
+        }
+        const compiledMap = fs.existsSync(mapPath) ? loadMapFromFile(mapPath, repoRoot) : null;
+        const res = installGitHooks(
+          {
+            repoRoot,
+            force: getBool(args, 'force', false),
+            syncGitAttributes: getBool(args, 'syncGitAttributes', false),
+            fbwDir,
+          },
+          compiledMap,
+          locks
+        );
+        return { text: JSON.stringify(res, null, 2) };
+      }
+      throw new FbwError('E_CLI', `Unknown action "${action}" (expected install|status|uninstall)`);
+    }
+
+    if (name === 'fbw_verify_commit') {
+      const repoRoot = path.resolve(getString(args, 'repoRoot') ?? process.cwd());
+      const range = getString(args, 'range') ?? 'HEAD';
+      const envArg = getString(args, 'envelopePath');
+      const mapArg = getString(args, 'mapPath');
+      const envFile = envArg ? path.resolve(repoRoot, envArg) : path.join(repoRoot, 'fbw', 'repo.envelope.fbw');
+      const mapFile = mapArg ? path.resolve(repoRoot, mapArg) : path.join(repoRoot, 'fbw', 'repo.map.fbw');
+      if (envArg !== undefined && !fs.existsSync(envFile)) {
+        throw new FbwError('E_CLI', `Explicit envelopePath not found: ${envFile}`);
+      }
+      if (mapArg !== undefined && !fs.existsSync(mapFile)) {
+        throw new FbwError('E_CLI', `Explicit mapPath not found: ${mapFile}`);
+      }
+      let locks: string[] = [];
+      let measureLoc: number | null = null;
+      if (fs.existsSync(envFile)) {
+        const parsedEnv = loadProgramFile(envFile, { repoRoot });
+        const env0 = parsedEnv.envelopes[0];
+        if (env0) {
+          locks = (env0.locks ?? []).map(normalizePosix).filter(Boolean);
+          measureLoc = env0.measureLoc ?? null;
+        }
+      }
+      const compiledMap = fs.existsSync(mapFile) ? loadMapFromFile(mapFile, repoRoot) : null;
+      const res = verifyCommitRange(repoRoot, range, {
+        locks,
+        measureLoc,
+        compiledMap,
+        requireProof: getBool(args, 'requireProof', false),
+        allowOverride: getBool(args, 'allowOverride', false),
+      });
+      return { text: JSON.stringify(res, null, 2), isError: !res.ok };
     }
 
     if (name === 'fbw_map_check') {
@@ -417,7 +527,10 @@ async function executeMcpTool(name: string, rawArgs: unknown): Promise<{ readonl
 
     if (name === 'fbw_tower_status') {
       const repoRoot = path.resolve(getString(args, 'repoRoot') ?? process.cwd());
-      const tower = new ControlTower(repoRoot);
+      const remote = getString(args, 'remote');
+      const tower = remote
+        ? new ControlTower(repoRoot, new GitRemoteCasTowerStore(repoRoot, { remote }))
+        : new ControlTower(repoRoot);
       return { text: JSON.stringify(tower.getStatus(), null, 2) };
     }
 
@@ -433,7 +546,10 @@ async function executeMcpTool(name: string, rawArgs: unknown): Promise<{ readonl
       const zones = Array.isArray(args['zones'])
         ? args['zones'].filter((z): z is string => typeof z === 'string' && z.trim().length > 0)
         : [];
-      const tower = new ControlTower(repoRoot);
+      const remote = getString(args, 'remote');
+      const tower = remote
+        ? new ControlTower(repoRoot, new GitRemoteCasTowerStore(repoRoot, { remote }))
+        : new ControlTower(repoRoot);
       const notam = tower.postNotam({
         kind,
         flightId: null,
@@ -452,7 +568,10 @@ async function executeMcpTool(name: string, rawArgs: unknown): Promise<{ readonl
       if (rawOutcome !== 'RELEASED' && rawOutcome !== 'LANDED' && rawOutcome !== 'ABORTED') {
         throw new FbwError('E_CLI', `Invalid outcome "${rawOutcome}" (expected RELEASED|LANDED|ABORTED)`);
       }
-      const tower = new ControlTower(repoRoot);
+      const remote = getString(args, 'remote');
+      const tower = remote
+        ? new ControlTower(repoRoot, new GitRemoteCasTowerStore(repoRoot, { remote }))
+        : new ControlTower(repoRoot);
       const released = tower.releaseClearance(targetId, rawOutcome, null, []);
       return {
         text: JSON.stringify({ ok: Boolean(released), released }, null, 2),
@@ -496,6 +615,8 @@ async function executeMcpTool(name: string, rawArgs: unknown): Promise<{ readonl
         applyToRepo: getBool(args, 'applyToRepo', false),
         noSoak: getBool(args, 'noSoak', true),
         tower: getBool(args, 'tower', true) ? 'local' : null,
+        towerRemote: getString(args, 'towerRemote') ?? null,
+        gitNotes: getBool(args, 'gitNotes', true),
         maxGoArounds,
       });
       return {

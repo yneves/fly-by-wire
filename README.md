@@ -1,6 +1,6 @@
-# Fly-by-Wire (`*.fbw`)
+# Fly-by-Wire (`git fly` / `*.fbw`)
 
-**A declarative progression language, grounded repository airspace mapper, composable reuse suite, closed-loop Air Traffic Control Tower, multi-airport federation engine, exhaustive finite-state formal prover (`T0`–`T9` with TLA+ & SMT-LIB2 exporters), and isolated Git worktree Conductor runtime for agentic software engineering.**
+**A Git-native progression language (`git fly`), polyglot repository airspace mapper (JS/TS, Python, Go, Rust), proof-carrying Git commit protocol (`FBW-*` trailers & `refs/notes/fbw`), serverless remote-CAS Air Traffic Control Tower (`refs/fbw/tower`), multi-airport federation engine, exhaustive formal provers (`T0`–`T9` with TLA+ & SMT-LIB2), Git enforcement hooks, isolated worktree Conductor, and 13-tool MCP server for agentic software engineering.**
 
 Companion implementation to the interactive essay at [yneves.com/fly-by-wire](https://yneves.com/fly-by-wire).
 Zero runtime dependencies — strict erasable TypeScript executed natively by Node.js ESM (`>= 22.18`).
@@ -13,7 +13,7 @@ Coding agents are high-gain actuators operating over a shared repository. Prompt
 
 `*.fbw` separates **Score** from **Conductor** (like GitHub Actions YAML ↔ Runner):
 
-1. **Airspace Map (`*.map.fbw`)** — Declares repository zones, blast-radius tiers, causal `depends` DAG, `restricted` no-fly zones, and verification `beacon`s, grounded against real on-disk JS/TS/TSX/JSX relative imports (`fbw map-check`).
+1. **Airspace Map (`*.map.fbw`)** — Declares repository zones, blast-radius tiers, causal `depends` DAG, `restricted` no-fly zones, and verification `beacon`s, grounded against real on-disk polyglot imports (JS/TS/JSX/TSX, Python, Go, Rust) (`git fly map-check`).
 2. **Flight Progression (`*.fbw`)** — Declares a monotonic safety `envelope`, a typed `destination` on the map (or `frame`), static `lane` or generative `lanes = over glob(...)` ownership registers, multi-rate inner-loop `pulse`, dissimilar `vote` quorum, and barline progression with bounded recovery (`reset`, `split`, `back`, `manual`, `abort`) and cadence (`~soak >> land >> wake`).
 3. **Exhaustive Formal Prover (`fbw prove`)** — Model-checks the workflow's finite-state transition system across all possible agent outcomes *before* spending tokens, emitting a content-addressed **`flight-proof/v1`** certificate (plus optional **TLA+** `.tla`/`.cfg` and **SMT-LIB2** `QF_LIA` `.smt2` models for TLC / Z3).
 4. **Conductor Runtime (`fbw run`)** — Re-verifies the sealed proof and live repo map before takeoff, then executes each lane inside a detached `git worktree` and sanitized `env -i` sandbox with SHA-256 lock monitoring, ownership enforcement, error-hash flutter breakers, diff-LOC area-rule guards, dissimilar multi-channel voting, serial fast-forward landing, and an append-only NDJSON Flight Data Recorder (`fbw trace`).
@@ -31,9 +31,9 @@ pnpm install
 ### 1. Ground the repository airspace map & run closed-loop map-sync
 ```sh
 pnpm run map:check
-# MAP OK  map=fbw_core  zones=7  beacons=3  files=33  edges=18  undeclared=0
+# MAP OK  map=fbw_core  zones=7  beacons=3  files=36  edges=18  undeclared=0
 pnpm run map:sync
-# MAP SYNC CLEAN  map=fbw_core  matched=33  unmapped=0  undeclared=0  unusedDeps=1  emptyZones=0
+# MAP SYNC CLEAN  map=fbw_core  matched=36  unmapped=0  undeclared=0  unusedDeps=1  emptyZones=0
 ```
 
 ### 2. Formally prove flights (`T0`–`T6`) & multi-airport airspace mission (`T7`–`T9`)
@@ -137,54 +137,71 @@ Version 2.0 scales Fly-by-Wire from a single aircraft in one repo to **Air Traff
 
 ---
 
-## Attach to Existing Repos, IDEs & AI Agents (v2.1)
+## Git-Native Protocol (`git fly`, v2.2) & IDE/Agent Integration
 
-### Auto-Bootstrap Any Repository (`fbw init`)
-Attach Fly-by-Wire to an existing (or greenfield) Git repository with one command. `fbw init` scans real on-disk relative imports, condenses circular legacy folders via Tarjan SCC into an acyclic grounded `fbw/repo.map.fbw`, creates `fbw/repo.envelope.fbw` and `fbw/starter-flight.fbw`, wires `.gitignore`, and generates executable lane & dissimilar cold-audit runners for **`agy`**, **`claude`**, **`grok`**, **`codex`**, or **`shell`**:
+### 1. 10-Second Day-1 Setup (`git fly init --hooks --gitattributes`)
+Because `@yneves/fbw` ships a `git-fly` binary on `PATH`, Git natively dispatches every subcommand as **`git fly ...`**. One command bootstraps any **JS/TS, Python, Go, or Rust** repository with Tarjan SCC acyclic map condensation, executable `agy`/`claude`/`grok`/`codex`/`shell` presets, Git `pre-commit`/`pre-push` hooks, and `.gitattributes` zone/lock annotations:
 
 ```sh
-fbw init --repo /path/to/repo --agent agy --cold claude
-# Other presets:
-fbw init --agent claude --cold agy
-fbw init --agent grok --cold claude    # uses XAI_API_KEY
-fbw init --agent codex --cold claude
+git fly init --repo . --hooks --gitattributes --agent agy --cold claude
+git check-attr fbw-lock tests/spec/contract.test.ts   # fbw-lock: true
+git fly <flight.fbw> --tower --apply                  # shorthand for `git fly run`
 ```
 
-### Zero-Dependency MCP Server (`fbw mcp`) & Native Plugins
-`fbw mcp` starts a zero-dependency JSON-RPC 2.0 MCP stdio server (supporting both NDJSON and `Content-Length:` framing) exposing **11 tools** with full CLI operational parity: `fbw_init`, `fbw_map_check`, `fbw_map_sync`, `fbw_prove`, `fbw_airspace_prove`, `fbw_airspace_run`, `fbw_tower_status`, `fbw_tower_notam`, `fbw_tower_release`, `fbw_run`, and `fbw_trace`.
+### 2. Proof-Carrying Commits (`FBW-*` Trailers + `refs/notes/fbw` + `git fly verify`)
+Every landed commit stamps RFC-822 `FBW-*` trailers (`FBW-Flight`, `FBW-Lane`, `FBW-IR-Hash`, `FBW-Proof-Hash`, `FBW-Map-Hash`, `FBW-Theorems`, `FBW-Blast-Tier`) and attaches a full `fbw-commit-proof/v1` JSON certificate onto **`refs/notes/fbw`**. Verify any commit or range offline:
 
-- **Antigravity (`agy`) Plugin:** [`plugin/`](./plugin/) bundles `plugin.json`, `mcp_config.json` (`fly-by-wire-mcp`), `skills/fly-by-wire/SKILL.md`, `rules/AGENTS.md`, and a `PreToolUse` lock-guard hook (`hooks.json` + `hooks/lock-guard.sh`) that automatically blocks edits to paths locked in `fbw/repo.envelope.fbw`.
+```sh
+git fly verify main..HEAD --require-proof
+git push origin refs/notes/fbw
+```
+
+### 3. Serverless Distributed Control Tower (`--remote origin` / `refs/fbw/tower` CAS)
+Coordinate concurrent agents across laptops and CI runners using **only a standard Git remote** via atomic Compare-And-Swap (`git push --force-with-lease=refs/fbw/tower:<expectedOid>`):
+
+```sh
+git fly tower status --remote origin
+git fly run fbw/flight.fbw --tower-remote origin --apply
+```
+
+### 4. Zero-Dependency 13-Tool MCP Server (`git fly mcp` / `fbw mcp`) & Native Plugins
+`git fly mcp` (alias `fbw mcp`) starts a zero-dependency JSON-RPC 2.0 MCP stdio server (NDJSON + `Content-Length:` framing) exposing **13 tools** with full CLI parity: `fbw_init`, `fbw_hooks_install`, `fbw_verify_commit`, `fbw_map_check`, `fbw_map_sync`, `fbw_prove`, `fbw_airspace_prove`, `fbw_airspace_run`, `fbw_tower_status`, `fbw_tower_notam`, `fbw_tower_release`, `fbw_run`, and `fbw_trace`.
+
+- **Antigravity (`agy`) Plugin:** [`plugin/`](./plugin/) bundles `plugin.json`, `mcp_config.json` (`fly-by-wire-mcp`), `skills/fly-by-wire/SKILL.md`, `rules/AGENTS.md`, and a `PreToolUse` lock-guard hook (`hooks.json` + `hooks/lock-guard.sh`) that blocks edits to paths locked in `fbw/repo.envelope.fbw`.
 - **Claude Code / Cursor / Windsurf / VS Code:** Ready-to-use [`.claude-plugin/plugin.json`](./.claude-plugin/plugin.json) and [`.mcp.json`](./.mcp.json) ship at the repo root (`claude mcp add fly-by-wire-mcp -- npx -y @yneves/fbw mcp`).
 
 ---
 
-## CLI Reference
+## CLI Reference (`git fly` / `fbw`)
 
 ```sh
-fbw --version [--json]
-fbw init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir fbw] [--force] [--json]
-fbw mcp       (starts JSON-RPC 2.0 MCP stdio server)
-fbw map-check <map.fbw> [--repo <dir>] [--strict] [--json]
-fbw map-sync  <map.fbw> [--repo <dir>] [--json]
-fbw prove     <flight.fbw|ir.json> [--map <map.fbw>] [--envelope <env.fbw>] [--repo <dir>] [--strict-map] [--out <proof.json>] [--tla <dir>] [--smt <file.smt2>] [--json]
-fbw check     <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--json]
-fbw compile   <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--out <ir.json>]
-fbw run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--tower] [--max-go-arounds <n>] [--lease-ttl <ms>] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
-fbw trace     <flight-log.ndjson>
-fbw tower     status|notam|release|serve [arg] [--repo <dir>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--kind ADVISORY] [--json]
-fbw airspace  check|prove|compile|run <airspace.fbw|ir.json> [--root <dir>] [--out <file>] [--tla <dir>] [--smt <file.smt2>] [--adapter shell|dry-run] [--apply] [--no-soak] [--strict-map] [--require-proof] [--log <dir>] [--json]
+git fly --version [--json]
+git fly <flight.fbw|mission.airspace.fbw> [run flags...]
+git fly init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir fbw] [--hooks] [--gitattributes] [--force] [--json]
+git fly hooks     install|status|uninstall|pre-commit|pre-push [--repo <dir>] [--out-dir fbw] [--gitattributes] [--remote origin] [--require-proof] [--force] [--json]
+git fly verify    [rev-range] [--repo <dir>] [--envelope <env.fbw>] [--map <map.fbw>] [--out-dir fbw] [--require-proof] [--allow-override] [--json]
+git fly mcp       (starts zero-dependency 13-tool JSON-RPC 2.0 MCP stdio server)
+git fly map-check <map.fbw> [--repo <dir>] [--strict] [--json]
+git fly map-sync  <map.fbw> [--repo <dir>] [--json]
+git fly prove     <flight.fbw|ir.json> [--map <map.fbw>] [--envelope <env.fbw>] [--repo <dir>] [--strict-map] [--out <proof.json>] [--tla <dir>] [--smt <file.smt2>] [--json]
+git fly check     <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--json]
+git fly compile   <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--out <ir.json>]
+git fly run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--tower] [--tower-remote origin] [--max-go-arounds <n>] [--lease-ttl <ms>] [--no-git-notes] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
+git fly trace     <flight-log.ndjson>
+git fly tower     status|notam|release|serve [arg] [--repo <dir>] [--remote <origin>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--kind ADVISORY] [--json]
+git fly airspace  check|prove|compile|run <airspace.fbw|ir.json> [--root <dir>] [--out <file>] [--tla <dir>] [--smt <file.smt2>] [--adapter shell|dry-run] [--apply] [--no-soak] [--strict-map] [--require-proof] [--log <dir>] [--json]
 ```
 
 ---
 
 ## Project Layout
 
-- [`SPEC.md`](./SPEC.md) — Complete v2.1 EBNF grammar, reuse semantics, Control Tower & VFR Go-Around spec, multi-airport `airspace.fbw` grammar, `T0`–`T9` formal proofs, `fbw init` / MCP / plugin contract, and runtime semantics.
-- [`bin/fbw.ts`](./bin/fbw.ts) — CLI entrypoint (native Node.js erasable TypeScript).
-- [`src/`](./src/) — Canonical domain types, lexer, parser, secure `use` loader, template/`auto_waves` expander, airspace compiler, Phase-1 expander, static Preflight checker, map grounder & closed-loop `map-sync`, `T0`–`T6` and `T7`–`T9` formal provers + TLA+/SMT-LIB2 exporters, IR serializer/validator, git worktree sandbox, Control Tower + loopback HTTP server, Conductor runtime + En-Route airspace runner, NDJSON Flight Data Recorder, ASCII trace renderer, repo bootstrapper (`src/init.ts`), and zero-dep MCP stdio server (`src/mcp.ts`).
+- [`SPEC.md`](./SPEC.md) — Complete v2.2 EBNF grammar, reuse semantics, Control Tower & VFR Go-Around spec, multi-airport `airspace.fbw` grammar, `T0`–`T9` formal proofs, `git fly` Git-native protocol (trailers, `refs/notes/fbw`, remote-CAS Tower, hooks, polyglot `T0`), 13-tool MCP server, and runtime semantics.
+- [`bin/fbw.ts`](./bin/fbw.ts) & [`bin/git-fly.ts`](./bin/git-fly.ts) — Native CLI and `git fly` Git subcommand entrypoints (Node.js erasable TypeScript).
+- [`src/`](./src/) — Canonical domain types (`FBW_VERSION` SSOT), lexer, parser, secure `use` loader, template/`auto_waves` expander, airspace compiler, Phase-1 expander, static Preflight checker, polyglot map grounder (JS/TS, Python, Go, Rust) & closed-loop `map-sync`, `T0`–`T6` and `T7`–`T9` formal provers + TLA+/SMT-LIB2 exporters, IR serializer/validator, git worktree sandbox, Control Tower + serverless Git remote-CAS Tower + loopback HTTP server, Git-native trailers/notes/verify/hooks (`src/git-native.ts`), Conductor runtime + En-Route airspace runner, NDJSON Flight Data Recorder, ASCII trace renderer, repo bootstrapper (`src/init.ts`), and zero-dep 13-tool MCP stdio server (`src/mcp.ts`).
 - [`plugin/`](./plugin/) & [`.claude-plugin/`](./.claude-plugin/) — Publishable Antigravity plugin bundle (MCP server, skill, always-on rules, `PreToolUse` envelope lock guard) and Claude Code / IDE plugin manifests.
 - [`examples/`](./examples/) — Grounded repository envelope ([`repo.envelope.fbw`](./examples/repo.envelope.fbw)), self-grounded codebase map ([`repo.map.fbw`](./examples/repo.map.fbw)), formally proven destination flight ([`proven-flight.fbw`](./examples/proven-flight.fbw)), v1.2 reuse dogfood flight ([`reuse-flight.fbw`](./examples/reuse-flight.fbw)) + shared library ([`examples/lib/`](./examples/lib/)), v2.0 multi-airport airspace mission ([`airspace.fbw`](./examples/airspace.fbw)), static flight ([`static-flight.fbw`](./examples/static-flight.fbw)), and generative fan-out flight ([`generative-flight.fbw`](./examples/generative-flight.fbw)).
-- [`tests/`](./tests/) — End-to-end unit, v1.2 reuse/security, v2.0 Control Tower / live VFR Go-Around / multi-airport Git mission, v2.1 `fbw init` / MCP stdio / plugin hook, cross-artifact cohesion gate, formal prover, exporter, CLI, anti-forgery, and real git worktree runtime tests.
+- [`tests/`](./tests/) — End-to-end unit, v1.2 reuse/security, v2.0 Control Tower / live VFR Go-Around / multi-airport Git mission, v2.1 `fbw init` / MCP stdio / plugin hook, v2.2 `git fly` polyglot `T0` / proof-carrying commits / remote-CAS Tower / Git hooks, cross-artifact cohesion gate, formal prover, exporter, CLI, anti-forgery, and real git worktree runtime tests.
 
 ## License
 
