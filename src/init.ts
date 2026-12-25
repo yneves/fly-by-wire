@@ -545,8 +545,8 @@ export function initRepository(opts: InitRepoOptions = {}): InitRepoResult {
 
   const mapLines: string[] = [
     `# Auto-grounded Fly-by-Wire airspace map for ${path.basename(repoRoot)}`,
-    `# Re-verify after edits with: fbw map-check ${outRel}/repo.map.fbw --repo . --strict`,
-    `# Sync drift suggestions with: fbw map-sync ${outRel}/repo.map.fbw --repo .`,
+    `# Re-verify after edits with: git fly map-check ${outRel}/repo.map.fbw --repo . --strict`,
+    `# Sync drift suggestions with: git fly map-sync ${outRel}/repo.map.fbw --repo .`,
     `map ${mapName} {`,
   ];
   for (const z of finalZones) {
@@ -580,9 +580,9 @@ envelope repo {
 
   const starterFlightSource = `# Starter Fly-by-Wire flight wired to ${agent} (lanes) + ${coldAgent} (blind cold audit)
 # Prove before takeoff:
-#   fbw prove ${outRel}/starter-flight.fbw --envelope ${outRel}/repo.envelope.fbw --map ${outRel}/repo.map.fbw --repo . --strict-map
+#   git fly prove ${outRel}/starter-flight.fbw --envelope ${outRel}/repo.envelope.fbw --map ${outRel}/repo.map.fbw --repo . --strict-map
 # Fly under Control Tower:
-#   fbw run ${outRel}/starter-flight.fbw --envelope ${outRel}/repo.envelope.fbw --map ${outRel}/repo.map.fbw --repo . --strict-map --require-proof --tower --adapter dry-run --no-soak
+#   git fly run ${outRel}/starter-flight.fbw --envelope ${outRel}/repo.envelope.fbw --map ${outRel}/repo.map.fbw --repo . --strict-map --require-proof --tower --adapter dry-run --no-soak
 flight starter_flight in repo {
   destination initial_change_verified on ${mapName} {
     reach    [${reachZone}]${hasSpecsZone ? '\n    preserve [specs]' : ''}

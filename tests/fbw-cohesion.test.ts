@@ -3,124 +3,152 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import {
-  ControlTower,
-  FBW_MCP_TOOLS,
-  FBW_MINOR_VERSION,
-  FBW_VERSION,
-  handleMcpRequest,
-} from '../src/index.ts';
+import { ControlTower, FBW_MINOR_VERSION, FBW_VERSION } from '../src/index.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
-const BIN_PATH = path.join(REPO_ROOT, 'bin', 'fbw.ts');
+const GIT_FLY_BIN = path.join(REPO_ROOT, 'bin', 'git-fly.ts');
+const FBW_BIN = path.join(REPO_ROOT, 'bin', 'fbw.ts');
 
-const EXPECTED_MCP_TOOLS = [
-  'fbw_init',
-  'fbw_hooks_install',
-  'fbw_verify_commit',
-  'fbw_map_check',
-  'fbw_map_sync',
-  'fbw_prove',
-  'fbw_airspace_prove',
-  'fbw_airspace_run',
-  'fbw_tower_status',
-  'fbw_tower_notam',
-  'fbw_tower_release',
-  'fbw_run',
-  'fbw_trace',
+const CANONICAL_COMMANDS = [
+  'init',
+  'hooks',
+  'verify',
+  'map-check',
+  'map-sync',
+  'prove',
+  'check',
+  'compile',
+  'run',
+  'trace',
+  'tower',
+  'airspace',
 ] as const;
 
-describe('Cross-artifact cohesion gate (v2.2 SSOT, git-fly CLI<->MCP parity, manifests, docs)', () => {
-  it('enforces single-source-of-truth version parity across code, CLI, MCP, package, plugins, and SPEC', async () => {
+describe('Cross-artifact cohesion gate (v2.3 git-fly-first SSOT, subtraction ledger, CLI symmetry, docs)', () => {
+  it('enforces single-source-of-truth version parity across code, git-fly/fbw CLIs, package.json, and SPEC', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')) as {
       version: string;
       bin: Record<string, string>;
       exports: Record<string, string>;
-    };
-    const agyPlugin = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'plugin/plugin.json'), 'utf8')) as {
-      version: string;
-      name: string;
-    };
-    const claudePlugin = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, '.claude-plugin/plugin.json'), 'utf8')) as {
-      version: string;
-      name: string;
+      files: string[];
     };
 
     expect(pkg.version).toBe(FBW_VERSION);
-    expect(agyPlugin.version).toBe(FBW_VERSION);
-    expect(claudePlugin.version).toBe(FBW_VERSION);
     expect(FBW_VERSION.startsWith(FBW_MINOR_VERSION.slice(1))).toBe(true);
 
-    // CLI --version --json matches SSOT
-    const cliVersionRaw = execFileSync(process.execPath, [BIN_PATH, '--version', '--json'], { encoding: 'utf8' });
-    const cliVersion = JSON.parse(cliVersionRaw) as { name: string; version: string; minor: string };
-    expect(cliVersion).toEqual({ name: '@yneves/fbw', version: FBW_VERSION, minor: FBW_MINOR_VERSION });
+    // Both `git-fly` (primary) and `fbw` (alias) match SSOT
+    for (const binPath of [GIT_FLY_BIN, FBW_BIN]) {
+      const cliVersionRaw = execFileSync(process.execPath, [binPath, '--version', '--json'], { encoding: 'utf8' });
+      const cliVersion = JSON.parse(cliVersionRaw) as { name: string; version: string; minor: string };
+      expect(cliVersion).toEqual({ name: '@yneves/fbw', version: FBW_VERSION, minor: FBW_MINOR_VERSION });
+    }
 
-    // MCP initialize serverInfo matches SSOT
-    const initResp = await handleMcpRequest({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
-    const info = (initResp?.result as { serverInfo: { name: string; version: string } }).serverInfo;
-    expect(info).toEqual({ name: 'fly-by-wire-mcp', version: FBW_VERSION });
+    // `git-fly` is primary binary and executable; `fbw` remains a compatible alias
+    expect(Object.keys(pkg.bin)[0]).toBe('git-fly');
+    expect(pkg.bin['git-fly']).toBe('./bin/git-fly.ts');
+    expect(pkg.bin['fbw']).toBe('./bin/fbw.ts');
+    expect(fs.statSync(path.join(REPO_ROOT, 'bin/git-fly.ts')).mode & 0o111).not.toBe(0);
+    expect(fs.statSync(path.join(REPO_ROOT, 'bin/fbw.ts')).mode & 0o111).not.toBe(0);
 
-    // Subpath exports & binaries resolve to real executable files on disk
-    for (const key of ['.', './git-native', './init', './mcp', './runtime', './trace']) {
+    // Subpath exports resolve to real files on disk (and ./mcp is removed)
+    expect(pkg.exports['./mcp']).toBeUndefined();
+    for (const key of ['.', './git-native', './init', './runtime', './trace']) {
       const target = pkg.exports[key];
       expect(target, `Missing package.json export "${key}"`).toBeTruthy();
       expect(fs.existsSync(path.join(REPO_ROOT, String(target)))).toBe(true);
     }
-    expect(pkg.bin['git-fly']).toBe('./bin/git-fly.ts');
-    expect(fs.statSync(path.join(REPO_ROOT, 'bin/git-fly.ts')).mode & 0o111).not.toBe(0);
 
     // SPEC.md matches current minor version
     const spec = fs.readFileSync(path.join(REPO_ROOT, 'SPEC.md'), 'utf8');
     expect(spec).toContain(`Specification ${FBW_MINOR_VERSION}`);
     expect(spec).not.toContain('Specification v2.0');
     expect(spec).not.toContain('Specification v2.1');
+    expect(spec).not.toContain('Specification v2.2');
   });
 
-  it('enforces full 13-tool CLI<->MCP symmetry across code, SPEC, README, plugin README, and SKILL.md', () => {
-    const toolNames = FBW_MCP_TOOLS.map((t) => t.name);
-    expect(toolNames).toEqual([...EXPECTED_MCP_TOOLS]);
+  it('enforces subtraction ledger: IDE plugins & MCP server are completely removed across disk, CLI, package, CI, and docs', () => {
+    for (const deletedPath of ['plugin', '.claude-plugin', '.mcp.json', 'src/mcp.ts']) {
+      expect(fs.existsSync(path.join(REPO_ROOT, deletedPath)), `Deleted path resurrected: ${deletedPath}`).toBe(false);
+    }
 
-    const docsToCheck = [
-      'SPEC.md',
+    // `git fly mcp` must exit non-zero as an unknown subcommand
+    expect(() => execFileSync(process.execPath, [GIT_FLY_BIN, 'mcp'], { stdio: 'pipe' })).toThrow();
+
+    // Zero leftover MCP or IDE plugin references across core surfaces
+    const bannedPattern = /\bmcp\b|claude-plugin|lock-guard\.sh|PreToolUse|fly-by-wire-mcp|FBW_MCP_TOOLS|handleMcpRequest/i;
+    const surfaces = [
+      'package.json',
       'README.md',
-      'plugin/README.md',
-      'plugin/skills/fly-by-wire/SKILL.md',
+      'SPEC.md',
+      '.github/workflows/ci.yml',
+      'src/cli.ts',
+      'src/index.ts',
+      'src/types.ts',
+      'examples/repo.map.fbw',
+      'examples/reuse-flight.fbw',
     ];
+    for (const rel of surfaces) {
+      const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+      expect(content, `${rel} contains banned plugin/MCP reference`).not.toMatch(bannedPattern);
+      expect(content, `${rel} leaked local developer home path`).not.toContain('/Users/');
+      expect(content, `${rel} contains dead plugin:// URI`).not.toContain('plugin://');
+    }
+  });
+
+  it('enforces git-fly-first CLI command symmetry across --help, README.md, and SPEC.md', () => {
+    const helpOut = execFileSync(process.execPath, [GIT_FLY_BIN, '--help'], { encoding: 'utf8' });
+    expect(helpOut).toContain(`git fly — Fly-by-Wire ${FBW_MINOR_VERSION} (${FBW_VERSION})`);
+
+    const docsToCheck = ['SPEC.md', 'README.md'];
+    for (const cmd of CANONICAL_COMMANDS) {
+      expect(helpOut, `CLI --help missing "${cmd}"`).toContain(`git fly ${cmd}`);
+      for (const rel of docsToCheck) {
+        const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+        expect(content, `${rel} missing "git fly ${cmd}"`).toContain(`git fly ${cmd}`);
+      }
+    }
+
     for (const rel of docsToCheck) {
       const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
-      for (const tool of EXPECTED_MCP_TOOLS) {
-        expect(content, `${rel} missing MCP tool "${tool}"`).toContain(tool);
-      }
       expect(content, `${rel} contains legacy events.ndjson`).not.toContain('events.ndjson');
-      expect(content, `${rel} contains stale 9-tool count`).not.toMatch(/exposing 9 (?:zero-dependency )?tools/);
     }
-  });
 
-  it('enforces zero local-home leaks, plain-markdown rules, executable hook, and clean source banners', () => {
-    const trackedManifests = [
-      'package.json',
-      'plugin/plugin.json',
-      'plugin/mcp_config.json',
-      'plugin/hooks.json',
-      'plugin/hooks/lock-guard.sh',
-      '.claude-plugin/plugin.json',
-      '.mcp.json',
-      '.github/workflows/ci.yml',
+    // No legacy `fbw <subcommand>` invocations anywhere in docs, CLI, init, tower, airspace-runtime, or examples
+    const legacyFbwSubcmd = /\bfbw (init|hooks|verify|map-check|map-sync|prove|check|compile|run|trace|tower|airspace)\b/;
+    const gitFlyFirstFiles = [
+      'README.md',
+      'SPEC.md',
+      'src/cli.ts',
+      'src/init.ts',
+      'src/tower.ts',
+      'src/airspace-runtime.ts',
+      'examples/repo.map.fbw',
+      'examples/proven-flight.fbw',
+      'examples/reuse-flight.fbw',
+      'examples/airspace.fbw',
     ];
-    for (const rel of trackedManifests) {
+    for (const rel of gitFlyFirstFiles) {
       const text = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
-      expect(text, `${rel} leaked local developer home path`).not.toContain('/Users/');
-      expect(text, `${rel} contains dead plugin:// URI`).not.toContain('plugin://');
+      expect(text, `${rel} still emits/documents legacy "fbw <subcmd>" instead of "git fly <subcmd>"`).not.toMatch(
+        legacyFbwSubcmd
+      );
     }
 
-    // Antigravity plugin rules/AGENTS.md must never start with YAML frontmatter
-    const rules = fs.readFileSync(path.join(REPO_ROOT, 'plugin/rules/AGENTS.md'), 'utf8');
-    expect(rules.startsWith('---\n')).toBe(false);
-
-    // Lock-guard hook must be executable
-    const hookStat = fs.statSync(path.join(REPO_ROOT, 'plugin/hooks/lock-guard.sh'));
-    expect(hookStat.mode & 0o111).not.toBe(0);
+    // Tower missing-arg errors interpolate progName (`git fly`)
+    try {
+      execFileSync(process.execPath, [GIT_FLY_BIN, 'tower', 'notam'], { stdio: 'pipe', encoding: 'utf8' });
+      expect.unreachable('git fly tower notam without message should fail');
+    } catch (err) {
+      const stderr = String((err as { stderr?: Buffer | string }).stderr ?? '');
+      expect(stderr).toContain('git fly tower notam requires a message string');
+    }
+    try {
+      execFileSync(process.execPath, [GIT_FLY_BIN, 'tower', 'release'], { stdio: 'pipe', encoding: 'utf8' });
+      expect.unreachable('git fly tower release without target should fail');
+    } catch (err) {
+      const stderr = String((err as { stderr?: Buffer | string }).stderr ?? '');
+      expect(stderr).toContain('git fly tower release requires a flightId or clearanceId');
+    }
 
     // No stale hardcoded @yneves/fbw v2.0 banners in src/
     for (const ent of fs.readdirSync(path.join(REPO_ROOT, 'src'))) {
@@ -130,8 +158,8 @@ describe('Cross-artifact cohesion gate (v2.2 SSOT, git-fly CLI<->MCP parity, man
     }
   });
 
-  it('executes fbw_tower_release and fbw_airspace_run via MCP with full parity', async () => {
-    // 1. fbw_tower_release
+  it('executes git fly tower release and git fly airspace run end-to-end via CLI', () => {
+    // 1. git fly tower release
     const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'fbw-cohere-tower-'));
     try {
       execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'pipe' });
@@ -143,8 +171,8 @@ describe('Cross-artifact cohesion gate (v2.2 SSOT, git-fly CLI<->MCP parity, man
 
       const tower = new ControlTower(repo);
       const req = tower.requestClearance({
-        flightId: 'flight-mcp-release',
-        flightName: 'mcp_release_test',
+        flightId: 'flight-cli-release',
+        flightName: 'cli_release_test',
         irHash: '0'.repeat(64),
         mapHash: null,
         zones: ['core'],
@@ -153,39 +181,29 @@ describe('Cross-artifact cohesion gate (v2.2 SSOT, git-fly CLI<->MCP parity, man
       });
       expect(req.decision).toBe('CLEARED');
 
-      const relResp = await handleMcpRequest({
-        jsonrpc: '2.0',
-        id: 21,
-        method: 'tools/call',
-        params: {
-          name: 'fbw_tower_release',
-          arguments: { repoRoot: repo, targetId: 'flight-mcp-release', outcome: 'RELEASED' },
-        },
-      });
-      const relPayload = JSON.parse((relResp?.result as { content: { text: string }[] }).content[0]?.text ?? '{}') as {
-        ok: boolean;
-        released: { flightId: string } | null;
-      };
+      const relRaw = execFileSync(
+        process.execPath,
+        [GIT_FLY_BIN, 'tower', 'release', 'flight-cli-release', '--repo', repo, '--json'],
+        { encoding: 'utf8' }
+      );
+      const relPayload = JSON.parse(relRaw) as { ok: boolean; released: { flightId: string } | null };
       expect(relPayload.ok).toBe(true);
-      expect(relPayload.released?.flightId).toBe('flight-mcp-release');
+      expect(relPayload.released?.flightId).toBe('flight-cli-release');
       expect(tower.getStatus().clearances).toHaveLength(0);
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }
 
-    // 2. fbw_airspace_run error validation on invalid adapter
-    const badAirResp = await handleMcpRequest({
-      jsonrpc: '2.0',
-      id: 22,
-      method: 'tools/call',
-      params: {
-        name: 'fbw_airspace_run',
-        arguments: { airspacePath: path.join(REPO_ROOT, 'examples/airspace.fbw'), adapter: 'invalid-adapter' },
-      },
-    });
-    expect((badAirResp?.result as { isError?: boolean }).isError).toBe(true);
+    // 2. git fly airspace run rejects invalid adapter
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [GIT_FLY_BIN, 'airspace', 'run', path.join(REPO_ROOT, 'examples/airspace.fbw'), '--adapter', 'invalid-adapter'],
+        { stdio: 'pipe' }
+      )
+    ).toThrow();
 
-    // 3. fbw_airspace_run happy path with relative airspacePath resolved against airspaceRoot
+    // 3. git fly <mission.airspace.fbw> shorthand happy path
     const airRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'fbw-cohere-airspace-'));
     try {
       const mkAirport = (name: string): void => {
@@ -215,8 +233,9 @@ describe('Cross-artifact cohesion gate (v2.2 SSOT, git-fly CLI<->MCP parity, man
       };
       mkAirport('core');
       mkAirport('app');
+      const missionPath = path.join(airRoot, 'mission.airspace.fbw');
       fs.writeFileSync(
-        path.join(airRoot, 'mission.airspace.fbw'),
+        missionPath,
         `airspace demo_air {
   airport core repo "./repos/core" map "repo.map.fbw" envelope "repo.envelope.fbw"
   airport app  repo "./repos/app"  map "repo.map.fbw" envelope "repo.envelope.fbw"
@@ -243,27 +262,23 @@ mission ship_demo over demo_air {
         'utf8'
       );
 
-      const okAirResp = await handleMcpRequest({
-        jsonrpc: '2.0',
-        id: 23,
-        method: 'tools/call',
-        params: {
-          name: 'fbw_airspace_run',
-          arguments: {
-            airspaceRoot: airRoot,
-            airspacePath: 'mission.airspace.fbw',
-            adapter: 'dry-run',
-            strictMap: true,
-            requireProof: true,
-            noSoak: true,
-          },
-        },
-      });
-      expect((okAirResp?.result as { isError?: boolean }).isError).toBeUndefined();
-      const okPayload = JSON.parse((okAirResp?.result as { content: { text: string }[] }).content[0]?.text ?? '{}') as {
-        status: string;
-        slotOrder: string[];
-      };
+      const okAirRaw = execFileSync(
+        process.execPath,
+        [
+          GIT_FLY_BIN,
+          missionPath,
+          '--root',
+          airRoot,
+          '--adapter',
+          'dry-run',
+          '--strict-map',
+          '--require-proof',
+          '--no-soak',
+          '--json',
+        ],
+        { encoding: 'utf8' }
+      );
+      const okPayload = JSON.parse(okAirRaw) as { status: string; slotOrder: string[] };
       expect(okPayload.status).toBe('LANDED');
       expect(okPayload.slotOrder).toEqual(['core', 'app']);
     } finally {

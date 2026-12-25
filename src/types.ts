@@ -1674,11 +1674,11 @@ export interface AirspaceRunResult {
 }
 
 // ============================================================================
-// Fly-by-Wire Canonical Release Metadata, Repo Bootstrap (`fbw init`), Presets & MCP
+// Fly-by-Wire Canonical Release Metadata, Repo Bootstrap (`git fly init`) & Presets
 // ============================================================================
 
-export const FBW_VERSION = '2.2.0';
-export const FBW_MINOR_VERSION = 'v2.2';
+export const FBW_VERSION = '2.3.0';
+export const FBW_MINOR_VERSION = 'v2.3';
 
 export type AgentPresetName = 'agy' | 'claude' | 'grok' | 'codex' | 'shell';
 
@@ -1821,32 +1821,4 @@ export interface RemoteTowerStoreOptions {
   readonly remote?: string | undefined;
   readonly ref?: string | undefined;
   readonly maxRetries?: number | undefined;
-}
-
-export interface McpToolDefinition {
-  readonly name: string;
-  readonly description: string;
-  readonly inputSchema: {
-    readonly type: 'object';
-    readonly properties: Record<string, unknown>;
-    readonly required?: readonly string[] | undefined;
-  };
-}
-
-export interface McpJsonRpcRequest {
-  readonly jsonrpc?: string | undefined;
-  readonly id?: string | number | null | undefined;
-  readonly method: string;
-  readonly params?: Record<string, unknown> | undefined;
-}
-
-export interface McpJsonRpcResponse {
-  readonly jsonrpc: '2.0';
-  readonly id: string | number | null;
-  readonly result?: unknown;
-  readonly error?: {
-    readonly code: number;
-    readonly message: string;
-    readonly data?: unknown;
-  };
 }

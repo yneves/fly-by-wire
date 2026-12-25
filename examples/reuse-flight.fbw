@@ -12,7 +12,7 @@ map fbw_from_template from charts.layered_compiler(
   formal_paths:     ["src/map.ts", "src/prover.ts", "src/airspace-prover.ts", "src/exporters.ts"],
   ir_paths:         ["src/ir.ts"],
   runtime_paths:    ["src/sandbox.ts", "src/adapters.ts", "src/tower.ts", "src/git-native.ts", "src/runtime.ts", "src/airspace-runtime.ts"],
-  entry_paths:      ["src/init.ts", "src/mcp.ts", "src/cli.ts", "src/index.ts", "bin/fbw.ts", "bin/git-fly.ts"],
+  entry_paths:      ["src/init.ts", "src/cli.ts", "src/index.ts", "bin/git-fly.ts", "bin/fbw.ts"],
   spec_paths:       ["tests/*.test.ts", "SPEC.md"]
 )
 

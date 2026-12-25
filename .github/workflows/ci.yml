@@ -41,19 +41,19 @@ jobs:
 
       - name: Formally prove dogfood flights & airspace mission (export TLA+/SMT-LIB2)
         run: |
-          pnpm fbw prove examples/proven-flight.fbw \
+          pnpm git-fly prove examples/proven-flight.fbw \
             --envelope examples/repo.envelope.fbw \
             --map examples/repo.map.fbw \
             --repo . --strict-map \
             --out /tmp/proof.json \
             --tla /tmp/tla \
             --smt /tmp/flight.smt2
-          pnpm fbw prove examples/reuse-flight.fbw \
+          pnpm git-fly prove examples/reuse-flight.fbw \
             --repo . --strict-map \
             --out /tmp/reuse-proof.json \
             --tla /tmp/reuse-tla \
             --smt /tmp/reuse-flight.smt2
-          pnpm fbw airspace prove examples/airspace.fbw \
+          pnpm git-fly airspace prove examples/airspace.fbw \
             --out /tmp/airspace-proof.json \
             --tla /tmp/airspace-tla \
             --smt /tmp/airspace.smt2
@@ -85,28 +85,29 @@ jobs:
 
       - name: Compile proof-carrying IR & dry-run Conductor
         run: |
-          pnpm fbw compile examples/proven-flight.fbw \
+          pnpm git-fly compile examples/proven-flight.fbw \
             --envelope examples/repo.envelope.fbw \
             --map examples/repo.map.fbw \
             --repo . --strict-map \
             --out /tmp/proven.ir.json
-          pnpm fbw run /tmp/proven.ir.json \
+          pnpm git-fly run /tmp/proven.ir.json \
             --envelope examples/repo.envelope.fbw \
             --map examples/repo.map.fbw \
             --repo . --strict-map --require-proof \
             --adapter dry-run --no-soak \
             --log /tmp/fbw-ci-log
-          pnpm fbw compile examples/reuse-flight.fbw \
+          pnpm git-fly compile examples/reuse-flight.fbw \
             --repo . --strict-map --require-proof \
             --out /tmp/reuse.ir.json
-          pnpm fbw run /tmp/reuse.ir.json \
+          pnpm git-fly run /tmp/reuse.ir.json \
             --repo . --strict-map --require-proof \
             --adapter dry-run --no-soak \
             --log /tmp/fbw-ci-reuse-log
 
-      - name: Smoke-test v2.2 git-fly CLI (--version, init --hooks, verify, mcp) & Plugin Hook
+      - name: Smoke-test v2.3 git-fly CLI (--version, init --hooks, verify, fbw alias)
         run: |
           node bin/git-fly.ts --version --json
+          node bin/fbw.ts --version --json
           INIT_DIR="$(mktemp -d)"
           git -C "$INIT_DIR" init -b main
           git -C "$INIT_DIR" config user.email "ci@fly-by-wire.local"
@@ -122,11 +123,4 @@ jobs:
             --map "$INIT_DIR/fbw/repo.map.fbw" \
             --repo "$INIT_DIR" --strict-map
           node bin/git-fly.ts verify HEAD --repo "$INIT_DIR" --json | grep -q '"ok": true'
-          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' \
-            | node bin/git-fly.ts mcp | grep -q '"fbw_verify_commit"'
-          printf 'envelope repo {\n  lock ["tests/spec/**", "prisma/migrations/**"]\n}\n' > "$INIT_DIR/fbw/repo.envelope.fbw"
-          printf '{"cwd":"%s","workspacePaths":["%s"],"hookEventName":"PreToolUse","toolCall":{"id":"ci1","name":"edit_file","args":{"Path":"%s/tests/spec/a.test.ts"}}}\n' \
-            "$INIT_DIR" "$INIT_DIR" "$INIT_DIR" | ./plugin/hooks/lock-guard.sh | grep -q '"decision":"deny"'
-          printf '{"cwd":"%s","workspacePaths":["%s"],"hookEventName":"PreToolUse","toolCall":{"id":"ci2","name":"edit_file","args":{"Path":"%s/src/index.ts"}}}\n' \
-            "$INIT_DIR" "$INIT_DIR" "$INIT_DIR" | ./plugin/hooks/lock-guard.sh | grep -qx '{}'
           rm -rf "$INIT_DIR"

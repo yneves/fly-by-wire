@@ -1,0 +1,162 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  AGENT_PRESETS,
+  compileFlightFile,
+  defaultColdAgentFor,
+  initRepository,
+  proveFlight,
+} from '../src/index.ts';
+
+const REPO_ROOT = path.resolve(import.meta.dirname, '..');
+const GIT_FLY_BIN = path.join(REPO_ROOT, 'bin', 'git-fly.ts');
+
+const tempDirs: string[] = [];
+
+function makeTempGitRepo(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.email', 'fbw-test@example.com'], { cwd: dir, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.name', 'FBW Test'], { cwd: dir, stdio: 'pipe' });
+  return dir;
+}
+
+function writeRel(root: string, rel: string, content: string): void {
+  const abs = path.join(root, rel);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, content, 'utf8');
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir && fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe('git fly init — repo bootstrap & agent presets', () => {
+  it('bootstraps an existing multi-folder TypeScript repo into a strictly grounded map & PROVEN starter flight', () => {
+    const repo = makeTempGitRepo('fbw-init-clean-');
+    writeRel(repo, 'src/types.ts', 'export interface Item { id: string }\n');
+    writeRel(repo, 'src/core/calc.ts', "import type { Item } from '../types.ts';\nexport const idOf = (x: Item) => x.id;\n");
+    writeRel(repo, 'src/api/handler.ts', "import { idOf } from '../core/calc.ts';\nexport const handle = () => idOf({ id: '1' });\n");
+    writeRel(repo, 'tests/spec/contract.test.ts', "import { handle } from '../../src/api/handler.ts';\nexport const ok = handle() === '1';\n");
+
+    const res = initRepository({ repoRoot: repo, agent: 'agy' });
+    expect(res.ok).toBe(true);
+    expect(res.agent).toBe('agy');
+    expect(res.coldAgent).toBe('claude');
+    expect(res.groundingFileCount).toBe(4);
+    expect(res.undeclaredEdges).toBe(0);
+    expect(res.zones).toContain('specs');
+    expect(res.filesWritten).toContain('fbw/repo.map.fbw');
+    expect(res.filesWritten).toContain('fbw/repo.envelope.fbw');
+    expect(res.filesWritten).toContain('fbw/starter-flight.fbw');
+    expect(res.filesWritten).toContain('fbw/adapters/run-lane.sh');
+    expect(res.filesWritten).toContain('fbw/adapters/cold-audit.sh');
+    expect(res.filesWritten).toContain('.gitignore');
+
+    // Generated files promote `git fly` first (never legacy `fbw <subcmd>`)
+    const genMap = fs.readFileSync(path.join(repo, 'fbw/repo.map.fbw'), 'utf8');
+    const genFlight = fs.readFileSync(path.join(repo, 'fbw/starter-flight.fbw'), 'utf8');
+    expect(genMap).toContain('git fly map-check');
+    expect(genMap).toContain('git fly map-sync');
+    expect(genMap).not.toMatch(/\bfbw (map-check|map-sync|prove|run)\b/);
+    expect(genFlight).toContain('git fly prove');
+    expect(genFlight).toContain('git fly run');
+    expect(genFlight).not.toMatch(/\bfbw (map-check|map-sync|prove|run)\b/);
+
+    // Re-running without --force preserves existing files
+    const second = initRepository({ repoRoot: repo, agent: 'claude' });
+    expect(second.filesWritten).toHaveLength(0);
+    expect(second.filesSkipped.length).toBeGreaterThanOrEqual(6);
+
+    // Re-running with --force updates presets
+    const forced = initRepository({ repoRoot: repo, agent: 'grok', coldAgent: 'claude', force: true });
+    expect(forced.agent).toBe('grok');
+    expect(forced.coldAgent).toBe('claude');
+    expect(fs.readFileSync(path.join(repo, 'fbw/adapters/run-lane.sh'), 'utf8')).toContain('XAI_API_KEY');
+
+    // Starter flight compiles & proves PROVEN against generated map + envelope
+    const ir = compileFlightFile(path.join(repo, 'fbw/starter-flight.fbw'), {
+      repoRoot: repo,
+      envelopePath: path.join(repo, 'fbw/repo.envelope.fbw'),
+      mapPath: path.join(repo, 'fbw/repo.map.fbw'),
+      prove: true,
+      strictMap: true,
+    });
+    const proof = proveFlight(ir, ir.map ?? null, { repoRoot: repo, strictMap: true });
+    expect(proof.status).toBe('PROVEN');
+  });
+
+  it('condenses circular imports in legacy repos via Tarjan SCC into an acyclic grounded map', () => {
+    const repo = makeTempGitRepo('fbw-init-cyclic-');
+    writeRel(repo, 'src/alpha/a.ts', "import { b } from '../beta/b.ts';\nexport const a = () => b;\n");
+    writeRel(repo, 'src/beta/b.ts', "import { a } from '../alpha/a.ts';\nexport const b = () => a;\n");
+    writeRel(repo, 'map/entry.ts', "import { a } from '../src/alpha/a.ts';\nexport const run = () => a;\n");
+
+    const res = initRepository({ repoRoot: repo, agent: 'claude' });
+    expect(res.ok).toBe(true);
+    expect(res.undeclaredEdges).toBe(0);
+    // Coupled SCC merged into a single acyclic zone, and reserved folder name "map" escaped to "z_map"
+    expect(res.zones.some((z) => z.startsWith('coupled_'))).toBe(true);
+    expect(res.zones).toContain('z_map');
+
+    // Verify CLI map-check --strict passes cleanly on the synthesized map
+    const cliOut = execFileSync(
+      process.execPath,
+      [GIT_FLY_BIN, 'map-check', path.join(repo, 'fbw/repo.map.fbw'), '--repo', repo, '--strict', '--json'],
+      { encoding: 'utf8' }
+    );
+    const parsed = JSON.parse(cliOut) as { ok: boolean; grounding: { undeclaredEdges: unknown[] } };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.grounding.undeclaredEdges).toHaveLength(0);
+  });
+
+  it('supports every agent preset with dissimilar cold-audit defaults and CLI git fly init --json', () => {
+    for (const preset of AGENT_PRESETS) {
+      const cold = defaultColdAgentFor(preset);
+      if (preset !== 'shell') {
+        expect(cold).not.toBe(preset);
+      }
+      const repo = makeTempGitRepo(`fbw-preset-${preset}-`);
+      writeRel(repo, 'src/index.ts', 'export const hello = 1;\n');
+      const out = execFileSync(
+        process.execPath,
+        [GIT_FLY_BIN, 'init', '--repo', repo, '--agent', preset, '--json'],
+        { encoding: 'utf8' }
+      );
+      const res = JSON.parse(out) as { ok: boolean; agent: string; coldAgent: string };
+      expect(res.ok).toBe(true);
+      expect(res.agent).toBe(preset);
+      expect(res.coldAgent).toBe(cold);
+      const mode = fs.statSync(path.join(repo, 'fbw/adapters/run-lane.sh')).mode & 0o111;
+      expect(mode).not.toBe(0);
+    }
+  });
+
+  it('emits real backend invocations for every non-shell coldAgent (including codex) and rejects outDir path traversal', () => {
+    for (const coldPreset of ['agy', 'claude', 'grok', 'codex'] as const) {
+      const repo = makeTempGitRepo(`fbw-cold-${coldPreset}-`);
+      writeRel(repo, 'src/index.ts', 'export const ok = true;\n');
+      initRepository({ repoRoot: repo, agent: 'shell', coldAgent: coldPreset });
+      const script = fs.readFileSync(path.join(repo, 'fbw/adapters/cold-audit.sh'), 'utf8');
+      expect(script, `coldAgent=${coldPreset} must not emit placeholder`).not.toContain('placeholder');
+      expect(script).toContain('COLD_AUDIT_PASS');
+      if (coldPreset === 'codex') expect(script).toContain('exec "$PROMPT"');
+    }
+
+    const repo = makeTempGitRepo('fbw-traversal-');
+    writeRel(repo, 'src/index.ts', 'export const ok = true;\n');
+    const escapedDir = path.resolve(repo, '../fbw-escaped-probe');
+    expect(() => initRepository({ repoRoot: repo, outDir: '../fbw-escaped-probe' })).toThrow(/escapes|relative/i);
+    expect(() => initRepository({ repoRoot: repo, outDir: '/tmp/fbw-abs-escape' })).toThrow(/escapes|relative/i);
+    expect(fs.existsSync(escapedDir)).toBe(false);
+  });
+});

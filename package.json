@@ -1,7 +1,7 @@
 {
   "name": "@yneves/fbw",
-  "version": "2.2.0",
-  "description": "Fly-by-Wire (`git fly` / `fbw`): Git-native progression language (*.fbw), polyglot T0 airspace maps (JS/TS, Python, Go, Rust), proof-carrying commits (FBW-* trailers & refs/notes/fbw), serverless remote-CAS Control Tower (refs/fbw/tower), Git pre-commit/pre-push hooks, multi-airport federation, exhaustive formal provers (T0-T9, TLA+/SMT-LIB2), isolated worktree Conductor, 13-tool MCP server, and IDE plugins.",
+  "version": "2.3.0",
+  "description": "git fly (Fly-by-Wire / *.fbw): Git-native progression language, polyglot T0 airspace maps (JS/TS, Python, Go, Rust), proof-carrying commits (FBW-* trailers & refs/notes/fbw), serverless remote-CAS Control Tower (refs/fbw/tower), Git pre-commit/pre-push hooks, multi-airport federation, exhaustive formal provers (T0-T9, TLA+/SMT-LIB2), and isolated worktree Conductor.",
   "type": "module",
   "license": "MIT",
   "author": "Yuri Neves",
@@ -14,7 +14,9 @@
     "url": "https://github.com/yneves/fly-by-wire/issues"
   },
   "keywords": [
+    "git-fly",
     "fly-by-wire",
+    "git",
     "agentic",
     "ai-agents",
     "workflow-language",
@@ -23,21 +25,17 @@
     "tla-plus",
     "smt-lib2",
     "git-worktrees",
-    "air-traffic-control",
-    "mcp",
-    "model-context-protocol",
-    "antigravity",
-    "claude-code"
+    "git-notes",
+    "air-traffic-control"
   ],
   "bin": {
-    "fbw": "./bin/fbw.ts",
-    "git-fly": "./bin/git-fly.ts"
+    "git-fly": "./bin/git-fly.ts",
+    "fbw": "./bin/fbw.ts"
   },
   "exports": {
     ".": "./src/index.ts",
     "./git-native": "./src/git-native.ts",
     "./init": "./src/init.ts",
-    "./mcp": "./src/mcp.ts",
     "./runtime": "./src/runtime.ts",
     "./trace": "./src/trace.ts"
   },
@@ -45,9 +43,6 @@
     "bin/",
     "src/",
     "examples/",
-    "plugin/",
-    ".claude-plugin/",
-    ".mcp.json",
     "tsconfig.json",
     "SPEC.md",
     "README.md",
@@ -58,14 +53,15 @@
   },
   "packageManager": "pnpm@12.28.0",
   "scripts": {
+    "git-fly": "node bin/git-fly.ts",
     "fbw": "node bin/fbw.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --dir tests",
-    "map:check": "node bin/fbw.ts map-check examples/repo.map.fbw --repo . --strict",
-    "map:sync": "node bin/fbw.ts map-sync examples/repo.map.fbw --repo .",
-    "prove:example": "node bin/fbw.ts prove examples/proven-flight.fbw --envelope examples/repo.envelope.fbw --map examples/repo.map.fbw --repo . --strict-map",
-    "prove:reuse": "node bin/fbw.ts prove examples/reuse-flight.fbw --repo . --strict-map",
-    "prove:airspace": "node bin/fbw.ts airspace prove examples/airspace.fbw",
+    "map:check": "node bin/git-fly.ts map-check examples/repo.map.fbw --repo . --strict",
+    "map:sync": "node bin/git-fly.ts map-sync examples/repo.map.fbw --repo .",
+    "prove:example": "node bin/git-fly.ts prove examples/proven-flight.fbw --envelope examples/repo.envelope.fbw --map examples/repo.map.fbw --repo . --strict-map",
+    "prove:reuse": "node bin/git-fly.ts prove examples/reuse-flight.fbw --repo . --strict-map",
+    "prove:airspace": "node bin/git-fly.ts airspace prove examples/airspace.fbw",
     "verify": "pnpm run typecheck && pnpm test && pnpm run map:check && pnpm run map:sync && pnpm run prove:example && pnpm run prove:reuse && pnpm run prove:airspace"
   },
   "devDependencies": {

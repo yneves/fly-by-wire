@@ -78,7 +78,7 @@ function appendAirspaceLog(logPath: string, entry: Record<string, unknown>): voi
 }
 
 /**
- * Multi-Airport En-Route Airspace Conductor (`fbw airspace run`).
+ * Multi-Airport En-Route Airspace Conductor (`git fly airspace run`).
  *
  * Guarantees:
  *   - Anti-forgery proof verification (T7-T9) before booking any airport slots.

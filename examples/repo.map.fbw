@@ -1,5 +1,5 @@
-# Grounded airspace map of the @yneves/fbw compiler, prover, and runtime.
-# Checked directly against real on-disk files and TypeScript/ESM imports via `fbw map-check`.
+# Grounded airspace map of the @yneves/fbw (`git fly`) compiler, prover, and runtime.
+# Checked directly against real on-disk files and TypeScript/ESM imports via `git fly map-check`.
 map fbw_core {
   zone foundation [
     "src/types.ts",
@@ -40,11 +40,10 @@ map fbw_core {
 
   zone entry [
     "src/init.ts",
-    "src/mcp.ts",
     "src/cli.ts",
     "src/index.ts",
-    "bin/fbw.ts",
-    "bin/git-fly.ts"
+    "bin/git-fly.ts",
+    "bin/fbw.ts"
   ] tier internal depends [foundation, frontend, formal, ir, runtime]
 
   zone specs [

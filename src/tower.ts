@@ -1219,7 +1219,7 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown, cl
 }
 
 /**
- * Optional zero-dependency loopback HTTP server for `fbw tower serve`.
+ * Optional zero-dependency loopback HTTP server for `git fly tower serve`.
  * Binds strictly to 127.0.0.1 by default, supports IPv6 `::1`, enforces non-empty
  * timing-safe Bearer token auth (mandatory for non-loopback binds), returns clean
  * HTTP 413 on bodies exceeding 64 KB, and exposes only typed Tower transitions.
@@ -1409,7 +1409,7 @@ export async function startTowerServer(
 }
 
 /**
- * Typed HTTP client talking to a live `fbw tower serve` endpoint.
+ * Typed HTTP client talking to a live `git fly tower serve` endpoint.
  */
 export class HttpTowerClient {
   readonly baseUrl: string;

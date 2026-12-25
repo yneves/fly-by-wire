@@ -2,8 +2,8 @@
 # Respects the real grounded import DAG: `frontend` and `formal` are independent
 # siblings (parallel bar 1), while `runtime` transitively depends on both (bar 2).
 # Run:
-#   pnpm fbw map-check examples/repo.map.fbw --repo . --strict
-#   pnpm fbw prove examples/proven-flight.fbw --envelope examples/repo.envelope.fbw --map examples/repo.map.fbw --repo . --strict-map
+#   git fly map-check examples/repo.map.fbw --repo . --strict
+#   git fly prove examples/proven-flight.fbw --envelope examples/repo.envelope.fbw --map examples/repo.map.fbw --repo . --strict-map
 flight harden_compiler_runtime in repo {
   destination compiler_and_runtime_hardened on fbw_core {
     reach    [frontend, formal, runtime]

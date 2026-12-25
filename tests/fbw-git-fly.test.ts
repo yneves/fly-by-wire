@@ -14,7 +14,6 @@ import {
   getGitHooksStatus,
   GitRemoteCasTowerStore,
   groundMapToRepo,
-  handleMcpRequest,
   initRepository,
   installGitHooks,
   parseFbwTrailers,
@@ -374,7 +373,7 @@ describe('git fly v2.2 — Native Git Plumbing, Polyglot T0, Proof-Carrying Comm
     expect(c3.decision).toBe('CLEARED');
   });
 
-  it('5. installs Git hooks + .gitattributes, enforces pre-commit/pre-push guards, and exposes MCP tools', async () => {
+  it('5. installs Git hooks + .gitattributes, enforces pre-commit/pre-push guards, and verifies via git fly CLI', async () => {
     const repo = makeTempGitRepo('git-fly-hooks-');
     writeRel(repo, 'src/core.ts', 'export const x = 1;\n');
     writeRel(repo, 'tests/spec/core.test.ts', "import { x } from '../../src/core.ts';\nexport const ok = x === 1;\n");
@@ -422,30 +421,17 @@ describe('git fly v2.2 — Native Git Plumbing, Polyglot T0, Proof-Carrying Comm
     expect(frozenPush.ok).toBe(false);
     expect(frozenPush.errors[0]).toContain('FREEZE');
 
-    // MCP tools `fbw_hooks_install` + `fbw_verify_commit`
-    const mcpHooksStatus = await handleMcpRequest({
-      jsonrpc: '2.0',
-      id: 31,
-      method: 'tools/call',
-      params: { name: 'fbw_hooks_install', arguments: { action: 'status', repoRoot: repo } },
-    });
-    const stPayload = JSON.parse((mcpHooksStatus?.result as { content: { text: string }[] }).content[0]?.text ?? '{}') as {
-      preCommitInstalled: boolean;
-    };
-    expect(stPayload.preCommitInstalled).toBe(true);
+    // CLI `git fly hooks status` + `git fly verify HEAD`
+    const cliHooksStatus = JSON.parse(
+      execFileSync(process.execPath, [GIT_FLY_BIN, 'hooks', 'status', '--repo', repo, '--json'], { encoding: 'utf8' })
+    ) as { preCommitInstalled: boolean };
+    expect(cliHooksStatus.preCommitInstalled).toBe(true);
 
-    const mcpVerify = await handleMcpRequest({
-      jsonrpc: '2.0',
-      id: 32,
-      method: 'tools/call',
-      params: { name: 'fbw_verify_commit', arguments: { range: 'HEAD', repoRoot: repo } },
-    });
-    const vPayload = JSON.parse((mcpVerify?.result as { content: { text: string }[] }).content[0]?.text ?? '{}') as {
-      ok: boolean;
-      commitsChecked: number;
-    };
-    expect(vPayload.ok).toBe(true);
-    expect(vPayload.commitsChecked).toBe(1);
+    const cliVerify = JSON.parse(
+      execFileSync(process.execPath, [GIT_FLY_BIN, 'verify', 'HEAD', '--repo', repo, '--json'], { encoding: 'utf8' })
+    ) as { ok: boolean; commitsChecked: number };
+    expect(cliVerify.ok).toBe(true);
+    expect(cliVerify.commitsChecked).toBe(1);
 
     // Clean uninstall removes managed hooks
     const un = uninstallGitHooks(repo);
@@ -462,13 +448,11 @@ describe('git fly v2.2 — Native Git Plumbing, Polyglot T0, Proof-Carrying Comm
     execFileSync('git', ['commit', '-m', 'init'], { cwd: r01, stdio: 'pipe' });
     expect(() => installGitHooks({ repoRoot: r01, fbwDir: 'fbw$(touch /tmp/pwn)' })).toThrow(/E_CLI|Invalid fbwDir/);
     expect(() => installGitHooks({ repoRoot: r01, fbwDir: '../outside' })).toThrow(/E_CLI|Invalid fbwDir/);
-    const mcpBadDir = await handleMcpRequest({
-      jsonrpc: '2.0',
-      id: 41,
-      method: 'tools/call',
-      params: { name: 'fbw_hooks_install', arguments: { action: 'install', repoRoot: r01, fbwDir: 'fbw;id' } },
-    });
-    expect((mcpBadDir?.result as { isError?: boolean }).isError).toBe(true);
+    expect(() =>
+      execFileSync(process.execPath, [GIT_FLY_BIN, 'hooks', 'install', '--repo', r01, '--out-dir', 'fbw;id'], {
+        stdio: 'pipe',
+      })
+    ).toThrow();
 
     // FIND-02: Reject Git option/helper injection in remote, ref, rev, and range
     expect(() => new GitRemoteCasTowerStore(r01, { remote: '--upload-pack=touch /tmp/pwn' })).toThrow(/Invalid Git remote/);
@@ -680,19 +664,17 @@ describe('git fly v2.2 — Native Git Plumbing, Polyglot T0, Proof-Carrying Comm
     expect(getGitHooksStatus(r07).preCommitInstalled).toBe(false);
     expect(getGitHooksStatus(r07).prePushInstalled).toBe(false);
 
-    // FIND-08: Explicit nonexistent --envelope / --map fail closed in CLI and MCP
+    // FIND-08: Explicit nonexistent --envelope / --map fail closed in CLI
     expect(() =>
       execFileSync(process.execPath, [GIT_FLY_BIN, 'verify', 'HEAD', '--repo', r01, '--envelope', 'does-not-exist.fbw'], {
         stdio: 'pipe',
       })
     ).toThrow();
-    const mcpMissingEnv = await handleMcpRequest({
-      jsonrpc: '2.0',
-      id: 42,
-      method: 'tools/call',
-      params: { name: 'fbw_verify_commit', arguments: { repoRoot: r01, envelopePath: 'missing.envelope.fbw' } },
-    });
-    expect((mcpMissingEnv?.result as { isError?: boolean }).isError).toBe(true);
+    expect(() =>
+      execFileSync(process.execPath, [GIT_FLY_BIN, 'verify', 'HEAD', '--repo', r01, '--map', 'missing.map.fbw'], {
+        stdio: 'pipe',
+      })
+    ).toThrow();
 
     // FIND-09: T0-none blastTier round-trips cleanly through formatFbwTrailers/parseFbwTrailers
     const formattedT0 = formatFbwTrailers({ flight: 'f', irHash: 'a'.repeat(64), blastTier: 'T0-none' });

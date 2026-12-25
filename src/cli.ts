@@ -20,7 +20,6 @@ import { AGENT_PRESETS, initRepository, isAgentPreset } from './init.ts';
 import { compileFlightFile, validateCompiledIr, verifyIrHash } from './ir.ts';
 import { loadProgramFile } from './loader.ts';
 import { checkMap, computeMapSyncReport, groundMapToRepo } from './map.ts';
-import { startMcpStdioServer } from './mcp.ts';
 import { proveFlight } from './prover.ts';
 import { readFlightLog } from './recorder.ts';
 import { runFlight } from './runtime.ts';
@@ -609,15 +608,15 @@ function loadOptionalRepoPolicy(
   return { locks, measureLoc, compiledMap };
 }
 
-function printHelp(progName = 'fbw'): void {
-  console.log(`${progName} — Fly-by-Wire ${FBW_MINOR_VERSION} (${FBW_VERSION}) Git-Native Progression Language, Polyglot T0 Grounding, Proof-Carrying Commits, Control Tower, Formal Prover & MCP Server
+function printHelp(progName = 'git fly'): void {
+  console.log(`${progName} — Fly-by-Wire ${FBW_MINOR_VERSION} (${FBW_VERSION}) Git-Native Progression Language, Polyglot T0 Grounding, Proof-Carrying Commits, Serverless Control Tower & Formal Prover
 
 Usage:
   ${progName} --version [--json]
+  ${progName} <flight.fbw|mission.airspace.fbw> [run flags...]
   ${progName} init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir fbw] [--hooks] [--gitattributes] [--force] [--json]
   ${progName} hooks     install|status|uninstall|pre-commit|pre-push [--repo <dir>] [--out-dir fbw] [--gitattributes] [--remote origin] [--require-proof] [--force] [--json]
   ${progName} verify    [rev-range] [--repo <dir>] [--envelope <env.fbw>] [--map <map.fbw>] [--out-dir fbw] [--require-proof] [--allow-override] [--json]
-  ${progName} mcp       (starts zero-dependency 13-tool JSON-RPC 2.0 MCP stdio server for Antigravity, Claude Code, Cursor & IDEs)
   ${progName} map-check <map.fbw> [--repo <dir>] [--strict] [--json]
   ${progName} map-sync  <map.fbw> [--repo <dir>] [--json]
   ${progName} prove     <flight.fbw|ir.json> [--map <map.fbw>] [--envelope <env.fbw>] [--repo <dir>] [--strict-map] [--out <proof.json>] [--tla <dir>] [--smt <file.smt2>] [--json]
@@ -633,7 +632,7 @@ export async function main(
   argv: readonly string[] = process.argv,
   cliMeta: { readonly progName?: string } = {}
 ): Promise<number> {
-  const progName = cliMeta.progName ?? 'fbw';
+  const progName = cliMeta.progName ?? 'git fly';
   let jsonOutput = argv.includes('--json');
   try {
     const parsed = parseCliArgs(argv);
@@ -656,11 +655,6 @@ export async function main(
       } else {
         console.log(`@yneves/fbw ${FBW_VERSION}`);
       }
-      return 0;
-    }
-
-    if (cmd === 'mcp') {
-      await startMcpStdioServer();
       return 0;
     }
 
@@ -826,7 +820,7 @@ export async function main(
       }
       if (sub === 'notam') {
         const summary = positional.slice(1).join(' ').trim();
-        if (!summary) throw new FbwError('E_CLI', 'fbw tower notam requires a message string');
+        if (!summary) throw new FbwError('E_CLI', `${progName} tower notam requires a message string`);
         const created = tower.postNotam({
           kind: opts.kind,
           flightId: null,
@@ -840,7 +834,7 @@ export async function main(
       }
       if (sub === 'release') {
         const targetId = positional[1];
-        if (!targetId) throw new FbwError('E_CLI', 'fbw tower release requires a flightId or clearanceId');
+        if (!targetId) throw new FbwError('E_CLI', `${progName} tower release requires a flightId or clearanceId`);
         const released = tower.releaseClearance(targetId, 'RELEASED', null, []);
         if (opts.json) console.log(JSON.stringify({ ok: Boolean(released), released }, null, 2));
         else console.log(released ? `RELEASED  id=${released.id}  flight=${released.flightId}` : `NO ACTIVE CLEARANCE FOR ${targetId}`);

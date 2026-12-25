@@ -66,7 +66,6 @@ export {
   readGoModulePath,
   verifyCompiledMap,
 } from './map.ts';
-export { FBW_MCP_TOOLS, handleMcpRequest, startMcpStdioServer } from './mcp.ts';
 export { parseSource } from './parser.ts';
 export {
   buildFlightModel,
