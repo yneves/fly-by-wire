@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { FbwError } from './errors.ts';
 import { isEmptyOrDotPath, isUnsafeRepoPath, matchGlob, normalizePosix } from './globs.ts';
 import { groundMapToRepo } from './map.ts';
@@ -578,8 +579,11 @@ function resolveGitHooksDir(repoRoot: string): string {
   return path.resolve(absRoot, raw);
 }
 
+const INSTALLED_GIT_FLY_BIN = fileURLToPath(new URL('../bin/git-fly.ts', import.meta.url));
+
 function buildManagedHookBlock(hookKind: 'pre-commit' | 'pre-push', safeFbwDir: string): string {
   const quotedDir = shellSingleQuote(safeFbwDir);
+  const quotedInstalledBin = shellSingleQuote(INSTALLED_GIT_FLY_BIN);
   const cliCall =
     hookKind === 'pre-commit'
       ? `hooks pre-commit --out-dir ${quotedDir}`
@@ -594,6 +598,8 @@ function buildManagedHookBlock(hookKind: 'pre-commit' | 'pre-push', safeFbwDir: 
     node ./bin/git-fly.ts ${cliCall}
   elif [ -x "./node_modules/.bin/git-fly" ]; then
     ./node_modules/.bin/git-fly ${cliCall}
+  elif [ -f ${quotedInstalledBin} ]; then
+    node ${quotedInstalledBin} ${cliCall}
   else
     echo "[git-fly] git-fly / fbw CLI not found on PATH; skipping ${hookKind} hook" >&2
   fi
