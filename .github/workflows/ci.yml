@@ -104,7 +104,7 @@ jobs:
             --adapter dry-run --no-soak \
             --log /tmp/fbw-ci-reuse-log
 
-      - name: Smoke-test v2.3 git-fly CLI (--version, init --hooks, verify, fbw alias)
+      - name: Smoke-test v2.4 git-fly CLI (--version, init --hooks, verify, fbw alias)
         run: |
           node bin/git-fly.ts --version --json
           node bin/fbw.ts --version --json

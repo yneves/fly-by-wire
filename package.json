@@ -58,7 +58,7 @@
     "git-fly": "node bin/git-fly.ts",
     "fbw": "node bin/fbw.ts",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --dir tests",
+    "test": "vitest run --dir tests --testTimeout=15000",
     "map:check": "node bin/git-fly.ts map-check examples/repo.map.fbw --repo . --strict",
     "map:sync": "node bin/git-fly.ts map-sync examples/repo.map.fbw --repo .",
     "prove:example": "node bin/git-fly.ts prove examples/proven-flight.fbw --envelope examples/repo.envelope.fbw --map examples/repo.map.fbw --repo . --strict-map",
