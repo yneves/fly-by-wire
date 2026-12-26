@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { compileAirspaceFile } from './airspace.ts';
@@ -60,6 +61,10 @@ interface CliOptions {
   tower: boolean;
   maxGoArounds: number;
   leaseTtlMs: number | undefined;
+  wait: boolean;
+  noWait: boolean;
+  waitTimeoutMs: number;
+  pollMs: number;
   root: string | null;
   host: string;
   port: number;
@@ -84,6 +89,7 @@ interface CliOptions {
 interface ParsedCliArgs {
   readonly cmd: string;
   readonly positional: string[];
+  readonly passthrough: string[];
   readonly opts: CliOptions;
 }
 
@@ -105,6 +111,7 @@ type MapCheckEntry =
 function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   const cmd = argv[2] ?? 'help';
   const positional: string[] = [];
+  const passthrough: string[] = [];
   let rawAdapter = 'shell';
   const opts: CliOptions = {
     envelope: null,
@@ -124,6 +131,10 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     tower: false,
     maxGoArounds: 2,
     leaseTtlMs: undefined,
+    wait: false,
+    noWait: false,
+    waitTimeoutMs: 180_000,
+    pollMs: 400,
     root: null,
     host: '127.0.0.1',
     port: 4720,
@@ -154,6 +165,10 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   for (let i = 3; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === undefined) continue;
+    if (a === '--') {
+      passthrough.push(...argv.slice(i + 1));
+      break;
+    }
     if (a === '--envelope' || a === '-e') {
       opts.envelope = requireValue(a, i);
       i += 1;
@@ -193,6 +208,20 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       const n = Number(requireValue(a, i));
       if (!Number.isFinite(n) || n <= 0) throw new FbwError('E_CLI', `--lease-ttl must be positive milliseconds`);
       opts.leaseTtlMs = n;
+      i += 1;
+    } else if (a === '--wait') {
+      opts.wait = true;
+    } else if (a === '--no-wait') {
+      opts.noWait = true;
+    } else if (a === '--wait-timeout') {
+      const n = Number(requireValue(a, i));
+      if (!Number.isFinite(n) || n < 0) throw new FbwError('E_CLI', `--wait-timeout must be non-negative milliseconds`);
+      opts.waitTimeoutMs = n;
+      i += 1;
+    } else if (a === '--poll-ms') {
+      const n = Number(requireValue(a, i));
+      if (!Number.isFinite(n) || n <= 0) throw new FbwError('E_CLI', `--poll-ms must be positive milliseconds`);
+      opts.pollMs = n;
       i += 1;
     } else if (a === '--root') {
       opts.root = requireValue(a, i);
@@ -264,8 +293,8 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     } else if (a === '--no-git-notes') {
       opts.noGitNotes = true;
     } else if (a === '--json') opts.json = true;
-    else if (a === '--version' || a === '-v') return { cmd: 'version', positional, opts };
-    else if (a === '--help' || a === '-h') return { cmd: 'help', positional, opts };
+    else if (a === '--version' || a === '-v') return { cmd: 'version', positional, passthrough, opts };
+    else if (a === '--help' || a === '-h') return { cmd: 'help', positional, passthrough, opts };
     else if (a.startsWith('-')) throw new FbwError('E_CLI', `Unknown flag "${a}"`);
     else positional.push(a);
   }
@@ -275,7 +304,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   }
   opts.adapter = rawAdapter;
 
-  return { cmd, positional, opts };
+  return { cmd, positional, passthrough, opts };
 }
 
 function loadAuthoritativeMap(
@@ -638,7 +667,7 @@ Airspace Grounding & Formal Prover:
 Execution, Control Tower & Multi-Repo Federation:
   ${progName} run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--tower] [--tower-remote origin] [--max-go-arounds <n>] [--lease-ttl <ms>] [--no-git-notes] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
   ${progName} trace     <flight-log.ndjson>
-  ${progName} tower     status|clear|notam|release|serve [arg] [--repo <dir>] [--remote <origin>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--upstream u1,u2] [--lease-ttl <ms>] [--kind ADVISORY] [--json]
+  ${progName} tower     status|clear|renew|run|notam|release|serve [arg] [--repo <dir>] [--remote <origin>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--upstream u1,u2] [--lease-ttl <ms>] [--wait] [--no-wait] [--wait-timeout <ms>] [--poll-ms <ms>] [--kind ADVISORY] [--json] [-- <cmd...>]
   ${progName} airspace  check|prove|compile|run <airspace.fbw|ir.json> [--root <dir>] [--out <file>] [--tla <dir>] [--smt <file.smt2>] [--adapter shell|dry-run] [--apply] [--no-soak] [--strict-map] [--require-proof] [--log <dir>] [--json]`);
 }
 
@@ -651,7 +680,7 @@ export async function main(
   try {
     const parsed = parseCliArgs(argv);
     let { cmd, positional } = parsed;
-    const { opts } = parsed;
+    const { passthrough, opts } = parsed;
     jsonOutput = opts.json;
 
     // Ergonomic `git fly <flight.fbw>` / `git fly <mission.airspace.fbw>` shorthand
@@ -835,12 +864,12 @@ export async function main(
       if (sub === 'clear' || sub === 'acquire') {
         const flightId = positional[1]?.trim() ?? '';
         if (!flightId) {
-          throw new FbwError('E_CLI', `${progName} tower ${sub} requires a flightId (e.g. ${progName} tower clear my-task --zones src_core --lease-ttl 900000)`);
+          throw new FbwError('E_CLI', `${progName} tower ${sub} requires a flightId (e.g. ${progName} tower clear my-task --zones src/file.ts --lease-ttl 300000 --wait)`);
         }
         if (opts.zones.length === 0) {
           throw new FbwError('E_CLI', `${progName} tower ${sub} requires --zones <z1,z2>`);
         }
-        const res = tower.requestClearance({
+        const req = {
           flightId,
           flightName: flightId,
           irHash: '0'.repeat(64),
@@ -849,7 +878,24 @@ export async function main(
           upstreamZones: opts.upstream,
           baseSha: 'HEAD',
           ...(opts.leaseTtlMs !== undefined ? { ttlMs: opts.leaseTtlMs } : {}),
-        });
+        };
+        let lastHoldKey = '';
+        const res = opts.wait
+          ? await tower.waitForClearance(req, {
+              timeoutMs: opts.waitTimeoutMs,
+              pollMs: opts.pollMs,
+              onHold: (decision) => {
+                if (opts.json) return;
+                const blockerIds = decision.blockers.map((b) => `${b.flightId}@${b.expiresAt}`).join(',');
+                if (blockerIds !== lastHoldKey) {
+                  lastHoldKey = blockerIds;
+                  console.error(
+                    `[WAITING] flight=${flightId}  zones=[${opts.zones.join(', ')}]  blockers=[${decision.blockers.map((b) => b.flightId).join(', ')}]  waiting up to ${Math.round(opts.waitTimeoutMs / 1000)}s...`
+                  );
+                }
+              },
+            })
+          : tower.requestClearance(req);
         if (opts.json) {
           console.log(JSON.stringify(res, null, 2));
         } else if (res.decision === 'CLEARED' && res.clearance) {
@@ -863,6 +909,105 @@ export async function main(
           );
         }
         return res.decision === 'CLEARED' ? 0 : 1;
+      }
+      if (sub === 'renew') {
+        const targetId = positional[1]?.trim() ?? '';
+        if (!targetId) {
+          throw new FbwError('E_CLI', `${progName} tower renew requires a flightId or clearanceId`);
+        }
+        const renewed = tower.renewClearance(targetId, opts.leaseTtlMs);
+        if (opts.json) {
+          console.log(JSON.stringify({ ok: Boolean(renewed), clearance: renewed }, null, 2));
+        } else if (renewed) {
+          console.log(
+            `[RENEWED] id=${renewed.id}  flight=${renewed.flightId}  zones=[${renewed.zones.join(', ')}]  expires=${renewed.expiresAt}`
+          );
+        } else {
+          console.error(`NO ACTIVE CLEARANCE FOR ${targetId}`);
+        }
+        return renewed ? 0 : 1;
+      }
+      if (sub === 'run' || sub === 'exec') {
+        const flightId = positional[1]?.trim() ?? '';
+        if (!flightId) {
+          throw new FbwError('E_CLI', `${progName} tower ${sub} requires a flightId (e.g. ${progName} tower run land-1 --zones src/file.ts -- git commit -m "...")`);
+        }
+        if (opts.zones.length === 0) {
+          throw new FbwError('E_CLI', `${progName} tower ${sub} requires --zones <z1,z2>`);
+        }
+        if (passthrough.length === 0) {
+          throw new FbwError('E_CLI', `${progName} tower ${sub} requires a command after "--"`);
+        }
+        const req = {
+          flightId,
+          flightName: flightId,
+          irHash: '0'.repeat(64),
+          mapHash: null,
+          zones: opts.zones,
+          upstreamZones: opts.upstream,
+          baseSha: 'HEAD',
+          ...(opts.leaseTtlMs !== undefined ? { ttlMs: opts.leaseTtlMs } : {}),
+        };
+        const shouldWait = !opts.noWait;
+        let lastHoldKey = '';
+        const res = shouldWait
+          ? await tower.waitForClearance(req, {
+              timeoutMs: opts.waitTimeoutMs,
+              pollMs: opts.pollMs,
+              onHold: (decision) => {
+                const blockerIds = decision.blockers.map((b) => `${b.flightId}@${b.expiresAt}`).join(',');
+                if (blockerIds !== lastHoldKey) {
+                  lastHoldKey = blockerIds;
+                  console.error(
+                    `[WAITING] flight=${flightId}  zones=[${opts.zones.join(', ')}]  blockers=[${decision.blockers.map((b) => b.flightId).join(', ')}]  waiting up to ${Math.round(opts.waitTimeoutMs / 1000)}s...`
+                  );
+                }
+              },
+            })
+          : tower.requestClearance(req);
+        if (res.decision !== 'CLEARED' || !res.clearance) {
+          const blockerIds = res.blockers.map((b) => b.flightId).join(', ');
+          console.error(
+            `[${res.decision}] flight=${flightId}  zones=[${opts.zones.join(', ')}]  blockers=[${blockerIds}]  ${res.reason}`
+          );
+          return 1;
+        }
+        const [cmdBin, ...cmdArgs] = passthrough;
+        if (!cmdBin) {
+          tower.releaseClearance(flightId, 'RELEASED', null, []);
+          throw new FbwError('E_CLI', `${progName} tower ${sub} requires a non-empty command after "--"`);
+        }
+        let childExit = 1;
+        try {
+          childExit = await new Promise<number>((resolve, reject) => {
+            const child = spawn(cmdBin, cmdArgs, { cwd: opts.repo, stdio: 'inherit' });
+            const forwardSig = (sig: NodeJS.Signals): void => {
+              try {
+                child.kill(sig);
+              } catch {}
+            };
+            const onSigInt = (): void => forwardSig('SIGINT');
+            const onSigTerm = (): void => forwardSig('SIGTERM');
+            process.once('SIGINT', onSigInt);
+            process.once('SIGTERM', onSigTerm);
+            const cleanup = (): void => {
+              process.removeListener('SIGINT', onSigInt);
+              process.removeListener('SIGTERM', onSigTerm);
+            };
+            child.once('error', (err) => {
+              cleanup();
+              reject(err);
+            });
+            child.once('close', (code, signal) => {
+              cleanup();
+              if (signal) resolve(128);
+              else resolve(code ?? 1);
+            });
+          });
+        } finally {
+          tower.releaseClearance(flightId, 'RELEASED', null, []);
+        }
+        return childExit;
       }
       if (sub === 'notam') {
         const summary = positional.slice(1).join(' ').trim();
@@ -899,7 +1044,7 @@ export async function main(
         });
         return 0;
       }
-      throw new FbwError('E_CLI', `Unknown tower subcommand "${sub}" (expected status, clear, notam, release, serve)`);
+      throw new FbwError('E_CLI', `Unknown tower subcommand "${sub}" (expected status, clear, renew, run, notam, release, serve)`);
     }
 
     if (cmd === 'airspace') {

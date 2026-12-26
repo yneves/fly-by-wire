@@ -1429,11 +1429,19 @@ export interface TowerStore {
   readLog(): TowerLogEvent[];
 }
 
+export interface TowerWaitOptions {
+  readonly timeoutMs?: number | undefined;
+  readonly pollMs?: number | undefined;
+  readonly onHold?: ((decision: TowerClearanceDecision, attempt: number, elapsedMs: number) => void) | undefined;
+}
+
 export interface TowerController {
   readonly repoRoot: string;
   readonly store: TowerStore;
   getStatus(): TowerState;
   requestClearance(req: TowerClearanceRequest): TowerClearanceDecision;
+  waitForClearance(req: TowerClearanceRequest, options?: TowerWaitOptions): Promise<TowerClearanceDecision>;
+  renewClearance(flightId: string, ttlMs?: number): TowerClearance | null;
   releaseClearance(
     flightId: string,
     outcome: FlightRunStatus | 'RELEASED',

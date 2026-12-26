@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -39,7 +39,10 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(text).toContain('Tier 1');
     expect(text).toContain('Tier 2');
     expect(text).toContain('git fly tower clear');
+    expect(text).toContain('git fly tower renew');
+    expect(text).toContain('git fly tower run');
     expect(text).toContain('git fly tower release');
+    expect(text).toContain('--wait');
     expect(text).toContain('git fly prove');
     expect(text).toContain('git fly verify');
     expect(text).toContain('--lease-ttl');
@@ -174,5 +177,143 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     const codexCleaned = fs.readFileSync(path.join(fakeHome, '.codex', 'AGENTS.md'), 'utf8');
     expect(codexCleaned).toContain('Keep me too.');
     expect(codexCleaned).not.toContain('fbw:git-fly:start');
+  });
+
+  it('supports path-prefix overlap, sibling parallelism, --wait handoff, renew, and auto-releasing tower run', async () => {
+    const repo = makeTempDir('git-fly-coord-');
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'fbw@example.com'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'FBW'], { cwd: repo, stdio: 'pipe' });
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), 'export const b = 2;\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'pipe' });
+
+    const tower = new ControlTower(repo);
+    // 1. Disjoint sibling files clear concurrently; ancestor dir overlaps child file; auth vs auth_v2 stays disjoint
+    const c1 = tower.requestClearance({
+      flightId: 'lane-a',
+      flightName: 'lane-a',
+      irHash: '0'.repeat(64),
+      mapHash: null,
+      zones: ['src/a.ts', 'auth'],
+      upstreamZones: [],
+      baseSha: 'HEAD',
+      ttlMs: 60_000,
+    });
+    expect(c1.decision).toBe('CLEARED');
+
+    const c2 = tower.requestClearance({
+      flightId: 'lane-b',
+      flightName: 'lane-b',
+      irHash: '0'.repeat(64),
+      mapHash: null,
+      zones: ['src/b.ts', 'auth_v2'],
+      upstreamZones: [],
+      baseSha: 'HEAD',
+      ttlMs: 60_000,
+    });
+    expect(c2.decision).toBe('CLEARED');
+
+    const ancestorHold = tower.requestClearance({
+      flightId: 'lane-parent',
+      flightName: 'lane-parent',
+      irHash: '0'.repeat(64),
+      mapHash: null,
+      zones: ['src'],
+      upstreamZones: [],
+      baseSha: 'HEAD',
+      ttlMs: 60_000,
+    });
+    expect(ancestorHold.decision).toBe('HOLD');
+    expect(ancestorHold.blockers.map((b) => b.flightId).sort()).toEqual(['lane-a', 'lane-b']);
+
+    // 2. CLI `tower renew` extends TTL
+    const beforeExp = c1.clearance!.expiresAtMs;
+    const cliBin = path.join(REPO_ROOT, 'bin', 'git-fly.ts');
+    const renewOut = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'tower', 'renew', 'lane-a', '--lease-ttl', '120000', '--repo', repo, '--json'],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean; clearance: { expiresAtMs: number } };
+    expect(renewOut.ok).toBe(true);
+    expect(renewOut.clearance.expiresAtMs).toBeGreaterThan(beforeExp);
+
+    // 3. CLI `tower clear --wait` acquires automatically once blockers release
+    const waitPromise = new Promise<{ code: number; stdout: string }>((resolve) => {
+      execFile(
+        process.execPath,
+        [
+          cliBin,
+          'tower',
+          'clear',
+          'lane-parent',
+          '--zones',
+          'src',
+          '--lease-ttl',
+          '60000',
+          '--wait',
+          '--wait-timeout',
+          '5000',
+          '--poll-ms',
+          '50',
+          '--repo',
+          repo,
+          '--json',
+        ],
+        (err, stdout) => {
+          resolve({ code: err ? 1 : 0, stdout });
+        }
+      );
+    });
+    setTimeout(() => {
+      tower.releaseClearance('lane-a', 'RELEASED');
+      tower.releaseClearance('lane-b', 'RELEASED');
+    }, 150);
+    const waited = await waitPromise;
+    expect(waited.code).toBe(0);
+    const waitedJson = JSON.parse(waited.stdout) as { decision: string; clearance: { flightId: string } };
+    expect(waitedJson.decision).toBe('CLEARED');
+    expect(waitedJson.clearance.flightId).toBe('lane-parent');
+
+    // 4. CLI `tower run` waits for blocker, runs command, propagates non-zero exit, and ALWAYS releases clearance
+    const runPromise = new Promise<{ code: number }>((resolve) => {
+      execFile(
+        process.execPath,
+        [
+          cliBin,
+          'tower',
+          'run',
+          'land-step',
+          '--zones',
+          'src/a.ts',
+          '--lease-ttl',
+          '60000',
+          '--wait-timeout',
+          '5000',
+          '--poll-ms',
+          '50',
+          '--repo',
+          repo,
+          '--',
+          process.execPath,
+          '-e',
+          'process.exit(7)',
+        ],
+        (err) => {
+          const exitCode = (err as { code?: number } | null)?.code ?? 0;
+          resolve({ code: typeof exitCode === 'number' ? exitCode : 1 });
+        }
+      );
+    });
+    setTimeout(() => {
+      tower.releaseClearance('lane-parent', 'RELEASED');
+    }, 150);
+    const runRes = await runPromise;
+    expect(runRes.code).toBe(7);
+    expect(tower.getStatus().clearances).toHaveLength(0);
   });
 });
