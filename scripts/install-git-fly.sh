@@ -10,7 +10,9 @@ GIT_FLY_SRC="${REPO_ROOT}/bin/git-fly.ts"
 FBW_SRC="${REPO_ROOT}/bin/fbw.ts"
 RULE_SRC="${REPO_ROOT}/rules/git-fly.md"
 
-BIN_DIR="${HOME}/.local/bin"
+TARGET_HOME="${HOME}"
+GEMINI_DIR=""
+BIN_DIR=""
 INSTALL_AGY=0
 INSTALL_CLAUDE=0
 INSTALL_CODEX=0
@@ -27,7 +29,9 @@ Usage:
   ./scripts/install-git-fly.sh [options]
 
 Options:
-  --bin-dir <dir>       Target directory for `git-fly` & `fbw` shims (default: ~/.local/bin)
+  --home <dir>          Override target HOME (e.g. for secondary AGY instances)
+  --gemini-dir <dir>    Override Antigravity .gemini dir (default: <home>/.gemini)
+  --bin-dir <dir>       Target directory for `git-fly` & `fbw` shims (default: <home>/.local/bin)
   --agy                 Install Antigravity global rule (~/.gemini/config/rules/git-fly.md)
   --claude              Install marker-delimited rule block in ~/.claude/CLAUDE.md
   --codex               Install marker-delimited rule block in ~/.codex/AGENTS.md
@@ -47,6 +51,16 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --home)
+      [[ $# -ge 2 ]] || { echo "Error: --home requires a path" >&2; exit 2; }
+      TARGET_HOME="$2"
+      shift 2
+      ;;
+    --gemini-dir)
+      [[ $# -ge 2 ]] || { echo "Error: --gemini-dir requires a path" >&2; exit 2; }
+      GEMINI_DIR="$2"
+      shift 2
+      ;;
     --bin-dir)
       [[ $# -ge 2 ]] || { echo "Error: --bin-dir requires a path" >&2; exit 2; }
       BIN_DIR="$2"
@@ -104,6 +118,9 @@ command -v node >/dev/null 2>&1 || { echo "Error: node (>= 22.18.0) is required 
 command -v git >/dev/null 2>&1 || { echo "Error: git is required on PATH" >&2; exit 1; }
 [[ -f "${GIT_FLY_SRC}" ]] || { echo "Error: missing ${GIT_FLY_SRC}" >&2; exit 1; }
 [[ -f "${RULE_SRC}" ]] || { echo "Error: missing ${RULE_SRC}" >&2; exit 1; }
+
+BIN_DIR="${BIN_DIR:-${TARGET_HOME}/.local/bin}"
+GEMINI_DIR="${GEMINI_DIR:-${TARGET_HOME}/.gemini}"
 
 upsert_marker_block() {
   local target_file="$1"
@@ -234,19 +251,19 @@ if [[ "${UNINSTALL}" -eq 1 ]]; then
   remove_symlink "${GIT_FLY_SRC}" "${BIN_DIR}/git-fly"
   remove_symlink "${FBW_SRC}" "${BIN_DIR}/fbw"
   if [[ "${INSTALL_AGY}" -eq 1 ]]; then
-    AGY_RULE="${HOME}/.gemini/config/rules/git-fly.md"
+    AGY_RULE="${GEMINI_DIR}/config/rules/git-fly.md"
     if [[ -f "${AGY_RULE}" ]]; then
       rm -f "${AGY_RULE}"
       echo "Removed Antigravity global rule: ${AGY_RULE}"
     fi
   fi
   if [[ "${INSTALL_CLAUDE}" -eq 1 ]]; then
-    remove_marker_block "${HOME}/.claude/CLAUDE.md"
-    echo "Cleaned Claude Code rule block: ${HOME}/.claude/CLAUDE.md"
+    remove_marker_block "${TARGET_HOME}/.claude/CLAUDE.md"
+    echo "Cleaned Claude Code rule block: ${TARGET_HOME}/.claude/CLAUDE.md"
   fi
   if [[ "${INSTALL_CODEX}" -eq 1 ]]; then
-    remove_marker_block "${HOME}/.codex/AGENTS.md"
-    echo "Cleaned Codex rule block: ${HOME}/.codex/AGENTS.md"
+    remove_marker_block "${TARGET_HOME}/.codex/AGENTS.md"
+    echo "Cleaned Codex rule block: ${TARGET_HOME}/.codex/AGENTS.md"
   fi
   if [[ -n "${REPO_RULES_TARGET}" ]]; then
     REPO_RULE_FILE="${REPO_RULES_TARGET}/.agents/rules/git-fly.md"
@@ -266,17 +283,17 @@ if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
 fi
 
 if [[ "${INSTALL_AGY}" -eq 1 ]]; then
-  install_rule_file "${HOME}/.gemini/config/rules/git-fly.md"
+  install_rule_file "${GEMINI_DIR}/config/rules/git-fly.md"
 fi
 
 if [[ "${INSTALL_CLAUDE}" -eq 1 ]]; then
-  upsert_marker_block "${HOME}/.claude/CLAUDE.md"
-  echo "Installed Claude Code rule block: ${HOME}/.claude/CLAUDE.md"
+  upsert_marker_block "${TARGET_HOME}/.claude/CLAUDE.md"
+  echo "Installed Claude Code rule block: ${TARGET_HOME}/.claude/CLAUDE.md"
 fi
 
 if [[ "${INSTALL_CODEX}" -eq 1 ]]; then
-  upsert_marker_block "${HOME}/.codex/AGENTS.md"
-  echo "Installed Codex rule block: ${HOME}/.codex/AGENTS.md"
+  upsert_marker_block "${TARGET_HOME}/.codex/AGENTS.md"
+  echo "Installed Codex rule block: ${TARGET_HOME}/.codex/AGENTS.md"
 fi
 
 if [[ -n "${REPO_RULES_TARGET}" ]]; then

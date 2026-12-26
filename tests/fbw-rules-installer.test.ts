@@ -38,7 +38,8 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(text).toContain('Tier 0');
     expect(text).toContain('Tier 1');
     expect(text).toContain('Tier 2');
-    expect(text).toContain('git fly tower status');
+    expect(text).toContain('git fly tower clear');
+    expect(text).toContain('git fly tower release');
     expect(text).toContain('git fly prove');
     expect(text).toContain('git fly verify');
     expect(text).toContain('--lease-ttl');
@@ -111,31 +112,45 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     };
     expect(verJson.version).toBe(FBW_VERSION);
 
-    // 4. Mutual exclusion (Control Tower HOLD on overlapping zone)
-    const tower = new ControlTower(repo);
-    const first = tower.requestClearance({
-      flightId: 'agent-1',
-      flightName: 'flight_a',
-      irHash: 'a'.repeat(64),
-      mapHash: null,
-      zones: ['src_core'],
-      upstreamZones: [],
-      baseSha: 'HEAD',
-      ttlMs: 60_000,
-    });
-    expect(first.decision).toBe('CLEARED');
-    const second = tower.requestClearance({
-      flightId: 'agent-2',
-      flightName: 'flight_b',
-      irHash: 'b'.repeat(64),
-      mapHash: null,
-      zones: ['src_core'],
-      upstreamZones: [],
-      baseSha: 'HEAD',
-      ttlMs: 60_000,
-    });
-    expect(second.decision).toBe('HOLD');
-    tower.releaseClearance('agent-1', 'RELEASED', null, []);
+    // 4. Mutual exclusion via live CLI `git fly tower clear` -> CLEARED -> HOLD -> release -> CLEARED
+    const firstCli = JSON.parse(
+      execFileSync(
+        'git',
+        ['fly', 'tower', 'clear', 'agent-1', '--zones', 'src_core', '--lease-ttl', '60000', '--repo', repo, '--json'],
+        { env, encoding: 'utf8' }
+      )
+    ) as { decision: string };
+    expect(firstCli.decision).toBe('CLEARED');
+
+    let secondHeld = false;
+    try {
+      execFileSync(
+        'git',
+        ['fly', 'tower', 'clear', 'agent-2', '--zones', 'src_core', '--lease-ttl', '60000', '--repo', repo, '--json'],
+        { env, encoding: 'utf8', stdio: 'pipe' }
+      );
+    } catch (err) {
+      const stdout = String((err as { stdout?: Buffer | string }).stdout ?? '');
+      const parsed = JSON.parse(stdout) as { decision: string; blockers: { flightId: string }[] };
+      expect(parsed.decision).toBe('HOLD');
+      expect(parsed.blockers.map((b) => b.flightId)).toContain('agent-1');
+      secondHeld = true;
+    }
+    expect(secondHeld).toBe(true);
+
+    // Disjoint zone clears concurrently
+    const thirdCli = JSON.parse(
+      execFileSync(
+        'git',
+        ['fly', 'tower', 'clear', 'agent-3', '--zones', 'docs', '--lease-ttl', '60000', '--repo', repo, '--json'],
+        { env, encoding: 'utf8' }
+      )
+    ) as { decision: string };
+    expect(thirdCli.decision).toBe('CLEARED');
+
+    execFileSync('git', ['fly', 'tower', 'release', 'agent-1', '--repo', repo, '--json'], { env, encoding: 'utf8' });
+    execFileSync('git', ['fly', 'tower', 'release', 'agent-3', '--repo', repo, '--json'], { env, encoding: 'utf8' });
+    expect(new ControlTower(repo).getStatus().clearances).toHaveLength(0);
 
     // 5. Installed pre-commit hook blocks staged edit to locked spec file
     fs.writeFileSync(path.join(repo, 'tests', 'spec', 'contract.test.ts'), 'export const ok = false;\n', 'utf8');

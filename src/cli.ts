@@ -65,6 +65,7 @@ interface CliOptions {
   port: number;
   token: string | null;
   zones: string[];
+  upstream: string[];
   kind: TowerNotamKind;
   agent: AgentPresetName;
   coldAgent: AgentPresetName | undefined;
@@ -128,6 +129,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     port: 4720,
     token: null,
     zones: [],
+    upstream: [],
     kind: 'ADVISORY',
     agent: 'agy',
     coldAgent: undefined,
@@ -210,6 +212,12 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       i += 1;
     } else if (a === '--zones') {
       opts.zones = requireValue(a, i)
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      i += 1;
+    } else if (a === '--upstream') {
+      opts.upstream = requireValue(a, i)
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
@@ -630,7 +638,7 @@ Airspace Grounding & Formal Prover:
 Execution, Control Tower & Multi-Repo Federation:
   ${progName} run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--tower] [--tower-remote origin] [--max-go-arounds <n>] [--lease-ttl <ms>] [--no-git-notes] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
   ${progName} trace     <flight-log.ndjson>
-  ${progName} tower     status|notam|release|serve [arg] [--repo <dir>] [--remote <origin>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--kind ADVISORY] [--json]
+  ${progName} tower     status|clear|notam|release|serve [arg] [--repo <dir>] [--remote <origin>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--upstream u1,u2] [--lease-ttl <ms>] [--kind ADVISORY] [--json]
   ${progName} airspace  check|prove|compile|run <airspace.fbw|ir.json> [--root <dir>] [--out <file>] [--tla <dir>] [--smt <file.smt2>] [--adapter shell|dry-run] [--apply] [--no-soak] [--strict-map] [--require-proof] [--log <dir>] [--json]`);
 }
 
@@ -824,6 +832,38 @@ export async function main(
         }
         return 0;
       }
+      if (sub === 'clear' || sub === 'acquire') {
+        const flightId = positional[1]?.trim() ?? '';
+        if (!flightId) {
+          throw new FbwError('E_CLI', `${progName} tower ${sub} requires a flightId (e.g. ${progName} tower clear my-task --zones src_core --lease-ttl 900000)`);
+        }
+        if (opts.zones.length === 0) {
+          throw new FbwError('E_CLI', `${progName} tower ${sub} requires --zones <z1,z2>`);
+        }
+        const res = tower.requestClearance({
+          flightId,
+          flightName: flightId,
+          irHash: '0'.repeat(64),
+          mapHash: null,
+          zones: opts.zones,
+          upstreamZones: opts.upstream,
+          baseSha: 'HEAD',
+          ...(opts.leaseTtlMs !== undefined ? { ttlMs: opts.leaseTtlMs } : {}),
+        });
+        if (opts.json) {
+          console.log(JSON.stringify(res, null, 2));
+        } else if (res.decision === 'CLEARED' && res.clearance) {
+          console.log(
+            `[CLEARED] id=${res.clearance.id}  flight=${res.clearance.flightId}  zones=[${res.clearance.zones.join(', ')}]  expires=${res.clearance.expiresAt}`
+          );
+        } else {
+          const blockerIds = res.blockers.map((b) => b.flightId).join(', ');
+          console.error(
+            `[${res.decision}] flight=${flightId}  zones=[${opts.zones.join(', ')}]  blockers=[${blockerIds}]  ${res.reason}`
+          );
+        }
+        return res.decision === 'CLEARED' ? 0 : 1;
+      }
       if (sub === 'notam') {
         const summary = positional.slice(1).join(' ').trim();
         if (!summary) throw new FbwError('E_CLI', `${progName} tower notam requires a message string`);
@@ -859,7 +899,7 @@ export async function main(
         });
         return 0;
       }
-      throw new FbwError('E_CLI', `Unknown tower subcommand "${sub}" (expected status, notam, release, serve)`);
+      throw new FbwError('E_CLI', `Unknown tower subcommand "${sub}" (expected status, clear, notam, release, serve)`);
     }
 
     if (cmd === 'airspace') {
