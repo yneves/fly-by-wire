@@ -43,6 +43,8 @@
     "bin/",
     "src/",
     "examples/",
+    "rules/",
+    "scripts/",
     "tsconfig.json",
     "SPEC.md",
     "README.md",

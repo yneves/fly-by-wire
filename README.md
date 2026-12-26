@@ -11,14 +11,21 @@ Strict erasable TypeScript executed natively by Node.js ESM (`>= 22.18`). `fbw` 
 
 ## 10-Second Start (`git fly`)
 
-Install `git-fly` onto your `PATH` (or symlink `bin/git-fly.ts` to `~/.local/bin/git-fly`):
+Install `git-fly` onto your `PATH` (plus optional portable global rules for Antigravity, Claude Code, or Codex) with one command:
 
 ```sh
 git clone https://github.com/yneves/fly-by-wire.git
 cd fly-by-wire
 pnpm install
-ln -sf "$(pwd)/bin/git-fly.ts" ~/.local/bin/git-fly
+
+# Install `git-fly` + `fbw` shims to ~/.local/bin and global Antigravity rules (~/.gemini/config/rules/git-fly.md)
+./scripts/install-git-fly.sh --agy
+
+# Or install for Antigravity + Claude Code + Codex and bootstrap a target repo in one shot:
+./scripts/install-git-fly.sh --all-rules --init /path/to/your-repo
 ```
+
+Generic agent rules live in [`rules/git-fly.md`](./rules/git-fly.md) (`<= 4 KB`, risk-tiered `Tier 0 / 1 / 2` policy so read-only & non-Git prompts stay zero-overhead while multi-file/parallel edits enforce Control Tower clearance, worktrees, and proof-carrying landings). To share rules inside a repository, run `./scripts/install-git-fly.sh --repo-rules /path/to/your-repo`.
 
 Bootstrap any **JS/TS, Python, Go, or Rust** repository in one command:
 
@@ -196,6 +203,7 @@ git fly airspace  check|prove|compile|run <airspace.fbw|ir.json> [--root <dir>] 
 
 - [`SPEC.md`](./SPEC.md) — Complete v2.3 EBNF grammar, reuse semantics, Control Tower & VFR Go-Around spec, multi-airport `airspace.fbw` grammar, `T0`–`T9` formal proofs, `git fly` Git-native protocol (polyglot `T0`, proof-carrying trailers + `refs/notes/fbw`, serverless remote-CAS Tower, Git hooks & `.gitattributes`), and Conductor runtime semantics.
 - [`bin/git-fly.ts`](./bin/git-fly.ts) & [`bin/fbw.ts`](./bin/fbw.ts) — Native `git fly` Git subcommand entrypoint and backwards-compatible `fbw` alias (Node.js erasable TypeScript).
+- [`rules/git-fly.md`](./rules/git-fly.md) & [`scripts/install-git-fly.sh`](./scripts/install-git-fly.sh) — Generic `<= 4 KB` risk-tiered global/repo agent rule file and zero-dependency end-to-end installer (shims, Antigravity/Claude/Codex global rules, repo rules, and `--init` bootstrap + clean `--uninstall`).
 - [`src/`](./src/) — Canonical domain types (`FBW_VERSION` SSOT), lexer, parser, secure `use` loader, template/`auto_waves` expander, airspace compiler, Phase-1 expander, static Preflight checker, polyglot map grounder (JS/TS, Python, Go, Rust) & closed-loop `map-sync`, `T0`–`T6` and `T7`–`T9` formal provers + TLA+/SMT-LIB2 exporters, IR serializer/validator, git worktree sandbox, Control Tower + serverless Git remote-CAS Tower + loopback HTTP server, Git-native trailers/notes/verify/hooks (`src/git-native.ts`), Conductor runtime + En-Route airspace runner, NDJSON Flight Data Recorder, ASCII trace renderer, and Tarjan SCC repository bootstrapper (`src/init.ts`).
 - [`examples/`](./examples/) — Grounded repository envelope ([`repo.envelope.fbw`](./examples/repo.envelope.fbw)), self-grounded codebase map ([`repo.map.fbw`](./examples/repo.map.fbw)), formally proven destination flight ([`proven-flight.fbw`](./examples/proven-flight.fbw)), reusable dogfood flight ([`reuse-flight.fbw`](./examples/reuse-flight.fbw)) + shared library ([`examples/lib/`](./examples/lib/)), multi-airport airspace mission ([`airspace.fbw`](./examples/airspace.fbw)), static flight ([`static-flight.fbw`](./examples/static-flight.fbw)), and generative fan-out flight ([`generative-flight.fbw`](./examples/generative-flight.fbw)).
 - [`tests/`](./tests/) — End-to-end unit, reuse/security, Control Tower / live VFR Go-Around / multi-airport Git mission, `git fly init` Tarjan SCC bootstrap, `git fly` polyglot `T0` / proof-carrying commits / remote-CAS Tower / Git hooks, cross-artifact cohesion gate, formal prover, exporter, CLI, anti-forgery, and real git worktree runtime tests.
