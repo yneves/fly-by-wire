@@ -609,19 +609,25 @@ function loadOptionalRepoPolicy(
 }
 
 function printHelp(progName = 'git fly'): void {
-  console.log(`${progName} — Fly-by-Wire ${FBW_MINOR_VERSION} (${FBW_VERSION}) Git-Native Progression Language, Polyglot T0 Grounding, Proof-Carrying Commits, Serverless Control Tower & Formal Prover
+  console.log(`${progName} — Fly-by-Wire ${FBW_MINOR_VERSION} (${FBW_VERSION}) · Git-native flight control for agentic coding
 
 Usage:
   ${progName} --version [--json]
   ${progName} <flight.fbw|mission.airspace.fbw> [run flags...]
+
+Setup & Git Hooks:
   ${progName} init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir fbw] [--hooks] [--gitattributes] [--force] [--json]
   ${progName} hooks     install|status|uninstall|pre-commit|pre-push [--repo <dir>] [--out-dir fbw] [--gitattributes] [--remote origin] [--require-proof] [--force] [--json]
   ${progName} verify    [rev-range] [--repo <dir>] [--envelope <env.fbw>] [--map <map.fbw>] [--out-dir fbw] [--require-proof] [--allow-override] [--json]
+
+Airspace Grounding & Formal Prover:
   ${progName} map-check <map.fbw> [--repo <dir>] [--strict] [--json]
   ${progName} map-sync  <map.fbw> [--repo <dir>] [--json]
   ${progName} prove     <flight.fbw|ir.json> [--map <map.fbw>] [--envelope <env.fbw>] [--repo <dir>] [--strict-map] [--out <proof.json>] [--tla <dir>] [--smt <file.smt2>] [--json]
   ${progName} check     <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--json]
   ${progName} compile   <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--out <ir.json>]
+
+Execution, Control Tower & Multi-Repo Federation:
   ${progName} run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--tower] [--tower-remote origin] [--max-go-arounds <n>] [--lease-ttl <ms>] [--no-git-notes] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
   ${progName} trace     <flight-log.ndjson>
   ${progName} tower     status|notam|release|serve [arg] [--repo <dir>] [--remote <origin>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--kind ADVISORY] [--json]

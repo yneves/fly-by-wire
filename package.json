@@ -1,6 +1,6 @@
 {
   "name": "@yneves/fbw",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "git fly (Fly-by-Wire / *.fbw): Git-native progression language, polyglot T0 airspace maps (JS/TS, Python, Go, Rust), proof-carrying commits (FBW-* trailers & refs/notes/fbw), serverless remote-CAS Control Tower (refs/fbw/tower), Git pre-commit/pre-push hooks, multi-airport federation, exhaustive formal provers (T0-T9, TLA+/SMT-LIB2), and isolated worktree Conductor.",
   "type": "module",
   "license": "MIT",
