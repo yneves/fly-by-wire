@@ -349,7 +349,7 @@ schedule_decl ::= "schedule" "auto_waves" ( "(" "mode" ":" "topological" ")" )?
 3. **Proof-Carrying Commits (`FBW-*` Trailers + `refs/notes/fbw`, `src/git-native.ts`):** Every commit landed by `runFlight` embeds RFC-822 trailers (`FBW-Flight`, `FBW-Lane`, `FBW-IR-Hash`, `FBW-Proof-Hash`, `FBW-Map-Hash`, `FBW-Theorems`, `FBW-Blast-Tier`) and attaches a `fbw-commit-proof/v1` JSON payload onto `refs/notes/fbw` (replicable via `git push origin refs/notes/fbw`). `git fly verify [rev-range]` verifies trailer-to-note hashes, embedded `verifyProofHash()`, `laneOwns`, envelope locks (honoring `FBW-Override: lock` only with `--allow-override`), diff LOC, and live `T0` map grounding completely offline.
 4. **Serverless Distributed Control Tower (`GitRemoteCasTowerStore`, `src/tower.ts`):** Stores each Tower transition as an immutable orphan Git commit on `refs/fbw/tower` containing `tower-state.json` and synchronizes across clones via atomic Compare-And-Swap (`git push <remote> --force-with-lease=refs/fbw/tower:<expectedOid>`). This provides multi-machine ATC over plain GitHub, GitLab, or SSH remotes with zero external servers.
 5. **Git Enforcement Hooks & `.gitattributes` (`git fly hooks`):** Installs marker-delimited hooks while preserving unmanaged user hook commands, plus optional managed `.gitattributes` rules (`fbw-zone`, `fbw-tier`, `fbw-lock`):
-   - **`pre-commit`** blocks staged edits to `envelope.locks`, checks `T0` map grounding, and checks staged LOC.
+   - **`pre-commit`** blocks staged edits to `envelope.locks`, checks `T0` map grounding, and checks staged LOC excluding generated/lock/artifact files (advisory by default; `--strict-loc` or `FBW_STRICT_LOC=1` to hard-block).
    - **`pre-push`** checks `T0` map grounding, inspects local and remote Control Tower `FREEZE` NOTAMs read-only, and verifies every pushed commit parsed from Git `pre-push` stdin ref tuples (falling back to `@{u}..HEAD` or `HEAD`).
 
 ---
@@ -360,7 +360,7 @@ schedule_decl ::= "schedule" "auto_waves" ( "(" "mode" ":" "topological" ")" )?
 git fly --version [--json]
 git fly <flight.fbw|mission.airspace.fbw> [run flags...]
 git fly init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir fbw] [--hooks] [--gitattributes] [--force] [--json]
-git fly hooks     install|status|uninstall|pre-commit|pre-push [--repo <dir>] [--out-dir fbw] [--gitattributes] [--remote origin] [--require-proof] [--force] [--json]
+git fly hooks     install|status|uninstall|pre-commit|pre-push [--repo <dir>] [--out-dir fbw] [--gitattributes] [--remote origin] [--require-proof] [--strict-loc] [--force] [--json]
 git fly verify    [rev-range] [--repo <dir>] [--envelope <env.fbw>] [--map <map.fbw>] [--out-dir fbw] [--require-proof] [--allow-override] [--json]
 git fly map-check <map.fbw> [--repo <dir>] [--strict] [--json]
 git fly map-sync  <map.fbw> [--repo <dir>] [--json]
@@ -369,6 +369,6 @@ git fly check     <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo 
 git fly compile   <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--out <ir.json>]
 git fly run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--tower] [--tower-remote origin] [--max-go-arounds <n>] [--lease-ttl <ms>] [--no-git-notes] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
 git fly trace     <flight-log.ndjson>
-git fly tower     status|clear|renew|run|notam|release|serve [arg] [--repo <dir>] [--remote <origin>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--upstream u1,u2] [--lease-ttl <ms>] [--wait] [--no-wait] [--wait-timeout <ms>] [--poll-ms <ms>] [--kind ADVISORY] [--json] [-- <cmd...>]
+git fly tower     status|clear|renew|run|land|log|notam|release|serve [arg] [--repo <dir>] [--remote <origin>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--upstream u1,u2] [--replace id1,id2] [--lease-ttl <ms>] [--max-hold <ms>] [--wait] [--no-wait] [--wait-timeout <ms>] [--poll-ms <ms>] [--message <msg>] [--push] [--no-rebase] [--allow-large] [--limit <n>] [--flight <id>] [--strict] [--force] [--kind ADVISORY] [--json] [-- <cmd...>]
 git fly airspace  check|prove|compile|run <airspace.fbw|ir.json> [--root <dir>] [--out <file>] [--tla <dir>] [--smt <file.smt2>] [--adapter shell|dry-run] [--apply] [--no-soak] [--strict-map] [--require-proof] [--log <dir>] [--json]
 ```

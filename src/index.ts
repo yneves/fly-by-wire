@@ -18,6 +18,7 @@ export { FbwError, formatDiagnostics, makeDiagnostic } from './errors.ts';
 export { expandFlight } from './expander.ts';
 export { exportSmtLib2, exportTlaPlus } from './exporters.ts';
 export {
+  checkExcludedRepoPath,
   FBW_NOTES_REF,
   formatFbwTrailers,
   getGitHooksStatus,
@@ -85,6 +86,8 @@ export {
   GitNativeTowerStore,
   GitRemoteCasTowerStore,
   HttpTowerClient,
+  isBlanketTopLevelZone,
+  resolveCanonicalRepoRoot,
   startTowerServer,
   validateGitRefName,
   validateGitRemoteName,

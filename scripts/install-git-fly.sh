@@ -227,6 +227,12 @@ remove_symlink() {
 install_rule_file() {
   local dst="$1"
   mkdir -p "$(dirname "${dst}")"
+  local src_bytes
+  src_bytes="$(wc -c < "${RULE_SRC}" | tr -d ' ')"
+  if [[ "${src_bytes}" -gt 4000 ]]; then
+    echo "Error: source rule file ${RULE_SRC} exceeds 4000-byte budget (${src_bytes} bytes)" >&2
+    exit 1
+  fi
   if [[ -f "${dst}" && "${FORCE}" -ne 1 ]]; then
     if cmp -s "${RULE_SRC}" "${dst}"; then
       echo "Up to date: ${dst}"
@@ -237,14 +243,30 @@ install_rule_file() {
       return 0
     fi
   fi
-  cp "${RULE_SRC}" "${dst}"
+  # Preserve any user-managed local overrides block delimited by <!-- fbw:local:start --> ... <!-- fbw:local:end -->
+  node - "${RULE_SRC}" "${dst}" <<'NODE'
+const fs = require('node:fs');
+const srcPath = process.argv[2];
+const dstPath = process.argv[3];
+const LOCAL_START = '<!-- fbw:local:start -->';
+const LOCAL_END = '<!-- fbw:local:end -->';
+
+const managed = fs.readFileSync(srcPath, 'utf8').replace(/\s+$/, '\n');
+let localBlock = '';
+if (fs.existsSync(dstPath)) {
+  const existing = fs.readFileSync(dstPath, 'utf8');
+  const s = existing.indexOf(LOCAL_START);
+  const e = existing.indexOf(LOCAL_END);
+  if (s !== -1 && e !== -1 && e > s) {
+    localBlock = existing.slice(s, e + LOCAL_END.length).trim();
+  }
+}
+const finalBody = localBlock ? `${managed}\n${localBlock}\n` : managed;
+fs.writeFileSync(dstPath, finalBody, 'utf8');
+NODE
   local bytes
   bytes="$(wc -c < "${dst}" | tr -d ' ')"
-  if [[ "${bytes}" -gt 4000 ]]; then
-    echo "Error: rule file ${dst} exceeds 4000-byte budget (${bytes} bytes)" >&2
-    exit 1
-  fi
-  echo "Installed rule: ${dst} (${bytes} bytes)"
+  echo "Installed rule: ${dst} (${bytes} bytes; managed template ${src_bytes} bytes)"
 }
 
 if [[ "${UNINSTALL}" -eq 1 ]]; then

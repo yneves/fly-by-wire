@@ -31,6 +31,7 @@ export type DiagnosticCode =
   | 'E_AIRWAY_BROKEN'
   | 'E_AIRSPACE_PROOF_FAILED'
   | 'E_GO_AROUND_EXHAUSTED'
+  | 'E_EXCLUDED_REPO'
   | 'E_CLI';
 
 export interface SourceLoc {
@@ -1356,9 +1357,35 @@ export interface TowerClearance {
   readonly zones: string[];
   readonly upstreamZones: string[];
   readonly acquiredAt: string;
+  readonly initialAcquiredAtMs?: number | undefined;
+  readonly renewCount?: number | undefined;
   readonly expiresAt: string;
   readonly expiresAtMs: number;
   readonly missionId: string | null;
+}
+
+export interface TowerWaiter {
+  readonly id: string;
+  readonly flightId: string;
+  readonly zones: string[];
+  readonly pid: number;
+  readonly since: string;
+  readonly sinceMs: number;
+  readonly expiresAtMs: number;
+}
+
+export interface TowerRenewOptions {
+  readonly maxHoldMs?: number | undefined;
+  readonly force?: boolean | undefined;
+}
+
+export interface TowerRenewResult {
+  readonly ok: boolean;
+  readonly clearance: TowerClearance | null;
+  readonly heldMs: number;
+  readonly waiters: TowerWaiter[];
+  readonly blockedByFairness: boolean;
+  readonly reason: string;
 }
 
 export interface TowerNotam {
@@ -1378,6 +1405,7 @@ export interface TowerState {
   readonly seq: number;
   readonly clearances: TowerClearance[];
   readonly notams: TowerNotam[];
+  readonly waiters?: TowerWaiter[] | undefined;
 }
 
 export interface TowerLogEvent {
@@ -1399,6 +1427,7 @@ export interface TowerClearanceRequest {
   readonly ttlMs?: number | undefined;
   readonly missionId?: string | null | undefined;
   readonly existingClearanceId?: string | null | undefined;
+  readonly replaceFlightIds?: readonly string[] | undefined;
 }
 
 export interface TowerClearanceDecision {
@@ -1823,6 +1852,7 @@ export interface GitHookRunResult {
   readonly repoRoot: string;
   readonly checks: CommitVerifyCheck[];
   readonly errors: string[];
+  readonly warnings?: string[] | undefined;
 }
 
 export interface RemoteTowerStoreOptions {

@@ -17,15 +17,21 @@ import type {
   TowerController,
   TowerLogEvent,
   TowerNotam,
+  TowerRenewOptions,
+  TowerRenewResult,
   TowerServerHandle,
   TowerServerOptions,
   TowerState,
   TowerStore,
+  TowerWaiter,
   TowerWaitOptions,
   VfrTrafficAssessment,
 } from './types.ts';
 
-const DEFAULT_LEASE_TTL_MS = 15 * 60_000;
+const DEFAULT_LEASE_TTL_MS = 5 * 60_000;
+const DEFAULT_MAX_HOLD_WITH_WAITERS_MS = 10 * 60_000;
+const WAITER_TTL_MS = 15_000;
+const WAITER_REFRESH_MS = Math.floor(WAITER_TTL_MS / 3);
 const LOCK_STALE_MS = 30_000;
 const DEAD_PID_STALE_MS = 500;
 const LOCK_HEARTBEAT_MS = 5_000;
@@ -34,6 +40,28 @@ const MAX_HTTP_BODY_BYTES = 64 * 1024;
 const TOWER_REF = 'refs/fbw/tower';
 const SAFE_ID_RE = /^[A-Za-z0-9_.:/-]+$/;
 const LOOPBACK_HOSTS = new Set<string>(['127.0.0.1', '::1', 'localhost']);
+const BLANKET_TOP_LEVEL_ZONES = new Set<string>([
+  '.',
+  '*',
+  '**',
+  'src',
+  'tests',
+  'test',
+  'docs',
+  'lib',
+  'app',
+  'apps',
+  'packages',
+  'crates',
+  'benchmarks',
+  'scripts',
+  'web',
+  'ui',
+  'server',
+  'client',
+  'backend',
+  'frontend',
+]);
 
 const inProcessRunwayQueues = new Map<string, Promise<void>>();
 
@@ -55,14 +83,49 @@ export function resolveGitCommonDir(repoRoot: string): string {
   }
 }
 
+/**
+ * Resolve the canonical primary repository root from a working tree or linked
+ * worktree so ephemeral subagent worktree paths never poison `TowerState.repoRoot`.
+ */
+export function resolveCanonicalRepoRoot(repoRoot: string): string {
+  const absRoot = path.resolve(repoRoot);
+  try {
+    const raw = git(['rev-parse', '--git-common-dir'], absRoot);
+    const commonDir = path.resolve(absRoot, raw);
+    if (path.basename(commonDir) === '.git') {
+      return path.dirname(commonDir);
+    }
+    return commonDir;
+  } catch {
+    return absRoot;
+  }
+}
+
+/** True when a zone token claims a blanket top-level directory or root wildcard rather than a narrow file or leaf path. */
+export function isBlanketTopLevelZone(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed === '.' || trimmed === './' || trimmed === '*' || trimmed === '**' || trimmed === '__repo_all__') {
+    return true;
+  }
+  let norm = normalizeZoneToken(trimmed);
+  if (!norm) return true;
+  if (norm.startsWith('__glob:')) norm = norm.slice(7);
+  while (norm.startsWith('./')) norm = norm.slice(2);
+  norm = norm.replace(/\/\*\*$/, '').replace(/\/\*$/, '');
+  while (norm.length > 1 && norm.endsWith('/')) norm = norm.slice(0, -1);
+  return norm.length === 0 || BLANKET_TOP_LEVEL_ZONES.has(norm);
+}
+
 function emptyTowerState(repoRoot: string): TowerState {
   return {
     schema: 'fbw-tower/v2',
-    repoRoot: path.resolve(repoRoot),
+    repoRoot: resolveCanonicalRepoRoot(repoRoot),
     updatedAt: new Date().toISOString(),
     seq: 0,
     clearances: [],
     notams: [],
+    waiters: [],
   };
 }
 
@@ -265,9 +328,10 @@ export class GitNativeTowerStore implements TowerStore {
     this.logPath = path.join(commonDir, 'tower-log.ndjson');
   }
 
-  private readStateUnlocked(): TowerState {
+  private readStateUnlocked(): { readonly state: TowerState; readonly needsPersist: boolean } {
+    const canonicalRoot = resolveCanonicalRepoRoot(this.repoRoot);
     if (!fs.existsSync(this.statePath)) {
-      return emptyTowerState(this.repoRoot);
+      return { state: emptyTowerState(canonicalRoot), needsPersist: false };
     }
     const raw = fs.readFileSync(this.statePath, 'utf8');
     const parsed: unknown = JSON.parse(raw);
@@ -279,13 +343,17 @@ export class GitNativeTowerStore implements TowerStore {
     ) {
       throw new FbwError('E_TOWER_CONFLICT', `Corrupt Tower state file at ${this.statePath}`);
     }
-    return parsed as unknown as TowerState;
+    const state = parsed as unknown as TowerState;
+    if (state.repoRoot !== canonicalRoot) {
+      return { state: { ...state, repoRoot: canonicalRoot }, needsPersist: true };
+    }
+    return { state, needsPersist: false };
   }
 
   readState(): TowerState {
     const release = acquireExclusiveLock(this.lockPath);
     try {
-      return this.readStateUnlocked();
+      return this.readStateUnlocked().state;
     } finally {
       release();
     }
@@ -294,8 +362,11 @@ export class GitNativeTowerStore implements TowerStore {
   withTransaction<T>(fn: (state: TowerState) => { readonly state: TowerState; readonly result: T }): T {
     const release = acquireExclusiveLock(this.lockPath);
     try {
-      const current = this.readStateUnlocked();
+      const { state: current, needsPersist } = this.readStateUnlocked();
       const { state: next, result } = fn(current);
+      if (next === current && !needsPersist) {
+        return result;
+      }
       const serialized = `${JSON.stringify(next, null, 2)}\n`;
       fs.mkdirSync(this.dir, { recursive: true });
       const tmpPath = `${this.statePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
@@ -678,26 +749,47 @@ export class ControlTower implements TowerController {
     this.runwayLockPath = path.join(commonDir, 'fbw-tower', 'runway.lock');
   }
 
-  private pruneExpired(state: TowerState, nowMs: number): { readonly active: TowerClearance[]; readonly expired: TowerClearance[] } {
+  private pruneExpired(
+    state: TowerState,
+    nowMs: number
+  ): {
+    readonly active: TowerClearance[];
+    readonly expired: TowerClearance[];
+    readonly activeWaiters: TowerWaiter[];
+    readonly waitersPruned: number;
+  } {
     const active: TowerClearance[] = [];
     const expired: TowerClearance[] = [];
     for (const c of state.clearances) {
       if (c.expiresAtMs <= nowMs) expired.push(c);
       else active.push(c);
     }
-    return { active, expired };
+    const rawWaiters = state.waiters ?? [];
+    const activeWaiters: TowerWaiter[] = [];
+    let waitersPruned = 0;
+    for (const w of rawWaiters) {
+      if (w.expiresAtMs <= nowMs || !isPidAlive(w.pid)) {
+        waitersPruned += 1;
+      } else {
+        activeWaiters.push(w);
+      }
+    }
+    return { active, expired, activeWaiters, waitersPruned };
   }
 
   getStatus(): TowerState {
     const nowMs = Date.now();
     return this.store.withTransaction((state) => {
-      const { active, expired } = this.pruneExpired(state, nowMs);
-      if (expired.length === 0) return { state, result: state };
+      const { active, expired, activeWaiters, waitersPruned } = this.pruneExpired(state, nowMs);
+      if (expired.length === 0 && waitersPruned === 0) {
+        return { state, result: { ...state, waiters: activeWaiters } };
+      }
       const next: TowerState = {
         ...state,
         updatedAt: new Date(nowMs).toISOString(),
         seq: state.seq + 1,
         clearances: active,
+        waiters: activeWaiters,
       };
       return { state: next, result: next };
     });
@@ -717,20 +809,31 @@ export class ControlTower implements TowerController {
     const ttlMs = Math.max(1_000, Math.min(req.ttlMs ?? DEFAULT_LEASE_TTL_MS, 24 * 3_600_000));
     const nowMs = Date.now();
 
-    const { decision, expired } = this.store.withTransaction<{
+    const replaceSet = new Set<string>(
+      (req.replaceFlightIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0)
+    );
+    for (const rid of replaceSet) {
+      if (!SAFE_ID_RE.test(rid)) {
+        throw new FbwError('E_TOWER_CONFLICT', `Invalid Tower replace flightId "${rid}"`);
+      }
+    }
+
+    const { decision, expired, replaced } = this.store.withTransaction<{
       readonly decision: TowerClearanceDecision;
       readonly expired: TowerClearance[];
+      readonly replaced: TowerClearance[];
     }>((state) => {
-      const { active, expired: pruned } = this.pruneExpired(state, nowMs);
+      const { active, expired: pruned, activeWaiters } = this.pruneExpired(state, nowMs);
 
       // Re-entry / prebooked EDCT slot validation (strictly verify flightId ownership!)
       if (req.existingClearanceId) {
         const existing = active.find((c) => c.id === req.existingClearanceId);
         if (!existing) {
           return {
-            state: pruned.length > 0 ? { ...state, updatedAt: new Date(nowMs).toISOString(), seq: state.seq + 1, clearances: active } : state,
+            state: pruned.length > 0 ? { ...state, updatedAt: new Date(nowMs).toISOString(), seq: state.seq + 1, clearances: active, waiters: activeWaiters } : state,
             result: {
               expired: pruned,
+              replaced: [],
               decision: {
                 decision: 'HOLD' as const,
                 clearance: null,
@@ -745,9 +848,10 @@ export class ControlTower implements TowerController {
           (req.missionId !== undefined && req.missionId !== null && existing.missionId !== req.missionId);
         if (ownerMismatch) {
           return {
-            state: pruned.length > 0 ? { ...state, updatedAt: new Date(nowMs).toISOString(), seq: state.seq + 1, clearances: active } : state,
+            state: pruned.length > 0 ? { ...state, updatedAt: new Date(nowMs).toISOString(), seq: state.seq + 1, clearances: active, waiters: activeWaiters } : state,
             result: {
               expired: pruned,
+              replaced: [],
               decision: {
                 decision: 'HOLD' as const,
                 clearance: null,
@@ -760,9 +864,10 @@ export class ControlTower implements TowerController {
         const missing = zones.filter((z) => !existing.zones.includes(z) && !existing.zones.includes('__repo_all__'));
         if (missing.length > 0) {
           return {
-            state: pruned.length > 0 ? { ...state, updatedAt: new Date(nowMs).toISOString(), seq: state.seq + 1, clearances: active } : state,
+            state: pruned.length > 0 ? { ...state, updatedAt: new Date(nowMs).toISOString(), seq: state.seq + 1, clearances: active, waiters: activeWaiters } : state,
             result: {
               expired: pruned,
+              replaced: [],
               decision: {
                 decision: 'HOLD' as const,
                 clearance: null,
@@ -777,6 +882,8 @@ export class ControlTower implements TowerController {
           flightName: req.flightName,
           irHash: req.irHash,
           baseSha: req.baseSha,
+          initialAcquiredAtMs: existing.initialAcquiredAtMs ?? (Date.parse(existing.acquiredAt) || nowMs),
+          renewCount: (existing.renewCount ?? 0) + 1,
           expiresAtMs: nowMs + ttlMs,
           expiresAt: new Date(nowMs + ttlMs).toISOString(),
         };
@@ -786,11 +893,13 @@ export class ControlTower implements TowerController {
           updatedAt: new Date(nowMs).toISOString(),
           seq: state.seq + 1,
           clearances: nextClearances,
+          waiters: activeWaiters,
         };
         return {
           state: nextState,
           result: {
             expired: pruned,
+            replaced: [],
             decision: {
               decision: 'CLEARED' as const,
               clearance: refreshed,
@@ -801,8 +910,14 @@ export class ControlTower implements TowerController {
         };
       }
 
-      // Check separation against every active flight (excluding same flightId re-request)
-      const others = active.filter((c) => c.flightId !== req.flightId);
+      // Check separation against every active flight (excluding same flightId re-request and explicitly replaced flights)
+      const replacedClearances = active.filter(
+        (c) => c.flightId !== req.flightId && (replaceSet.has(c.flightId) || replaceSet.has(c.id))
+      );
+      const sameExisting = active.find((c) => c.flightId === req.flightId) ?? null;
+      const others = active.filter(
+        (c) => c.flightId !== req.flightId && !replaceSet.has(c.flightId) && !replaceSet.has(c.id)
+      );
       const overlapBlockers: TowerClearance[] = [];
       const wakeBlockers: TowerClearance[] = [];
 
@@ -822,13 +937,14 @@ export class ControlTower implements TowerController {
       if (overlapBlockers.length > 0) {
         const nextState: TowerState =
           pruned.length > 0
-            ? { ...state, updatedAt: new Date(nowMs).toISOString(), seq: state.seq + 1, clearances: active }
+            ? { ...state, updatedAt: new Date(nowMs).toISOString(), seq: state.seq + 1, clearances: active, waiters: activeWaiters }
             : state;
         const names = overlapBlockers.map((b) => `${b.flightId}(${b.zones.join(',')})`).join('; ');
         return {
           state: nextState,
           result: {
             expired: pruned,
+            replaced: [],
             decision: {
               decision: 'HOLD' as const,
               clearance: null,
@@ -842,13 +958,14 @@ export class ControlTower implements TowerController {
       if (wakeBlockers.length > 0) {
         const nextState: TowerState =
           pruned.length > 0
-            ? { ...state, updatedAt: new Date(nowMs).toISOString(), seq: state.seq + 1, clearances: active }
+            ? { ...state, updatedAt: new Date(nowMs).toISOString(), seq: state.seq + 1, clearances: active, waiters: activeWaiters }
             : state;
         const names = wakeBlockers.map((b) => `${b.flightId}(${b.zones.join(',')})`).join('; ');
         return {
           state: nextState,
           result: {
             expired: pruned,
+            replaced: [],
             decision: {
               decision: 'HOLD_FOR_WAKE' as const,
               clearance: null,
@@ -870,6 +987,8 @@ export class ControlTower implements TowerController {
         zones,
         upstreamZones,
         acquiredAt: new Date(nowMs).toISOString(),
+        initialAcquiredAtMs: sameExisting?.initialAcquiredAtMs ?? (sameExisting ? Date.parse(sameExisting.acquiredAt) || nowMs : nowMs),
+        renewCount: sameExisting ? (sameExisting.renewCount ?? 0) + 1 : 0,
         expiresAt: new Date(nowMs + ttlMs).toISOString(),
         expiresAtMs: nowMs + ttlMs,
         missionId: req.missionId ?? null,
@@ -879,11 +998,13 @@ export class ControlTower implements TowerController {
         updatedAt: new Date(nowMs).toISOString(),
         seq: state.seq + 1,
         clearances: [...others, clearance],
+        waiters: activeWaiters,
       };
       return {
         state: nextState,
         result: {
           expired: pruned,
+          replaced: replacedClearances,
           decision: {
             decision: 'CLEARED' as const,
             clearance,
@@ -899,6 +1020,13 @@ export class ControlTower implements TowerController {
         type: 'CLEARANCE_EXPIRED',
         flightId: ex.flightId,
         data: { clearanceId: ex.id, zones: ex.zones, expiresAt: ex.expiresAt },
+      });
+    }
+    for (const rep of replaced) {
+      this.store.appendLog({
+        type: 'CLEARANCE_RELEASED',
+        flightId: rep.flightId,
+        data: { clearanceId: rep.id, outcome: 'REPLACED', replacedBy: req.flightId, zones: rep.zones },
       });
     }
     if (decision.decision === 'CLEARED' || logHold) {
@@ -918,56 +1046,182 @@ export class ControlTower implements TowerController {
     return decision;
   }
 
+  private upsertWaiter(waiterId: string, flightId: string, zones: readonly string[], sinceMs: number): void {
+    const nowMs = Date.now();
+    const normZones = uniqueSorted(zones.map(normalizeZoneToken));
+    const entry: TowerWaiter = {
+      id: waiterId,
+      flightId,
+      zones: normZones.length > 0 ? normZones : ['__repo_all__'],
+      pid: process.pid,
+      since: new Date(sinceMs).toISOString(),
+      sinceMs,
+      expiresAtMs: nowMs + WAITER_TTL_MS,
+    };
+    try {
+      this.store.withTransaction((state) => {
+        const { activeWaiters } = this.pruneExpired(state, nowMs);
+        const others = activeWaiters.filter((w) => w.id !== waiterId);
+        return {
+          state: { ...state, updatedAt: new Date(nowMs).toISOString(), waiters: [...others, entry] },
+          result: undefined,
+        };
+      });
+    } catch {
+      // Waiter telemetry is best-effort and must never abort waitForClearance
+    }
+  }
+
+  private removeWaiter(waiterId: string): void {
+    const nowMs = Date.now();
+    try {
+      this.store.withTransaction((state) => {
+        const { activeWaiters } = this.pruneExpired(state, nowMs);
+        const remaining = activeWaiters.filter((w) => w.id !== waiterId);
+        if (remaining.length === (state.waiters ?? []).length) return { state, result: undefined };
+        return {
+          state: { ...state, updatedAt: new Date(nowMs).toISOString(), waiters: remaining },
+          result: undefined,
+        };
+      });
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+
   async waitForClearance(req: TowerClearanceRequest, options: TowerWaitOptions = {}): Promise<TowerClearanceDecision> {
     const timeoutMs = Math.max(0, options.timeoutMs ?? 180_000);
     const pollMs = Math.max(25, Math.min(options.pollMs ?? 400, 10_000));
     const startedAt = Date.now();
     const deadline = startedAt + timeoutMs;
+    const waiterId = `wtr-${crypto.randomBytes(5).toString('hex')}`;
     let attempt = 0;
+    let registeredWaiter = false;
+    let lastWaiterUpsertMs = 0;
 
-    while (true) {
-      attempt += 1;
-      const decision = this.requestClearanceInternal(req, attempt === 1);
-      if (decision.decision === 'CLEARED') return decision;
-      const nowMs = Date.now();
-      const remainingMs = deadline - nowMs;
-      if (remainingMs <= 0) return decision;
-      options.onHold?.(decision, attempt, nowMs - startedAt);
-      const earliestExpiryMs = decision.blockers.reduce(
-        (min, b) => Math.min(min, Math.max(0, b.expiresAtMs - nowMs)),
-        Number.POSITIVE_INFINITY
-      );
-      const sleepMs = Math.max(25, Math.min(pollMs, remainingMs, earliestExpiryMs + 25));
-      await new Promise<void>((resolve) => setTimeout(resolve, sleepMs));
+    try {
+      while (true) {
+        attempt += 1;
+        const decision = this.requestClearanceInternal(req, attempt === 1);
+        if (decision.decision === 'CLEARED') return decision;
+        const nowMs = Date.now();
+        const remainingMs = deadline - nowMs;
+        if (remainingMs <= 0) return decision;
+        if (!registeredWaiter || nowMs - lastWaiterUpsertMs >= WAITER_REFRESH_MS) {
+          this.upsertWaiter(waiterId, req.flightId, req.zones, startedAt);
+          registeredWaiter = true;
+          lastWaiterUpsertMs = nowMs;
+        }
+        options.onHold?.(decision, attempt, nowMs - startedAt);
+        const earliestExpiryMs = decision.blockers.reduce(
+          (min, b) => Math.min(min, Math.max(0, b.expiresAtMs - nowMs)),
+          Number.POSITIVE_INFINITY
+        );
+        const sleepMs = Math.max(25, Math.min(pollMs, remainingMs, earliestExpiryMs + 25));
+        await new Promise<void>((resolve) => setTimeout(resolve, sleepMs));
+      }
+    } finally {
+      if (registeredWaiter) {
+        this.removeWaiter(waiterId);
+      }
     }
   }
 
-  renewClearance(flightId: string, ttlMs?: number): TowerClearance | null {
+  renewClearanceDetailed(
+    flightId: string,
+    ttlMs?: number,
+    options: TowerRenewOptions = {}
+  ): TowerRenewResult {
     const nowMs = Date.now();
     const effectiveTtl = Math.max(1_000, Math.min(ttlMs ?? DEFAULT_LEASE_TTL_MS, 24 * 3_600_000));
-    const { renewed, expired } = this.store.withTransaction<{
-      readonly renewed: TowerClearance | null;
+    const maxHoldMs =
+      options.maxHoldMs !== undefined && Number.isFinite(options.maxHoldMs) && options.maxHoldMs > 0
+        ? options.maxHoldMs
+        : DEFAULT_MAX_HOLD_WITH_WAITERS_MS;
+    const { result, expired } = this.store.withTransaction<{
+      readonly result: TowerRenewResult;
       readonly expired: TowerClearance[];
     }>((state) => {
-      const { active, expired: pruned } = this.pruneExpired(state, nowMs);
-      let updated: TowerClearance | null = null;
-      const nextClearances = active.map((c) => {
-        if (c.flightId !== flightId && c.id !== flightId) return c;
-        updated = {
-          ...c,
-          expiresAtMs: nowMs + effectiveTtl,
-          expiresAt: new Date(nowMs + effectiveTtl).toISOString(),
+      const { active, expired: pruned, activeWaiters } = this.pruneExpired(state, nowMs);
+      const target = active.find((c) => c.flightId === flightId || c.id === flightId) ?? null;
+      if (!target) {
+        const nextState: TowerState =
+          pruned.length > 0
+            ? { ...state, updatedAt: new Date(nowMs).toISOString(), seq: state.seq + 1, clearances: active, waiters: activeWaiters }
+            : state;
+        return {
+          state: nextState,
+          result: {
+            expired: pruned,
+            result: {
+              ok: false,
+              clearance: null,
+              heldMs: 0,
+              waiters: [],
+              blockedByFairness: false,
+              reason: `NO ACTIVE CLEARANCE FOR ${flightId}`,
+            },
+          },
         };
-        return updated;
-      });
-      if (!updated && pruned.length === 0) return { state, result: { renewed: null, expired: pruned } };
+      }
+
+      const initialMs = target.initialAcquiredAtMs ?? (Date.parse(target.acquiredAt) || nowMs);
+      const heldMs = Math.max(0, nowMs - initialMs);
+      const overlappingWaiters = activeWaiters.filter(
+        (w) => w.flightId !== target.flightId && zonesOverlap(target.zones, w.zones)
+      );
+
+      if (overlappingWaiters.length > 0 && heldMs >= maxHoldMs && !options.force) {
+        const nextState: TowerState =
+          pruned.length > 0
+            ? { ...state, updatedAt: new Date(nowMs).toISOString(), seq: state.seq + 1, clearances: active, waiters: activeWaiters }
+            : state;
+        const waiterIds = overlappingWaiters.map((w) => w.flightId).join(', ');
+        return {
+          state: nextState,
+          result: {
+            expired: pruned,
+            result: {
+              ok: false,
+              clearance: target,
+              heldMs,
+              waiters: overlappingWaiters,
+              blockedByFairness: true,
+              reason: `Fairness cap reached: flight "${target.flightId}" held ${Math.round(heldMs / 1000)}s >= ${Math.round(maxHoldMs / 1000)}s while ${overlappingWaiters.length} waiter(s) queued [${waiterIds}]; release or pass --force`,
+            },
+          },
+        };
+      }
+
+      const updated: TowerClearance = {
+        ...target,
+        initialAcquiredAtMs: initialMs,
+        renewCount: (target.renewCount ?? 0) + 1,
+        expiresAtMs: nowMs + effectiveTtl,
+        expiresAt: new Date(nowMs + effectiveTtl).toISOString(),
+      };
+      const nextClearances = active.map((c) => (c.id === target.id ? updated : c));
       const nextState: TowerState = {
         ...state,
         updatedAt: new Date(nowMs).toISOString(),
         seq: state.seq + 1,
         clearances: nextClearances,
+        waiters: activeWaiters,
       };
-      return { state: nextState, result: { renewed: updated, expired: pruned } };
+      return {
+        state: nextState,
+        result: {
+          expired: pruned,
+          result: {
+            ok: true,
+            clearance: updated,
+            heldMs,
+            waiters: overlappingWaiters,
+            blockedByFairness: false,
+            reason: `Renewed ${updated.id} until ${updated.expiresAt}`,
+          },
+        },
+      };
     });
     for (const ex of expired) {
       this.store.appendLog({
@@ -976,19 +1230,27 @@ export class ControlTower implements TowerController {
         data: { clearanceId: ex.id, zones: ex.zones, expiresAt: ex.expiresAt },
       });
     }
-    if (renewed) {
+    if (result.ok && result.clearance) {
       this.store.appendLog({
         type: 'CLEARANCE_GRANTED',
-        flightId: renewed.flightId,
+        flightId: result.clearance.flightId,
         data: {
           decision: 'RENEWED',
-          clearanceId: renewed.id,
-          zones: renewed.zones,
-          expiresAt: renewed.expiresAt,
+          clearanceId: result.clearance.id,
+          zones: result.clearance.zones,
+          expiresAt: result.clearance.expiresAt,
+          heldMs: result.heldMs,
+          renewCount: result.clearance.renewCount ?? 1,
+          waiters: result.waiters.map((w) => w.flightId),
         },
       });
     }
-    return renewed;
+    return result;
+  }
+
+  renewClearance(flightId: string, ttlMs?: number): TowerClearance | null {
+    const detailed = this.renewClearanceDetailed(flightId, ttlMs);
+    return detailed.ok ? detailed.clearance : null;
   }
 
   updateClearanceBase(flightId: string, newBaseSha: string): TowerClearance | null {

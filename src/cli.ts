@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { compileAirspaceFile } from './airspace.ts';
@@ -8,6 +8,7 @@ import { unifyEnvelopes } from './checker.ts';
 import { FbwError, formatDiagnostics } from './errors.ts';
 import { exportSmtLib2, exportTlaPlus } from './exporters.ts';
 import {
+  checkExcludedRepoPath,
   getGitHooksStatus,
   installGitHooks,
   runPreCommitGuard,
@@ -25,7 +26,7 @@ import { proveFlight } from './prover.ts';
 import { readFlightLog } from './recorder.ts';
 import { runFlight } from './runtime.ts';
 import { instantiateMaps, sanitizeQualifiedName } from './templates.ts';
-import { ControlTower, GitRemoteCasTowerStore, startTowerServer } from './tower.ts';
+import { ControlTower, GitRemoteCasTowerStore, isBlanketTopLevelZone, startTowerServer } from './tower.ts';
 import { renderTrace } from './trace.ts';
 import { FBW_MINOR_VERSION, FBW_VERSION } from './types.ts';
 import type {
@@ -56,15 +57,24 @@ interface CliOptions {
   applyToRepo: boolean;
   enforceStale: boolean;
   strictMap: boolean;
+  strictLoc: boolean;
   requireProof: boolean;
   json: boolean;
   tower: boolean;
   maxGoArounds: number;
   leaseTtlMs: number | undefined;
+  maxHoldMs: number | undefined;
   wait: boolean;
   noWait: boolean;
   waitTimeoutMs: number;
   pollMs: number;
+  replace: string[];
+  limit: number;
+  flightFilter: string | null;
+  message: string | null;
+  push: boolean;
+  noRebase: boolean;
+  allowLarge: boolean;
   root: string | null;
   host: string;
   port: number;
@@ -126,15 +136,24 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     applyToRepo: false,
     enforceStale: false,
     strictMap: false,
+    strictLoc: false,
     requireProof: false,
     json: false,
     tower: false,
     maxGoArounds: 2,
     leaseTtlMs: undefined,
+    maxHoldMs: undefined,
     wait: false,
     noWait: false,
     waitTimeoutMs: 180_000,
     pollMs: 400,
+    replace: [],
+    limit: 20,
+    flightFilter: null,
+    message: null,
+    push: false,
+    noRebase: false,
+    allowLarge: false,
     root: null,
     host: '127.0.0.1',
     port: 4720,
@@ -197,6 +216,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     else if (a === '--apply') opts.applyToRepo = true;
     else if (a === '--enforce-stale') opts.enforceStale = true;
     else if (a === '--strict-map' || a === '--strict') opts.strictMap = true;
+    else if (a === '--strict-loc') opts.strictLoc = true;
     else if (a === '--require-proof') opts.requireProof = true;
     else if (a === '--tower') opts.tower = true;
     else if (a === '--max-go-arounds') {
@@ -209,6 +229,34 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       if (!Number.isFinite(n) || n <= 0) throw new FbwError('E_CLI', `--lease-ttl must be positive milliseconds`);
       opts.leaseTtlMs = n;
       i += 1;
+    } else if (a === '--max-hold') {
+      const n = Number(requireValue(a, i));
+      if (!Number.isFinite(n) || n <= 0) throw new FbwError('E_CLI', `--max-hold must be positive milliseconds`);
+      opts.maxHoldMs = n;
+      i += 1;
+    } else if (a === '--replace') {
+      opts.replace = requireValue(a, i)
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      i += 1;
+    } else if (a === '--limit') {
+      const n = Number(requireValue(a, i));
+      if (!Number.isInteger(n) || n <= 0) throw new FbwError('E_CLI', `--limit must be a positive integer`);
+      opts.limit = n;
+      i += 1;
+    } else if (a === '--flight') {
+      opts.flightFilter = requireValue(a, i);
+      i += 1;
+    } else if (a === '--message') {
+      opts.message = requireValue(a, i);
+      i += 1;
+    } else if (a === '--push') {
+      opts.push = true;
+    } else if (a === '--no-rebase') {
+      opts.noRebase = true;
+    } else if (a === '--allow-large') {
+      opts.allowLarge = true;
     } else if (a === '--wait') {
       opts.wait = true;
     } else if (a === '--no-wait') {
@@ -654,7 +702,7 @@ Usage:
 
 Setup & Git Hooks:
   ${progName} init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir fbw] [--hooks] [--gitattributes] [--force] [--json]
-  ${progName} hooks     install|status|uninstall|pre-commit|pre-push [--repo <dir>] [--out-dir fbw] [--gitattributes] [--remote origin] [--require-proof] [--force] [--json]
+  ${progName} hooks     install|status|uninstall|pre-commit|pre-push [--repo <dir>] [--out-dir fbw] [--gitattributes] [--remote origin] [--require-proof] [--strict-loc] [--force] [--json]
   ${progName} verify    [rev-range] [--repo <dir>] [--envelope <env.fbw>] [--map <map.fbw>] [--out-dir fbw] [--require-proof] [--allow-override] [--json]
 
 Airspace Grounding & Formal Prover:
@@ -667,7 +715,7 @@ Airspace Grounding & Formal Prover:
 Execution, Control Tower & Multi-Repo Federation:
   ${progName} run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--tower] [--tower-remote origin] [--max-go-arounds <n>] [--lease-ttl <ms>] [--no-git-notes] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
   ${progName} trace     <flight-log.ndjson>
-  ${progName} tower     status|clear|renew|run|notam|release|serve [arg] [--repo <dir>] [--remote <origin>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--upstream u1,u2] [--lease-ttl <ms>] [--wait] [--no-wait] [--wait-timeout <ms>] [--poll-ms <ms>] [--kind ADVISORY] [--json] [-- <cmd...>]
+  ${progName} tower     status|clear|renew|run|land|log|notam|release|serve [arg] [--repo <dir>] [--remote <origin>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--upstream u1,u2] [--replace id1,id2] [--lease-ttl <ms>] [--max-hold <ms>] [--wait] [--no-wait] [--wait-timeout <ms>] [--poll-ms <ms>] [--message <msg>] [--push] [--no-rebase] [--allow-large] [--limit <n>] [--flight <id>] [--strict] [--force] [--kind ADVISORY] [--json] [-- <cmd...>]
   ${progName} airspace  check|prove|compile|run <airspace.fbw|ir.json> [--root <dir>] [--out <file>] [--tla <dir>] [--smt <file.smt2>] [--adapter shell|dry-run] [--apply] [--no-soak] [--strict-map] [--require-proof] [--log <dir>] [--json]`);
 }
 
@@ -699,6 +747,22 @@ export async function main(
         console.log(`@yneves/fbw ${FBW_VERSION}`);
       }
       return 0;
+    }
+
+    if (cmd !== 'help' && cmd !== '--help' && cmd !== '-h') {
+      const reposToCheck: string[] = [cmd === 'init' ? (positional[0] ?? opts.repo) : opts.repo];
+      if (cmd === 'airspace' && opts.root) {
+        reposToCheck.push(opts.root);
+      }
+      for (const repoToCheck of reposToCheck) {
+        const excl = checkExcludedRepoPath(repoToCheck);
+        if (excl.excluded) {
+          throw new FbwError(
+            'E_EXCLUDED_REPO',
+            `Repository "${path.resolve(repoToCheck)}" is excluded by ${excl.source} (rule: "${excl.matchedRule}"); refusing to run ${progName} ${cmd}`
+          );
+        }
+      }
     }
 
     if (cmd === 'init') {
@@ -797,10 +861,13 @@ export async function main(
       }
       if (sub === 'pre-commit') {
         const policy = loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDir);
-        const res = runPreCommitGuard(opts.repo, { ...policy, strictMap: opts.strictMap });
+        const res = runPreCommitGuard(opts.repo, { ...policy, strictMap: opts.strictMap, strictLoc: opts.strictLoc });
         if (opts.json) console.log(JSON.stringify(res, null, 2));
-        else if (!res.ok) {
-          for (const e of res.errors) console.error(`[git-fly pre-commit] ${e}`);
+        else {
+          for (const w of res.warnings ?? []) console.error(`[git-fly pre-commit] WARN: ${w}`);
+          if (!res.ok) {
+            for (const e of res.errors) console.error(`[git-fly pre-commit] ${e}`);
+          }
         }
         return res.ok ? 0 : 1;
       }
@@ -846,14 +913,79 @@ export async function main(
       const tower = opts.remote
         ? new ControlTower(opts.repo, new GitRemoteCasTowerStore(opts.repo, { remote: opts.remote }))
         : new ControlTower(opts.repo);
+      const formatBlockerSummary = (
+        blockers: ReadonlyArray<{
+          readonly flightId: string;
+          readonly expiresAt: string;
+          readonly acquiredAt: string;
+          readonly initialAcquiredAtMs?: number | undefined;
+        }>
+      ): string => {
+        const now = Date.now();
+        return blockers
+          .map((b) => {
+            const startMs = b.initialAcquiredAtMs ?? (Date.parse(b.acquiredAt) || now);
+            const heldSec = Math.max(0, Math.round((now - startMs) / 1000));
+            const expShort = b.expiresAt.length >= 19 ? `${b.expiresAt.slice(11, 19)}Z` : b.expiresAt;
+            return `${b.flightId}(expires=${expShort}, held=${heldSec}s)`;
+          })
+          .join(', ');
+      };
+      const warnBlanketZones = (zones: readonly string[]): void => {
+        if (opts.json) return;
+        const blanket = zones.filter((z) => isBlanketTopLevelZone(z));
+        if (blanket.length > 0) {
+          console.error(
+            `[ADVISORY] Blanket top-level zone(s) [${blanket.join(', ')}] serialize the entire directory; prefer exact file paths or leaf directories.`
+          );
+        }
+      };
+      const makeWaitOnHold = (flightId: string, zones: readonly string[]) => {
+        let lastHoldKey = '';
+        let lastBlockerIdsKey = '';
+        return (decision: {
+          readonly blockers: ReadonlyArray<{
+            readonly flightId: string;
+            readonly expiresAt: string;
+            readonly acquiredAt: string;
+            readonly initialAcquiredAtMs?: number | undefined;
+          }>;
+        }): void => {
+          if (opts.json) return;
+          const blockerIdsKey = decision.blockers.map((b) => b.flightId).sort().join(',');
+          const holdKey = decision.blockers.map((b) => `${b.flightId}@${b.expiresAt}`).sort().join(',');
+          if (holdKey === lastHoldKey) return;
+          const isRenewal = lastHoldKey !== '' && blockerIdsKey === lastBlockerIdsKey;
+          lastHoldKey = holdKey;
+          lastBlockerIdsKey = blockerIdsKey;
+          const tag = isRenewal ? '[WAITING: BLOCKER RENEWED]' : '[WAITING]';
+          console.error(
+            `${tag} flight=${flightId}  zones=[${zones.join(', ')}]  blockers=[${formatBlockerSummary(decision.blockers)}]  waiting up to ${Math.round(opts.waitTimeoutMs / 1000)}s...`
+          );
+        };
+      };
+
       if (sub === 'status') {
         const state = tower.getStatus();
+        const activeWaiters = state.waiters ?? [];
         if (opts.json) {
           console.log(JSON.stringify(state, null, 2));
         } else {
-          console.log(`TOWER STATUS  repo=${state.repoRoot}  clearances=${state.clearances.length}  notams=${state.notams.length}  seq=${state.seq}`);
+          const waiterPart = activeWaiters.length > 0 ? `  waiters=${activeWaiters.length}` : '';
+          console.log(
+            `TOWER STATUS  repo=${state.repoRoot}  clearances=${state.clearances.length}  notams=${state.notams.length}${waiterPart}  seq=${state.seq}`
+          );
+          const now = Date.now();
           for (const c of state.clearances) {
-            console.log(`  [CLEARED] ${c.id}  flight=${c.flightId}  zones=[${c.zones.join(', ')}]  expires=${c.expiresAt}`);
+            const startMs = c.initialAcquiredAtMs ?? (Date.parse(c.acquiredAt) || now);
+            const heldSec = Math.max(0, Math.round((now - startMs) / 1000));
+            const renews = c.renewCount ?? 0;
+            const meta = renews > 0 ? `  held=${heldSec}s  renews=${renews}` : `  held=${heldSec}s`;
+            console.log(`  [CLEARED] ${c.id}  flight=${c.flightId}  zones=[${c.zones.join(', ')}]  expires=${c.expiresAt}${meta}`);
+          }
+          for (const w of activeWaiters) {
+            const waitSec = Math.max(0, Math.round((now - w.sinceMs) / 1000));
+            console.log(`  [WAITING] ${w.id}  flight=${w.flightId}  zones=[${w.zones.join(', ')}]  pid=${w.pid}  waiting=${waitSec}s`);
           }
           for (const n of state.notams.slice(-5)) {
             console.log(`  [NOTAM ${n.kind}] ${n.id}  zones=[${n.zones.join(', ')}]  ${n.summary}`);
@@ -861,14 +993,37 @@ export async function main(
         }
         return 0;
       }
+      if (sub === 'log') {
+        let events = tower.store.readLog();
+        if (opts.flightFilter) {
+          events = events.filter((e) => e.flightId === opts.flightFilter);
+        }
+        const sliced = events.slice(-opts.limit);
+        if (opts.json) {
+          console.log(JSON.stringify(sliced, null, 2));
+        } else {
+          if (sliced.length === 0) {
+            console.log('TOWER LOG  (empty)');
+          } else {
+            for (const ev of sliced) {
+              const summary = Object.entries(ev.data)
+                .map(([k, v]) => `${k}=${Array.isArray(v) ? `[${v.join(',')}]` : String(v)}`)
+                .join('  ');
+              console.log(`#${ev.seq}  ${ev.ts}  ${ev.type}  flight=${ev.flightId ?? '-'}  ${summary}`);
+            }
+          }
+        }
+        return 0;
+      }
       if (sub === 'clear' || sub === 'acquire') {
         const flightId = positional[1]?.trim() ?? '';
         if (!flightId) {
-          throw new FbwError('E_CLI', `${progName} tower ${sub} requires a flightId (e.g. ${progName} tower clear my-task --zones src/file.ts --lease-ttl 300000 --wait)`);
+          throw new FbwError('E_CLI', `${progName} tower ${sub} requires a flightId (e.g. ${progName} tower clear my-task --zones src/file.ts --lease-ttl 300000)`);
         }
         if (opts.zones.length === 0) {
           throw new FbwError('E_CLI', `${progName} tower ${sub} requires --zones <z1,z2>`);
         }
+        warnBlanketZones(opts.zones);
         const req = {
           flightId,
           flightName: flightId,
@@ -878,22 +1033,14 @@ export async function main(
           upstreamZones: opts.upstream,
           baseSha: 'HEAD',
           ...(opts.leaseTtlMs !== undefined ? { ttlMs: opts.leaseTtlMs } : {}),
+          ...(opts.replace.length > 0 ? { replaceFlightIds: opts.replace } : {}),
         };
-        let lastHoldKey = '';
-        const res = opts.wait
+        const shouldWait = !opts.noWait;
+        const res = shouldWait
           ? await tower.waitForClearance(req, {
               timeoutMs: opts.waitTimeoutMs,
               pollMs: opts.pollMs,
-              onHold: (decision) => {
-                if (opts.json) return;
-                const blockerIds = decision.blockers.map((b) => `${b.flightId}@${b.expiresAt}`).join(',');
-                if (blockerIds !== lastHoldKey) {
-                  lastHoldKey = blockerIds;
-                  console.error(
-                    `[WAITING] flight=${flightId}  zones=[${opts.zones.join(', ')}]  blockers=[${decision.blockers.map((b) => b.flightId).join(', ')}]  waiting up to ${Math.round(opts.waitTimeoutMs / 1000)}s...`
-                  );
-                }
-              },
+              onHold: makeWaitOnHold(flightId, opts.zones),
             })
           : tower.requestClearance(req);
         if (opts.json) {
@@ -903,9 +1050,8 @@ export async function main(
             `[CLEARED] id=${res.clearance.id}  flight=${res.clearance.flightId}  zones=[${res.clearance.zones.join(', ')}]  expires=${res.clearance.expiresAt}`
           );
         } else {
-          const blockerIds = res.blockers.map((b) => b.flightId).join(', ');
           console.error(
-            `[${res.decision}] flight=${flightId}  zones=[${opts.zones.join(', ')}]  blockers=[${blockerIds}]  ${res.reason}`
+            `[${res.decision}] flight=${flightId}  zones=[${opts.zones.join(', ')}]  blockers=[${formatBlockerSummary(res.blockers)}]  ${res.reason}`
           );
         }
         return res.decision === 'CLEARED' ? 0 : 1;
@@ -915,17 +1061,67 @@ export async function main(
         if (!targetId) {
           throw new FbwError('E_CLI', `${progName} tower renew requires a flightId or clearanceId`);
         }
-        const renewed = tower.renewClearance(targetId, opts.leaseTtlMs);
-        if (opts.json) {
-          console.log(JSON.stringify({ ok: Boolean(renewed), clearance: renewed }, null, 2));
-        } else if (renewed) {
-          console.log(
-            `[RENEWED] id=${renewed.id}  flight=${renewed.flightId}  zones=[${renewed.zones.join(', ')}]  expires=${renewed.expiresAt}`
-          );
-        } else {
-          console.error(`NO ACTIVE CLEARANCE FOR ${targetId}`);
+        const detailed = tower.renewClearanceDetailed(targetId, opts.leaseTtlMs, {
+          maxHoldMs: opts.maxHoldMs,
+          force: opts.force,
+        });
+        if (!detailed.ok && !detailed.blockedByFairness && opts.zones.length > 0) {
+          // Seamless re-acquire when an expired lease is renewed with --zones
+          warnBlanketZones(opts.zones);
+          const req = {
+            flightId: targetId,
+            flightName: targetId,
+            irHash: '0'.repeat(64),
+            mapHash: null,
+            zones: opts.zones,
+            upstreamZones: opts.upstream,
+            baseSha: 'HEAD',
+            ...(opts.leaseTtlMs !== undefined ? { ttlMs: opts.leaseTtlMs } : {}),
+            ...(opts.replace.length > 0 ? { replaceFlightIds: opts.replace } : {}),
+          };
+          const reacquired = !opts.noWait
+            ? await tower.waitForClearance(req, {
+                timeoutMs: opts.waitTimeoutMs,
+                pollMs: opts.pollMs,
+                onHold: makeWaitOnHold(targetId, opts.zones),
+              })
+            : tower.requestClearance(req);
+          if (opts.json) {
+            console.log(
+              JSON.stringify(
+                { ok: reacquired.decision === 'CLEARED', reacquired: true, clearance: reacquired.clearance, decision: reacquired },
+                null,
+                2
+              )
+            );
+          } else if (reacquired.decision === 'CLEARED' && reacquired.clearance) {
+            console.log(
+              `[CLEARED (re-acquired)] id=${reacquired.clearance.id}  flight=${reacquired.clearance.flightId}  zones=[${reacquired.clearance.zones.join(', ')}]  expires=${reacquired.clearance.expiresAt}`
+            );
+          } else {
+            console.error(
+              `[${reacquired.decision}] flight=${targetId}  zones=[${opts.zones.join(', ')}]  blockers=[${formatBlockerSummary(reacquired.blockers)}]  ${reacquired.reason}`
+            );
+          }
+          return reacquired.decision === 'CLEARED' ? 0 : 1;
         }
-        return renewed ? 0 : 1;
+        if (opts.json) {
+          console.log(JSON.stringify(detailed, null, 2));
+        } else if (detailed.ok && detailed.clearance) {
+          const heldSec = Math.round(detailed.heldMs / 1000);
+          console.log(
+            `[RENEWED] id=${detailed.clearance.id}  flight=${detailed.clearance.flightId}  zones=[${detailed.clearance.zones.join(', ')}]  expires=${detailed.clearance.expiresAt}  held=${heldSec}s`
+          );
+          if (detailed.waiters.length > 0) {
+            const wIds = detailed.waiters.map((w) => `${w.flightId}(${w.zones.join(',')})`).join('; ');
+            console.error(
+              `[WAITERS] ${detailed.waiters.length} session(s) queued on overlapping zones: ${wIds} — release promptly when edits finish`
+            );
+          }
+        } else {
+          console.error(detailed.reason);
+        }
+        return detailed.ok ? 0 : 1;
       }
       if (sub === 'run' || sub === 'exec') {
         const flightId = positional[1]?.trim() ?? '';
@@ -938,6 +1134,8 @@ export async function main(
         if (passthrough.length === 0) {
           throw new FbwError('E_CLI', `${progName} tower ${sub} requires a command after "--"`);
         }
+        warnBlanketZones(opts.zones);
+        const effectiveTtlMs = opts.leaseTtlMs ?? 300_000;
         const req = {
           flightId,
           flightName: flightId,
@@ -946,29 +1144,20 @@ export async function main(
           zones: opts.zones,
           upstreamZones: opts.upstream,
           baseSha: 'HEAD',
-          ...(opts.leaseTtlMs !== undefined ? { ttlMs: opts.leaseTtlMs } : {}),
+          ttlMs: effectiveTtlMs,
+          ...(opts.replace.length > 0 ? { replaceFlightIds: opts.replace } : {}),
         };
         const shouldWait = !opts.noWait;
-        let lastHoldKey = '';
         const res = shouldWait
           ? await tower.waitForClearance(req, {
               timeoutMs: opts.waitTimeoutMs,
               pollMs: opts.pollMs,
-              onHold: (decision) => {
-                const blockerIds = decision.blockers.map((b) => `${b.flightId}@${b.expiresAt}`).join(',');
-                if (blockerIds !== lastHoldKey) {
-                  lastHoldKey = blockerIds;
-                  console.error(
-                    `[WAITING] flight=${flightId}  zones=[${opts.zones.join(', ')}]  blockers=[${decision.blockers.map((b) => b.flightId).join(', ')}]  waiting up to ${Math.round(opts.waitTimeoutMs / 1000)}s...`
-                  );
-                }
-              },
+              onHold: makeWaitOnHold(flightId, opts.zones),
             })
           : tower.requestClearance(req);
         if (res.decision !== 'CLEARED' || !res.clearance) {
-          const blockerIds = res.blockers.map((b) => b.flightId).join(', ');
           console.error(
-            `[${res.decision}] flight=${flightId}  zones=[${opts.zones.join(', ')}]  blockers=[${blockerIds}]  ${res.reason}`
+            `[${res.decision}] flight=${flightId}  zones=[${opts.zones.join(', ')}]  blockers=[${formatBlockerSummary(res.blockers)}]  ${res.reason}`
           );
           return 1;
         }
@@ -977,6 +1166,14 @@ export async function main(
           tower.releaseClearance(flightId, 'RELEASED', null, []);
           throw new FbwError('E_CLI', `${progName} tower ${sub} requires a non-empty command after "--"`);
         }
+        // Keep lease alive while child process runs; stop cleanly in finally
+        const heartbeatMs = Math.max(1_000, Math.min(Math.floor(effectiveTtlMs / 3), 60_000));
+        const heartbeat = setInterval(() => {
+          try {
+            tower.renewClearanceDetailed(flightId, effectiveTtlMs, { force: true });
+          } catch {}
+        }, heartbeatMs);
+        heartbeat.unref();
         let childExit = 1;
         try {
           childExit = await new Promise<number>((resolve, reject) => {
@@ -1005,9 +1202,142 @@ export async function main(
             });
           });
         } finally {
+          clearInterval(heartbeat);
           tower.releaseClearance(flightId, 'RELEASED', null, []);
         }
         return childExit;
+      }
+      if (sub === 'land') {
+        const flightId = positional[1]?.trim() ?? '';
+        const commitMsg = opts.message ?? opts.map;
+        if (!flightId) {
+          throw new FbwError('E_CLI', `${progName} tower land requires a flightId (e.g. ${progName} tower land land-1 --zones src/file.ts --message "fix: ..." --push)`);
+        }
+        if (opts.zones.length === 0) {
+          throw new FbwError('E_CLI', `${progName} tower land requires --zones <file1,file2>`);
+        }
+        if (!commitMsg || commitMsg.trim().length === 0) {
+          throw new FbwError('E_CLI', `${progName} tower land requires --message "<msg>" (or -m "<msg>")`);
+        }
+        warnBlanketZones(opts.zones);
+        const effectiveTtlMs = opts.leaseTtlMs ?? 300_000;
+        const req = {
+          flightId,
+          flightName: flightId,
+          irHash: '0'.repeat(64),
+          mapHash: null,
+          zones: opts.zones,
+          upstreamZones: opts.upstream,
+          baseSha: 'HEAD',
+          ttlMs: effectiveTtlMs,
+          ...(opts.replace.length > 0 ? { replaceFlightIds: opts.replace } : {}),
+        };
+        const shouldWait = !opts.noWait;
+        const res = shouldWait
+          ? await tower.waitForClearance(req, {
+              timeoutMs: opts.waitTimeoutMs,
+              pollMs: opts.pollMs,
+              onHold: makeWaitOnHold(flightId, opts.zones),
+            })
+          : tower.requestClearance(req);
+        if (res.decision !== 'CLEARED' || !res.clearance) {
+          if (opts.json) console.log(JSON.stringify({ ok: false, decision: res }, null, 2));
+          else {
+            console.error(
+              `[${res.decision}] flight=${flightId}  zones=[${opts.zones.join(', ')}]  blockers=[${formatBlockerSummary(res.blockers)}]  ${res.reason}`
+            );
+          }
+          return 1;
+        }
+        const heartbeatMs = Math.max(1_000, Math.min(Math.floor(effectiveTtlMs / 3), 60_000));
+        const heartbeat = setInterval(() => {
+          try {
+            tower.renewClearanceDetailed(flightId, effectiveTtlMs, { force: true });
+          } catch {}
+        }, heartbeatMs);
+        heartbeat.unref();
+        const gitEnv = opts.allowLarge ? { ...process.env, FBW_ALLOW_LARGE_COMMIT: '1' } : process.env;
+        const runGitStep = (args: string[], inheritIo: boolean): { readonly ok: boolean; readonly stdout: string; readonly stderr: string } => {
+          try {
+            const out = execFileSync('git', args, {
+              cwd: opts.repo,
+              env: gitEnv,
+              encoding: 'utf8',
+              stdio: inheritIo ? ['ignore', 'inherit', 'inherit'] : ['ignore', 'pipe', 'pipe'],
+            });
+            return { ok: true, stdout: out ?? '', stderr: '' };
+          } catch (err) {
+            const e = err as { stdout?: Buffer | string; stderr?: Buffer | string; message?: string };
+            return {
+              ok: false,
+              stdout: String(e.stdout ?? ''),
+              stderr: String(e.stderr ?? e.message ?? ''),
+            };
+          }
+        };
+        let landedSha: string | null = null;
+        const intentAdded: string[] = [];
+        try {
+          // Track only untracked files within `--zones` via intent-to-add (`-N`), then commit with `--only -- <zones>`
+          // so unrelated pre-staged index entries from concurrent sessions are NEVER accidentally committed.
+          const untrackedRes = runGitStep(['ls-files', '--others', '--exclude-standard', '-z', '--', ...opts.zones], false);
+          if (untrackedRes.ok && untrackedRes.stdout) {
+            for (const fp of untrackedRes.stdout.split('\0')) {
+              if (fp) intentAdded.push(fp);
+            }
+          }
+          if (intentAdded.length > 0) {
+            const addRes = runGitStep(['add', '-N', '--', ...intentAdded], !opts.json);
+            if (!addRes.ok) {
+              if (opts.json) console.log(JSON.stringify({ ok: false, step: 'git add -N', error: addRes.stderr || addRes.stdout }, null, 2));
+              else if (addRes.stderr) console.error(addRes.stderr.trim());
+              return 1;
+            }
+          }
+          const commitRes = runGitStep(['commit', '--only', '-m', commitMsg, '--', ...opts.zones], !opts.json);
+          if (!commitRes.ok) {
+            if (intentAdded.length > 0) {
+              runGitStep(['reset', '--', ...intentAdded], false);
+            }
+            if (opts.json) console.log(JSON.stringify({ ok: false, step: 'git commit', error: commitRes.stderr || commitRes.stdout }, null, 2));
+            else if (commitRes.stderr) console.error(commitRes.stderr.trim());
+            return 1;
+          }
+          const hasUpstream = runGitStep(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], false).ok;
+          if (!opts.noRebase && hasUpstream) {
+            const pullRes = runGitStep(['pull', '--rebase', '--autostash'], !opts.json);
+            if (!pullRes.ok) {
+              // Never leave a shared repository stuck mid-rebase
+              runGitStep(['rebase', '--abort'], false);
+              if (opts.json) {
+                console.log(JSON.stringify({ ok: false, step: 'git pull --rebase', abortedRebase: true, error: pullRes.stderr || pullRes.stdout }, null, 2));
+              } else {
+                console.error(`[git-fly tower land] Rebase failed and was cleanly aborted via 'git rebase --abort'.`);
+                if (pullRes.stderr) console.error(pullRes.stderr.trim());
+              }
+              return 1;
+            }
+          }
+          if (opts.push) {
+            const pushRes = runGitStep(['push'], !opts.json);
+            if (!pushRes.ok) {
+              if (opts.json) console.log(JSON.stringify({ ok: false, step: 'git push', error: pushRes.stderr || pushRes.stdout }, null, 2));
+              else if (pushRes.stderr) console.error(pushRes.stderr.trim());
+              return 1;
+            }
+          }
+          const shaRes = runGitStep(['rev-parse', 'HEAD'], false);
+          landedSha = shaRes.ok ? shaRes.stdout.trim() : null;
+          if (opts.json) {
+            console.log(JSON.stringify({ ok: true, flightId, sha: landedSha, zones: opts.zones, pushed: opts.push }, null, 2));
+          } else {
+            console.log(`[LANDED] flight=${flightId}  sha=${landedSha?.slice(0, 8) ?? 'unknown'}  zones=[${opts.zones.join(', ')}]${opts.push ? '  pushed=true' : ''}`);
+          }
+          return 0;
+        } finally {
+          clearInterval(heartbeat);
+          tower.releaseClearance(flightId, landedSha ? 'LANDED' : 'RELEASED', landedSha, opts.zones);
+        }
       }
       if (sub === 'notam') {
         const summary = positional.slice(1).join(' ').trim();
@@ -1027,9 +1357,19 @@ export async function main(
         const targetId = positional[1];
         if (!targetId) throw new FbwError('E_CLI', `${progName} tower release requires a flightId or clearanceId`);
         const released = tower.releaseClearance(targetId, 'RELEASED', null, []);
-        if (opts.json) console.log(JSON.stringify({ ok: Boolean(released), released }, null, 2));
-        else console.log(released ? `RELEASED  id=${released.id}  flight=${released.flightId}` : `NO ACTIVE CLEARANCE FOR ${targetId}`);
-        return released ? 0 : 1;
+        if (released) {
+          if (opts.json) console.log(JSON.stringify({ ok: true, alreadyReleased: false, released }, null, 2));
+          else console.log(`RELEASED  id=${released.id}  flight=${released.flightId}`);
+          return 0;
+        }
+        if (opts.strictMap) {
+          if (opts.json) console.log(JSON.stringify({ ok: false, alreadyReleased: true, released: null }, null, 2));
+          else console.error(`NO ACTIVE CLEARANCE FOR ${targetId}`);
+          return 1;
+        }
+        if (opts.json) console.log(JSON.stringify({ ok: true, alreadyReleased: true, released: null }, null, 2));
+        else console.log(`ALREADY RELEASED/EXPIRED  flight=${targetId}`);
+        return 0;
       }
       if (sub === 'serve') {
         const token = opts.token ?? process.env['FBW_TOWER_TOKEN'] ?? null;
@@ -1044,7 +1384,7 @@ export async function main(
         });
         return 0;
       }
-      throw new FbwError('E_CLI', `Unknown tower subcommand "${sub}" (expected status, clear, renew, run, notam, release, serve)`);
+      throw new FbwError('E_CLI', `Unknown tower subcommand "${sub}" (expected status, clear, renew, run, land, log, notam, release, serve)`);
     }
 
     if (cmd === 'airspace') {

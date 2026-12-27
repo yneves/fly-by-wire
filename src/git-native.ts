@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FbwError } from './errors.ts';
@@ -11,6 +12,7 @@ import {
   acquireExclusiveLock,
   GitNativeTowerStore,
   GitRemoteCasTowerStore,
+  resolveCanonicalRepoRoot,
   resolveGitCommonDir,
   validateGitRemoteName,
 } from './tower.ts';
@@ -38,6 +40,150 @@ const SAFE_FBW_DIR_RE = /^[A-Za-z0-9._/-]+$/;
 const FULL_SHA256_RE = /^[0-9a-f]{64}$/i;
 const TRAILER_HASH_RE = /^[0-9a-f]{12,64}$/i;
 const TRAILER_LINE_RE = /^[A-Za-z0-9-]+:\s*\S/;
+
+const DEFAULT_LOC_IGNORE_GLOBS: readonly string[] = [
+  '**/*.lock',
+  '**/pnpm-lock.yaml',
+  '**/package-lock.json',
+  '**/yarn.lock',
+  '**/Cargo.lock',
+  '**/dist/**',
+  '**/build/**',
+  '**/*.min.js',
+  '**/*.min.css',
+  '**/*.map',
+  '**/benchmarks/**/results*.json',
+  '**/benchmarks/**/submissions*/**',
+  'fbw/**',
+];
+
+/**
+ * Fail-closed exclusion guard checking `FBW_EXCLUDE_PATHS` and `~/.config/git-fly/exclude`.
+ * Prevents `git fly` from creating clearances, tower refs, or hooks in excluded repositories.
+ */
+export function checkExcludedRepoPath(repoRoot: string): {
+  readonly excluded: boolean;
+  readonly matchedRule: string | null;
+  readonly source: string | null;
+} {
+  const home = (process.env['HOME'] && process.env['HOME'].trim().length > 0 ? process.env['HOME'] : os.homedir()).replace(/\/+$/, '');
+  const absRepo = normalizePosix(path.resolve(repoRoot)).replace(/\/+$/, '');
+  const candidates = new Set<string>([absRepo]);
+  const addCandidate = (p: string): void => {
+    const norm = normalizePosix(path.resolve(p)).replace(/\/+$/, '');
+    if (norm) candidates.add(norm);
+    try {
+      const real = normalizePosix(fs.realpathSync(p)).replace(/\/+$/, '');
+      if (real) candidates.add(real);
+    } catch {
+      // Non-existent path is still checked via resolved path
+    }
+  };
+  addCandidate(absRepo);
+  // Also resolve canonical primary repo root so linked worktrees outside an excluded repo cannot bypass exclusions
+  if (fs.existsSync(absRepo)) {
+    addCandidate(resolveCanonicalRepoRoot(absRepo));
+  }
+
+  const expandPatterns = (raw: string): string[] => {
+    let p = raw.trim();
+    if (!p) return [];
+    if (p === '~') p = home;
+    else if (p.startsWith('~/')) p = `${home}/${p.slice(2)}`;
+    const norm = normalizePosix(p).replace(/\/+$/, '');
+    const out = new Set<string>([norm]);
+    const firstWild = norm.search(/[*?[]/);
+    if (firstWild === -1) {
+      try {
+        out.add(normalizePosix(fs.realpathSync(norm)).replace(/\/+$/, ''));
+      } catch {}
+    } else {
+      const slashBefore = norm.lastIndexOf('/', firstWild);
+      if (slashBefore > 0) {
+        const prefix = norm.slice(0, slashBefore);
+        const rest = norm.slice(slashBefore);
+        try {
+          const realPrefix = normalizePosix(fs.realpathSync(prefix)).replace(/\/+$/, '');
+          out.add(`${realPrefix}${rest}`);
+        } catch {}
+      }
+    }
+    return [...out];
+  };
+
+  const ruleMatches = (rawPat: string): boolean => {
+    for (const pat of expandPatterns(rawPat)) {
+      if (!pat) continue;
+      const hasWild = pat.includes('*') || pat.includes('?') || pat.includes('[');
+      for (const cand of candidates) {
+        if (cand === pat || cand.startsWith(`${pat}/`)) return true;
+        if (hasWild && (matchGlob(pat, cand) || matchGlob(`${pat}/**`, cand))) return true;
+      }
+    }
+    return false;
+  };
+
+  const envRaw = process.env['FBW_EXCLUDE_PATHS'] ?? '';
+  if (envRaw.trim().length > 0) {
+    for (const token of envRaw.split(/[\n:,]/)) {
+      if (token.trim() && ruleMatches(token)) {
+        return { excluded: true, matchedRule: token.trim(), source: 'FBW_EXCLUDE_PATHS' };
+      }
+    }
+  }
+
+  const excludeFile = path.join(home, '.config', 'git-fly', 'exclude');
+  if (fs.existsSync(excludeFile)) {
+    try {
+      const lines = fs.readFileSync(excludeFile, 'utf8').split(/\r?\n/);
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        if (ruleMatches(line)) {
+          return { excluded: true, matchedRule: line, source: excludeFile };
+        }
+      }
+    } catch {
+      // Ignore unreadable exclusion file
+    }
+  }
+
+  return { excluded: false, matchedRule: null, source: null };
+}
+
+function getLocIgnoredStagedFiles(repoRoot: string, stagedFiles: readonly string[]): Set<string> {
+  const ignored = new Set<string>();
+  const toCheckAttr: string[] = [];
+  for (const fp of stagedFiles) {
+    const norm = normalizePosix(fp);
+    if (DEFAULT_LOC_IGNORE_GLOBS.some((g) => matchGlob(g, norm))) {
+      ignored.add(norm);
+    } else {
+      toCheckAttr.push(norm);
+    }
+  }
+  if (toCheckAttr.length > 0) {
+    try {
+      const raw = execFileSync(
+        'git',
+        ['check-attr', '-z', 'linguist-generated', 'fbw-ignore-loc', '--', ...toCheckAttr],
+        { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+      );
+      const tokens = raw.split('\0');
+      for (let i = 0; i + 2 < tokens.length; i += 3) {
+        const fp = tokens[i];
+        const attr = tokens[i + 1];
+        const val = tokens[i + 2];
+        if (fp && (attr === 'linguist-generated' || attr === 'fbw-ignore-loc') && (val === 'set' || val === 'true')) {
+          ignored.add(normalizePosix(fp));
+        }
+      }
+    } catch {
+      // Fallback gracefully if check-attr fails
+    }
+  }
+  return ignored;
+}
 const TRAILERS_ONLY_LINE_RE = /^[A-Za-z0-9-]+:\s*/;
 const STRICT_SINGLE_PARA_TRAILER_RE = /^[A-Z][A-Za-z0-9-]*:\s*\S/;
 const CORE_PROOF_THEOREMS = [
@@ -780,11 +926,13 @@ export function runPreCommitGuard(
     readonly measureLoc?: number | null | undefined;
     readonly compiledMap?: CompiledMap | null | undefined;
     readonly strictMap?: boolean | undefined;
+    readonly strictLoc?: boolean | undefined;
   } = {}
 ): GitHookRunResult {
   const absRoot = path.resolve(repoRoot);
   const checks: CommitVerifyCheck[] = [];
   const errors: string[] = [];
+  const warnings: string[] = [];
 
   const rawStaged = git(['diff', '--cached', '--name-status', '-z'], absRoot, { trim: false });
   const stagedFiles = parseDiffNameStatusZ(rawStaged);
@@ -824,21 +972,62 @@ export function runPreCommitGuard(
 
   const measureLoc = policy.measureLoc ?? null;
   if (measureLoc !== null && measureLoc > 0 && process.env['FBW_ALLOW_LARGE_COMMIT'] !== '1') {
-    const rawNum = git(['diff', '--cached', '--numstat'], absRoot);
+    const ignoredFiles = getLocIgnoredStagedFiles(absRoot, stagedFiles);
+    const rawNum = git(['diff', '--cached', '--numstat', '-z'], absRoot, { trim: false });
     let stagedLoc = 0;
+    let ignoredCount = 0;
     if (rawNum) {
-      for (const line of rawNum.split('\n')) {
-        const [a, d] = line.split('\t');
+      const tokens = rawNum.split('\0');
+      let i = 0;
+      while (i < tokens.length) {
+        const rec = tokens[i];
+        if (!rec) {
+          i += 1;
+          continue;
+        }
+        const firstTab = rec.indexOf('\t');
+        const secondTab = firstTab === -1 ? -1 : rec.indexOf('\t', firstTab + 1);
+        if (firstTab === -1 || secondTab === -1) {
+          i += 1;
+          continue;
+        }
+        const a = rec.slice(0, firstTab);
+        const d = rec.slice(firstTab + 1, secondTab);
+        const rawPath = rec.slice(secondTab + 1);
+        let entryIgnored = false;
+        if (rawPath === '') {
+          // Rename or copy in `-z` format: `<add>\t<del>\t\0<oldPath>\0<newPath>\0`
+          const oldPath = normalizePosix(tokens[i + 1] ?? '');
+          const newPath = normalizePosix(tokens[i + 2] ?? '');
+          entryIgnored = Boolean(newPath) && ignoredFiles.has(newPath) && (!oldPath || ignoredFiles.has(oldPath));
+          i += 3;
+        } else {
+          const normPath = normalizePosix(rawPath);
+          entryIgnored = Boolean(normPath) && ignoredFiles.has(normPath);
+          i += 1;
+        }
+        if (entryIgnored) {
+          ignoredCount += 1;
+          continue;
+        }
         if (a && a !== '-') stagedLoc += Number(a) || 0;
         if (d && d !== '-') stagedLoc += Number(d) || 0;
       }
     }
+    const ignoredSuffix = ignoredCount > 0 ? ` (excluding ${ignoredCount} generated/artifact file(s))` : '';
+    const enforceStrictLoc = Boolean(policy.strictLoc) || process.env['FBW_STRICT_LOC'] === '1';
     if (stagedLoc > measureLoc) {
-      const msg = `Staged diff (${stagedLoc} LOC) exceeds envelope measure <= ${measureLoc} LOC (set FBW_ALLOW_LARGE_COMMIT=1 to override)`;
-      checks.push({ name: 'staged_measure_loc', status: 'FAIL', detail: msg });
-      errors.push(msg);
+      if (enforceStrictLoc) {
+        const msg = `Staged diff (${stagedLoc} LOC${ignoredSuffix}) exceeds envelope measure <= ${measureLoc} LOC (set FBW_ALLOW_LARGE_COMMIT=1 to override)`;
+        checks.push({ name: 'staged_measure_loc', status: 'FAIL', detail: msg });
+        errors.push(msg);
+      } else {
+        const msg = `Advisory: staged diff (${stagedLoc} LOC${ignoredSuffix}) exceeds envelope measure <= ${measureLoc} LOC (pass --strict-loc or set FBW_STRICT_LOC=1 to hard-block)`;
+        checks.push({ name: 'staged_measure_loc', status: 'PASS', detail: msg });
+        warnings.push(msg);
+      }
     } else {
-      checks.push({ name: 'staged_measure_loc', status: 'PASS', detail: `${stagedLoc} LOC <= ${measureLoc} LOC` });
+      checks.push({ name: 'staged_measure_loc', status: 'PASS', detail: `${stagedLoc} LOC <= ${measureLoc} LOC${ignoredSuffix}` });
     }
   } else {
     checks.push({ name: 'staged_measure_loc', status: 'SKIP', detail: 'No LOC limit enforced' });
@@ -850,6 +1039,7 @@ export function runPreCommitGuard(
     repoRoot: absRoot,
     checks,
     errors,
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
 

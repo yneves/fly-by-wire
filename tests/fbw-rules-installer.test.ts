@@ -2,8 +2,8 @@ import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { ControlTower, FBW_VERSION } from '../src/index.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ControlTower, FBW_VERSION, GitNativeTowerStore, isBlanketTopLevelZone } from '../src/index.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const RULE_PATH = path.join(REPO_ROOT, 'rules', 'git-fly.md');
@@ -41,7 +41,9 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(text).toContain('git fly tower clear');
     expect(text).toContain('git fly tower renew');
     expect(text).toContain('git fly tower run');
+    expect(text).toContain('git fly tower land');
     expect(text).toContain('git fly tower release');
+    expect(text).toContain('--replace');
     expect(text).toContain('--wait');
     expect(text).toContain('git fly prove');
     expect(text).toContain('git fly verify');
@@ -129,7 +131,7 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     try {
       execFileSync(
         'git',
-        ['fly', 'tower', 'clear', 'agent-2', '--zones', 'src_core', '--lease-ttl', '60000', '--repo', repo, '--json'],
+        ['fly', 'tower', 'clear', 'agent-2', '--zones', 'src_core', '--lease-ttl', '60000', '--no-wait', '--repo', repo, '--json'],
         { env, encoding: 'utf8', stdio: 'pipe' }
       );
     } catch (err) {
@@ -315,5 +317,468 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     const runRes = await runPromise;
     expect(runRes.code).toBe(7);
     expect(tower.getStatus().clearances).toHaveLength(0);
+  });
+
+  it('closes all 11 retrospective defects (P0-1..P2-3): LOC exclusions, waiters/fairness, idempotent release, --replace, exclusions, worktree repoRoot, heartbeat, tower land, tower log, defaults', async () => {
+    const cliBin = path.join(REPO_ROOT, 'bin', 'git-fly.ts');
+    const repo = makeTempDir('git-fly-retro-');
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'fbw@example.com'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'FBW'], { cwd: repo, stdio: 'pipe' });
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'dist'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'fbw'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), 'export const b = 2;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.gitattributes'), 'src/generated.ts fbw-ignore-loc\n', 'utf8');
+    fs.writeFileSync(
+      path.join(repo, 'fbw', 'repo.envelope.fbw'),
+      'envelope repo {\n  tension <= 3\n  measure <= 20 loc\n  budget <= $25.00\n  vote >= 2 dissimilar\n}\n',
+      'utf8'
+    );
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'pipe' });
+
+    // P0-1: pre-commit excludes dist/, lockfiles, and .gitattributes fbw-ignore-loc; advisory by default, strict with --strict-loc
+    fs.writeFileSync(path.join(repo, 'dist', 'bundle.js'), Array.from({ length: 100 }, (_, i) => `const x${i}=${i};`).join('\n') + '\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'generated.ts'), Array.from({ length: 100 }, (_, i) => `export const g${i}=${i};`).join('\n') + '\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 2;\n', 'utf8');
+    execFileSync('git', ['add', 'dist/bundle.js', 'src/generated.ts', 'src/a.ts'], { cwd: repo, stdio: 'pipe' });
+    const locIgnoredJson = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'hooks', 'pre-commit', '--repo', repo, '--strict-loc', '--json'], { encoding: 'utf8' })
+    ) as { ok: boolean; warnings?: string[] };
+    expect(locIgnoredJson.ok).toBe(true);
+
+    // Real code > 20 LOC: advisory pass by default, hard-block with --strict-loc
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), Array.from({ length: 40 }, (_, i) => `export const a${i}=${i};`).join('\n') + '\n', 'utf8');
+    execFileSync('git', ['add', 'src/a.ts'], { cwd: repo, stdio: 'pipe' });
+    const advisoryJson = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'hooks', 'pre-commit', '--repo', repo, '--json'], { encoding: 'utf8' })
+    ) as { ok: boolean; warnings?: string[] };
+    expect(advisoryJson.ok).toBe(true);
+    expect(advisoryJson.warnings?.length).toBe(1);
+
+    let strictBlocked = false;
+    try {
+      execFileSync(process.execPath, [cliBin, 'hooks', 'pre-commit', '--repo', repo, '--strict-loc', '--json'], { stdio: 'pipe' });
+    } catch {
+      strictBlocked = true;
+    }
+    expect(strictBlocked).toBe(true);
+    execFileSync('git', ['reset', '--hard', 'HEAD'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['clean', '-fd'], { cwd: repo, stdio: 'pipe' });
+
+    // P1-2: Linked worktree never poisons canonical TowerState.repoRoot
+    const wtDir = path.join(makeTempDir('git-fly-wt-'), 'linked-lane');
+    execFileSync('git', ['worktree', 'add', '-b', 'wt-test', wtDir], { cwd: repo, stdio: 'pipe' });
+    try {
+      execFileSync(
+        process.execPath,
+        [cliBin, 'tower', 'clear', 'wt-flight', '--zones', 'src/a.ts', '--lease-ttl', '60000', '--repo', wtDir],
+        { encoding: 'utf8' }
+      );
+      const st = JSON.parse(
+        execFileSync(process.execPath, [cliBin, 'tower', 'status', '--repo', repo, '--json'], { encoding: 'utf8' })
+      ) as { repoRoot: string };
+      expect(fs.realpathSync(st.repoRoot)).toBe(fs.realpathSync(repo));
+      execFileSync(process.execPath, [cliBin, 'tower', 'release', 'wt-flight', '--repo', repo], { encoding: 'utf8' });
+    } finally {
+      execFileSync('git', ['worktree', 'remove', '--force', wtDir], { cwd: repo, stdio: 'pipe' });
+    }
+
+    // P0-3: Idempotent `tower release` exits 0 when missing/expired (`--strict` exits 1), and `tower renew --zones` re-acquires
+    const idemRel = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'release', 'already-gone', '--repo', repo, '--json'], { encoding: 'utf8' })
+    ) as { ok: boolean; alreadyReleased: boolean };
+    expect(idemRel.ok).toBe(true);
+    expect(idemRel.alreadyReleased).toBe(true);
+
+    let strictRelFailed = false;
+    try {
+      execFileSync(process.execPath, [cliBin, 'tower', 'release', 'already-gone', '--strict', '--repo', repo], { stdio: 'pipe' });
+    } catch {
+      strictRelFailed = true;
+    }
+    expect(strictRelFailed).toBe(true);
+
+    const reacq = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'tower', 'renew', 'expired-id', '--zones', 'src/a.ts', '--lease-ttl', '60000', '--repo', repo, '--json'],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean; reacquired: boolean; clearance: { flightId: string } };
+    expect(reacq.ok).toBe(true);
+    expect(reacq.reacquired).toBe(true);
+    expect(reacq.clearance.flightId).toBe('expired-id');
+
+    // P0-4: `tower run --replace` atomically hands off without self-deadlock
+    execFileSync(
+      process.execPath,
+      [
+        cliBin,
+        'tower',
+        'run',
+        'land-expired-id',
+        '--replace',
+        'expired-id',
+        '--zones',
+        'src/a.ts',
+        '--lease-ttl',
+        '60000',
+        '--no-wait',
+        '--repo',
+        repo,
+        '--',
+        process.execPath,
+        '-e',
+        'process.exit(0)',
+      ],
+      { encoding: 'utf8' }
+    );
+    expect(new ControlTower(repo).getStatus().clearances).toHaveLength(0);
+
+    // P2-1: Default TTL is 5m (~300000ms), blanket dir warns on stderr, and `tower clear` waits by default
+    const blanketRes = await new Promise<{ stdout: string; stderr: string; code: number }>((resolve) => {
+      execFile(
+        process.execPath,
+        [cliBin, 'tower', 'clear', 'default-ttl-flight', '--zones', 'src', '--repo', repo],
+        (err, stdout, stderr) => resolve({ stdout, stderr, code: err ? 1 : 0 })
+      );
+    });
+    expect(blanketRes.code).toBe(0);
+    expect(blanketRes.stderr).toContain('[ADVISORY]');
+    const ttlState = new ControlTower(repo).getStatus().clearances[0]!;
+    const ttlDelta = ttlState.expiresAtMs - Date.parse(ttlState.acquiredAt);
+    expect(ttlDelta).toBeGreaterThanOrEqual(290_000);
+    expect(ttlDelta).toBeLessThanOrEqual(310_000);
+
+    // P0-2 + P2-3: Active waiter visibility, renewal warning, blocker-renewed diagnostic, and fairness cap
+    const waiterProc = new Promise<{ code: number; stderr: string }>((resolve) => {
+      execFile(
+        process.execPath,
+        [
+          cliBin,
+          'tower',
+          'clear',
+          'starved-peer',
+          '--zones',
+          'src/a.ts',
+          '--wait-timeout',
+          '4000',
+          '--poll-ms',
+          '50',
+          '--repo',
+          repo,
+        ],
+        (err, _stdout, stderr) => resolve({ code: err ? 1 : 0, stderr })
+      );
+    });
+    await new Promise((r) => setTimeout(r, 250));
+    const renewWithWaiter = await new Promise<{ stdout: string; stderr: string; code: number }>((resolve) => {
+      execFile(
+        process.execPath,
+        [cliBin, 'tower', 'renew', 'default-ttl-flight', '--lease-ttl', '60000', '--repo', repo],
+        (err, stdout, stderr) => resolve({ stdout, stderr, code: err ? 1 : 0 })
+      );
+    });
+    expect(renewWithWaiter.code).toBe(0);
+    expect(renewWithWaiter.stderr).toContain('[WAITERS]');
+
+    // Fairness cap blocks renewal when max-hold exceeded while waiters queue
+    let fairnessBlocked = false;
+    try {
+      execFileSync(
+        process.execPath,
+        [cliBin, 'tower', 'renew', 'default-ttl-flight', '--lease-ttl', '60000', '--max-hold', '1', '--repo', repo],
+        { stdio: 'pipe' }
+      );
+    } catch (err) {
+      expect(String((err as { stderr?: Buffer | string }).stderr ?? '')).toContain('Fairness cap reached');
+      fairnessBlocked = true;
+    }
+    expect(fairnessBlocked).toBe(true);
+
+    await new Promise((r) => setTimeout(r, 150));
+    execFileSync(process.execPath, [cliBin, 'tower', 'release', 'default-ttl-flight', '--repo', repo], { encoding: 'utf8' });
+    const waiterDone = await waiterProc;
+    expect(waiterDone.code).toBe(0);
+    expect(waiterDone.stderr).toContain('[WAITING]');
+    expect(waiterDone.stderr).toContain('[WAITING: BLOCKER RENEWED]');
+    execFileSync(process.execPath, [cliBin, 'tower', 'release', 'starved-peer', '--repo', repo], { encoding: 'utf8' });
+
+    // P1-3: `tower run` lease heartbeat keeps clearance alive across child running longer than TTL
+    const hbRes = await new Promise<{ code: number }>((resolve) => {
+      execFile(
+        process.execPath,
+        [
+          cliBin,
+          'tower',
+          'run',
+          'hb-flight',
+          '--zones',
+          'src/a.ts',
+          '--lease-ttl',
+          '1500',
+          '--repo',
+          repo,
+          '--',
+          process.execPath,
+          '-e',
+          'setTimeout(() => process.exit(0), 2200)',
+        ],
+        (err) => resolve({ code: err ? 1 : 0 })
+      );
+    });
+    expect(hbRes.code).toBe(0);
+    // Verify log recorded at least one RENEWED event for hb-flight (P2-2: `tower log`!)
+    const hbLog = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'log', '--flight', 'hb-flight', '--limit', '10', '--repo', repo, '--json'], {
+        encoding: 'utf8',
+      })
+    ) as Array<{ type: string; data: { decision?: string } }>;
+    expect(hbLog.some((e) => e.type === 'CLEARANCE_GRANTED' && e.data.decision === 'RENEWED')).toBe(true);
+    expect(new ControlTower(repo).getStatus().clearances).toHaveLength(0);
+
+    // P1-4: Argv-safe `tower land` commits Perl/shell metacharacters literally and stages ONLY --zones files
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 42;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), 'export const b = 999;\n', 'utf8');
+    execFileSync(
+      process.execPath,
+      [cliBin, 'tower', 'clear', 'edit-a', '--zones', 'src/a.ts', '--lease-ttl', '60000', '--repo', repo],
+      { encoding: 'utf8' }
+    );
+    const weirdMsg = 'fix(vm): preserve $^S ${^LAST_FH} $(echo nope) `uname`';
+    const landOut = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          cliBin,
+          'tower',
+          'land',
+          'land-a',
+          '--replace',
+          'edit-a',
+          '--zones',
+          'src/a.ts',
+          '--message',
+          weirdMsg,
+          '--no-rebase',
+          '--repo',
+          repo,
+          '--json',
+        ],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean; sha: string };
+    expect(landOut.ok).toBe(true);
+    expect(execFileSync('git', ['log', '-1', '--pretty=%s'], { cwd: repo, encoding: 'utf8' }).trim()).toBe(weirdMsg);
+    // Unclaimed dirty file src/b.ts must remain unstaged & uncommitted
+    expect(execFileSync('git', ['status', '--short'], { cwd: repo, encoding: 'utf8' })).toContain('M src/b.ts');
+    expect(new ControlTower(repo).getStatus().clearances).toHaveLength(0);
+
+    // P1-4b: `tower land` cleanly runs `git rebase --abort` on remote conflict and releases clearance
+    const bareRemote = makeTempDir('git-fly-bare-');
+    execFileSync('git', ['init', '--bare', '-b', 'main'], { cwd: bareRemote, stdio: 'pipe' });
+    const cloneA = makeTempDir('git-fly-clone-a-');
+    const cloneB = makeTempDir('git-fly-clone-b-');
+    execFileSync('git', ['clone', bareRemote, cloneA], { stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'fbw@example.com'], { cwd: cloneA, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'FBW'], { cwd: cloneA, stdio: 'pipe' });
+    fs.writeFileSync(path.join(cloneA, 'conflict.txt'), 'line1\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: cloneA, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'seed'], { cwd: cloneA, stdio: 'pipe' });
+    execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: cloneA, stdio: 'pipe' });
+
+    execFileSync('git', ['clone', bareRemote, cloneB], { stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'fbw@example.com'], { cwd: cloneB, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'FBW'], { cwd: cloneB, stdio: 'pipe' });
+
+    // Diverging edits on same line in cloneA (pushed) vs cloneB (landed)
+    fs.writeFileSync(path.join(cloneA, 'conflict.txt'), 'from-A\n', 'utf8');
+    execFileSync('git', ['commit', '-am', 'update from A'], { cwd: cloneA, stdio: 'pipe' });
+    execFileSync('git', ['push'], { cwd: cloneA, stdio: 'pipe' });
+
+    fs.writeFileSync(path.join(cloneB, 'conflict.txt'), 'from-B\n', 'utf8');
+    let conflictLandFailed = false;
+    try {
+      execFileSync(
+        process.execPath,
+        [cliBin, 'tower', 'land', 'land-conflict', '--zones', 'conflict.txt', '--message', 'from B', '--push', '--repo', cloneB, '--json'],
+        { stdio: 'pipe', encoding: 'utf8' }
+      );
+    } catch (err) {
+      const parsed = JSON.parse(String((err as { stdout?: Buffer | string }).stdout ?? '{}')) as {
+        ok: boolean;
+        abortedRebase: boolean;
+      };
+      expect(parsed.ok).toBe(false);
+      expect(parsed.abortedRebase).toBe(true);
+      conflictLandFailed = true;
+    }
+    expect(conflictLandFailed).toBe(true);
+    // Repo must NOT be left stuck mid-rebase and tower lock must be released
+    expect(fs.existsSync(path.join(cloneB, '.git', 'rebase-merge'))).toBe(false);
+    expect(fs.existsSync(path.join(cloneB, '.git', 'rebase-apply'))).toBe(false);
+    expect(new ControlTower(cloneB).getStatus().clearances).toHaveLength(0);
+
+    // P1-1: Native fail-closed exclusion via ~/.config/git-fly/exclude & FBW_EXCLUDE_PATHS + installer local block preservation
+    const exclHome = makeTempDir('git-fly-excl-home-');
+    const exclRepo = makeTempDir('git-fly-excl-repo-');
+    execFileSync('git', ['init', '-b', 'main'], { cwd: exclRepo, stdio: 'pipe' });
+    fs.mkdirSync(path.join(exclHome, '.config', 'git-fly'), { recursive: true });
+    fs.writeFileSync(path.join(exclHome, '.config', 'git-fly', 'exclude'), `${exclRepo}\n`, 'utf8');
+    let excludedBlocked = false;
+    try {
+      execFileSync(
+        process.execPath,
+        [cliBin, 'tower', 'clear', 'blocked', '--zones', 'src/a.ts', '--repo', exclRepo],
+        { env: { ...process.env, HOME: exclHome }, stdio: 'pipe' }
+      );
+    } catch (err) {
+      expect(String((err as { stderr?: Buffer | string }).stderr ?? '')).toContain('E_EXCLUDED_REPO');
+      excludedBlocked = true;
+    }
+    expect(excludedBlocked).toBe(true);
+    expect(fs.existsSync(path.join(exclRepo, '.git', 'fbw-tower'))).toBe(false);
+
+    // Installer preserves <!-- fbw:local:start --> ... <!-- fbw:local:end --> on upgrade
+    const localBlock = '<!-- fbw:local:start -->\n## Local Exclusions\n- Never run in excluded client repos.\n<!-- fbw:local:end -->\n';
+    const instRule = path.join(exclHome, '.gemini', 'config', 'rules', 'git-fly.md');
+    fs.mkdirSync(path.dirname(instRule), { recursive: true });
+    fs.writeFileSync(instRule, `${fs.readFileSync(RULE_PATH, 'utf8')}\n${localBlock}`, 'utf8');
+    execFileSync(INSTALLER_PATH, ['--home', exclHome, '--agy'], {
+      env: { ...process.env, HOME: exclHome, PATH: `${path.join(exclHome, '.local', 'bin')}:${process.env['PATH'] ?? ''}` },
+      encoding: 'utf8',
+    });
+    const upgraded = fs.readFileSync(instRule, 'utf8');
+    expect(upgraded).toContain('<!-- fbw:local:start -->');
+    expect(upgraded).toContain('Never run in excluded client repos.');
+
+    // Round 2 regression tests for G1..G6:
+    // G1: `tower land` uses `--only -- <zones>` so pre-staged unrelated files are NEVER committed, and intent-added files are cleaned on failure
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), 'export const b = 777;\n', 'utf8');
+    execFileSync('git', ['add', 'src/b.ts'], { cwd: repo, stdio: 'pipe' }); // unrelated pre-staged file in index!
+    fs.writeFileSync(path.join(repo, 'src', 'new-only.ts'), 'export const n = 1;\n', 'utf8');
+    const isolatedLand = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'tower', 'land', 'land-only-new', '--zones', 'src/new-only.ts', '--message', 'feat: isolated new file', '--no-rebase', '--repo', repo, '--json'],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean };
+    expect(isolatedLand.ok).toBe(true);
+    const committedFiles = execFileSync('git', ['show', '--name-only', '--pretty=format:', 'HEAD'], { cwd: repo, encoding: 'utf8' })
+      .trim()
+      .split('\n')
+      .filter(Boolean);
+    expect(committedFiles).toEqual(['src/new-only.ts']);
+    // Unrelated pre-staged src/b.ts remains staged and uncommitted!
+    expect(execFileSync('git', ['diff', '--cached', '--name-only'], { cwd: repo, encoding: 'utf8' }).trim()).toBe('src/b.ts');
+    execFileSync('git', ['reset', '--hard', 'HEAD'], { cwd: repo, stdio: 'pipe' });
+
+    // G2: `-z` numstat & check-attr correctly ignore renamed generated/dist files and non-ASCII ignored paths under --strict-loc
+    fs.mkdirSync(path.join(repo, 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'dist', 'old.js'), Array.from({ length: 40 }, (_, i) => `const o${i}=${i};`).join('\n') + '\n', 'utf8');
+    execFileSync('git', ['add', 'dist/old.js'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'seed dist/old.js'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['mv', 'dist/old.js', 'dist/new.js'], { cwd: repo, stdio: 'pipe' });
+    fs.writeFileSync(path.join(repo, 'dist', 'new.js'), Array.from({ length: 60 }, (_, i) => `const o${i}=${i};`).join('\n') + '\n', 'utf8');
+    execFileSync('git', ['add', 'dist/new.js'], { cwd: repo, stdio: 'pipe' });
+    const renamedCheck = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'hooks', 'pre-commit', '--repo', repo, '--strict-loc', '--json'], { encoding: 'utf8' })
+    ) as { ok: boolean };
+    expect(renamedCheck.ok).toBe(true);
+    execFileSync('git', ['reset', '--hard', 'HEAD'], { cwd: repo, stdio: 'pipe' });
+
+    // G3: Linked worktree located outside an excluded repo still fails closed with E_EXCLUDED_REPO, and airspace --root is checked
+    execFileSync('git', ['config', 'user.email', 'fbw@example.com'], { cwd: exclRepo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'FBW'], { cwd: exclRepo, stdio: 'pipe' });
+    fs.writeFileSync(path.join(exclRepo, 'README.md'), 'excluded\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: exclRepo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: exclRepo, stdio: 'pipe' });
+    const exclWt = path.join(makeTempDir('git-fly-excl-wt-'), 'outside-wt');
+    execFileSync('git', ['worktree', 'add', '-b', 'wt-excl', exclWt], { cwd: exclRepo, stdio: 'pipe' });
+    try {
+      let wtBlocked = false;
+      try {
+        execFileSync(
+          process.execPath,
+          [cliBin, 'tower', 'clear', 'blocked-wt', '--zones', 'README.md', '--repo', exclWt],
+          { env: { ...process.env, HOME: exclHome }, stdio: 'pipe' }
+        );
+      } catch (err) {
+        expect(String((err as { stderr?: Buffer | string }).stderr ?? '')).toContain('E_EXCLUDED_REPO');
+        wtBlocked = true;
+      }
+      expect(wtBlocked).toBe(true);
+      expect(fs.existsSync(path.join(exclRepo, '.git', 'fbw-tower'))).toBe(false);
+    } finally {
+      execFileSync('git', ['worktree', 'remove', '--force', exclWt], { cwd: exclRepo, stdio: 'pipe' });
+    }
+    let airspaceRootBlocked = false;
+    try {
+      execFileSync(
+        process.execPath,
+        [cliBin, 'airspace', 'check', path.join(REPO_ROOT, 'examples', 'airspace.fbw'), '--root', exclRepo],
+        { env: { ...process.env, HOME: exclHome }, stdio: 'pipe' }
+      );
+    } catch (err) {
+      expect(String((err as { stderr?: Buffer | string }).stderr ?? '')).toContain('E_EXCLUDED_REPO');
+      airspaceRootBlocked = true;
+    }
+    expect(airspaceRootBlocked).toBe(true);
+
+    // G4: isBlanketTopLevelZone detects `.`, `./`, `src/**`, `tests/*` while allowing narrow leaf paths
+    expect(isBlanketTopLevelZone('.')).toBe(true);
+    expect(isBlanketTopLevelZone('./')).toBe(true);
+    expect(isBlanketTopLevelZone('src/**')).toBe(true);
+    expect(isBlanketTopLevelZone('tests/*')).toBe(true);
+    expect(isBlanketTopLevelZone('src/tower.ts')).toBe(false);
+
+    // G5 + G6: waitForClearance throttles waiter upserts AND GitNativeTowerStore.withTransaction skips disk writes on no-op HOLD polls
+    const throttleStore = new GitNativeTowerStore(repo);
+    const throttleTower = new ControlTower(repo, throttleStore);
+    throttleTower.requestClearance({
+      flightId: 'hold-blocker',
+      flightName: 'hold-blocker',
+      irHash: '0'.repeat(64),
+      mapHash: null,
+      zones: ['src/a.ts'],
+      upstreamZones: [],
+      baseSha: 'HEAD',
+      ttlMs: 60_000,
+    });
+    const renameSpy = vi.spyOn(fs, 'renameSync');
+    try {
+      let pollAttempts = 0;
+      const waitThrottleRes = await throttleTower.waitForClearance(
+        {
+          flightId: 'throttled-waiter',
+          flightName: 'throttled-waiter',
+          irHash: '0'.repeat(64),
+          mapHash: null,
+          zones: ['src/a.ts'],
+          upstreamZones: [],
+          baseSha: 'HEAD',
+          ttlMs: 60_000,
+        },
+        {
+          timeoutMs: 420,
+          pollMs: 40,
+          onHold: () => {
+            pollAttempts += 1;
+          },
+        }
+      );
+      expect(waitThrottleRes.decision).toBe('HOLD');
+      expect(pollAttempts).toBeGreaterThanOrEqual(5);
+      // Across >=5 HOLD poll ticks, state.json is written ONLY twice: 1 initial waiter register + 1 finally waiter removal (0 per-tick writes)
+      const stateWrites = renameSpy.mock.calls.filter((args) => args[1] === throttleStore.statePath).length;
+      expect(stateWrites).toBe(2);
+    } finally {
+      renameSpy.mockRestore();
+      throttleTower.releaseClearance('hold-blocker', 'RELEASED');
+    }
   });
 });
