@@ -1,33 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T18:44:02.569Z",
-  "seq": 6,
-  "clearances": [
-    {
-      "id": "clr-f29d9451fb4b",
-      "flightId": "fix-attest-r1-gaps",
-      "flightName": "fix-attest-r1-gaps",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "README.md",
-        "SPEC.md",
-        "rules/git-fly.md",
-        "src/git-native.ts",
-        "tests/fbw-rules-installer.test.ts"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T18:44:02.569Z",
-      "initialAcquiredAtMs": 1798397042569,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T18:49:02.569Z",
-      "expiresAtMs": 1798397342569,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T18:45:02.279Z",
+  "seq": 7,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-468355ddd5",
