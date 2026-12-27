@@ -3,7 +3,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ControlTower, FBW_VERSION, GitNativeTowerStore, GitRemoteCasTowerStore, isBlanketTopLevelZone } from '../src/index.ts';
+import {
+  ControlTower,
+  FBW_VERSION,
+  GitNativeTowerStore,
+  GitRemoteCasTowerStore,
+  isBlanketTopLevelZone,
+  readCommitReceiptNote,
+  verifyCommit,
+  verifyReceiptSignature,
+} from '../src/index.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const RULE_PATH = path.join(REPO_ROOT, 'rules', 'git-fly.md');
@@ -1738,5 +1747,315 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(handed.ok).toBe(true);
     expect(handed.clearance?.ownerHost).toBe('custom-host-z');
     localTower.releaseClearance('h-child', 'RELEASED', null, [], { force: true });
+  }, 30_000);
+
+  it('supports opt-in signed attestations (git fly attest, .fbw/gates.json paths + zone/downstream scoping, tower/lane land --attest --sign) and fail-closed verify --require-signed', () => {
+    const cliBin = path.join(REPO_ROOT, 'bin', 'git-fly.ts');
+    const root = makeTempDir('git-fly-attest-');
+    const bareRemote = path.join(root, 'origin.git');
+    const repo = path.join(root, 'dev');
+    const ciClone = path.join(root, 'ci-runner');
+    const keyDir = path.join(root, 'keys');
+    fs.mkdirSync(keyDir, { recursive: true });
+
+    // Generate ephemeral trusted & untrusted OpenSSH ed25519 keys
+    const trustedKey = path.join(keyDir, 'trusted_ed25519');
+    const untrustedKey = path.join(keyDir, 'untrusted_ed25519');
+    execFileSync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-C', 'yuri@studio', '-f', trustedKey], { stdio: 'pipe' });
+    execFileSync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-C', 'rogue@evil', '-f', untrustedKey], { stdio: 'pipe' });
+    const trustedPub = fs.readFileSync(`${trustedKey}.pub`, 'utf8').trim();
+
+    execFileSync('git', ['init', '--bare', '-b', 'main', bareRemote], { stdio: 'pipe' });
+    execFileSync('git', ['clone', bareRemote, repo], { stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'yuri@studio'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Yuri'], { cwd: repo, stdio: 'pipe' });
+
+    fs.mkdirSync(path.join(repo, 'src', 'core'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'app'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'fbw'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.fbw'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'README.md'), '# Demo\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'core', 'math.ts'), 'export const add = (a: number, b: number) => a + b;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'app', 'main.ts'), "import { add } from '../core/math.ts';\nexport const v = add(1, 2);\n", 'utf8');
+    fs.writeFileSync(
+      path.join(repo, 'fbw', 'repo.map.fbw'),
+      `map attest_map {
+  zone core ["src/core/math.ts"] tier contract
+  zone app ["src/app/main.ts"] tier internal depends [core]
+  beacon unit kind det covers [core, app]
+}
+`,
+      'utf8'
+    );
+    fs.writeFileSync(path.join(repo, '.fbw', 'allowed_signers'), `yuri@studio ${trustedPub}\n`, 'utf8');
+    fs.writeFileSync(
+      path.join(repo, '.fbw', 'gates.json'),
+      JSON.stringify(
+        {
+          schema: 'fbw-gates/v1',
+          signers: '.fbw/allowed_signers',
+          map: 'fbw/repo.map.fbw',
+          requireSigned: true,
+          gates: [
+            { id: 'docs-check', paths: ['**/*.md'], cmd: 'test -f README.md && test ! -f dirty-untracked.tmp' },
+            { id: 'core-check', zones: ['core'], cmd: 'test -f src/core/math.ts && test ! -f dirty-untracked.tmp' },
+            { id: 'app-check', zones: ['app'], cmd: 'test -f src/app/main.ts && test ! -f dirty-untracked.tmp' },
+          ],
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init repo with map & gates'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: repo, stdio: 'pipe' });
+
+    // 1. Clean-worktree proof + path-only gate selection: leave dirty file in working dir, edit README.md only
+    fs.writeFileSync(path.join(repo, 'dirty-untracked.tmp'), 'dirty!', 'utf8');
+    fs.writeFileSync(path.join(repo, 'README.md'), '# Demo v2\n', 'utf8');
+    execFileSync('git', ['add', 'README.md'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'docs: update readme'], { cwd: repo, stdio: 'pipe' });
+
+    const docsAttest = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'attest', 'HEAD', '--sign', '--sign-key', trustedKey, '--principal', 'yuri@studio', '--env-tag', 'mac/node24', '--push-notes', '--repo', repo, '--json'],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean; signed: boolean; notesSynced: boolean; gatesRun: Array<{ id: string; exitCode: number }> };
+    expect(docsAttest.ok).toBe(true);
+    expect(docsAttest.signed).toBe(true);
+    expect(docsAttest.notesSynced).toBe(true);
+    // Only docs-check ran (core-check & app-check skipped!) AND dirty-untracked.tmp did NOT leak into detached worktree!
+    expect(docsAttest.gatesRun.map((g) => g.id)).toEqual(['docs-check']);
+    execFileSync('git', ['push'], { cwd: repo, stdio: 'pipe' });
+
+    // CI runner clone verifies HEAD using ONLY `git fly verify --fetch-notes --require-signed`!
+    execFileSync('git', ['clone', bareRemote, ciClone], { stdio: 'pipe' });
+    const ciVerifyDocs = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'verify', 'HEAD', '--fetch-notes', '--require-signed', '--repo', ciClone, '--json'], {
+        encoding: 'utf8',
+      })
+    ) as { ok: boolean; results: Array<{ ok: boolean; checks: Array<{ name: string; status: string }> }> };
+    expect(ciVerifyDocs.ok).toBe(true);
+    expect(ciVerifyDocs.results[0]?.checks.some((c) => c.name === 'attestation_signature' && c.status === 'PASS')).toBe(true);
+    expect(ciVerifyDocs.results[0]?.checks.some((c) => c.name === 'attestation_gates' && c.status === 'PASS')).toBe(true);
+
+    // 2. Causal zone + downstream propagation via `tower land --attest --sign --push`:
+    // Editing `src/core/math.ts` (zone `core`) MUST run BOTH `core-check` AND downstream `app-check` (skipping `docs-check`)!
+    fs.writeFileSync(path.join(repo, 'src', 'core', 'math.ts'), 'export const add = (a: number, b: number) => a + b + 0;\n', 'utf8');
+    const landCore = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          cliBin,
+          'tower',
+          'land',
+          'land-core-1',
+          '--zones',
+          'src/core/math.ts',
+          '--message',
+          'feat(core): touch core',
+          '--attest',
+          '--sign',
+          '--sign-key',
+          trustedKey,
+          '--principal',
+          'yuri@studio',
+          '--push',
+          '--local',
+          '--repo',
+          repo,
+          '--json',
+        ],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean; pushed: boolean; notesSynced: boolean };
+    expect(landCore.ok).toBe(true);
+    expect(landCore.pushed).toBe(true);
+    expect(landCore.notesSynced).toBe(true);
+
+    execFileSync('git', ['pull', '--rebase'], { cwd: ciClone, stdio: 'pipe' });
+    const ciVerifyCore = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'verify', 'HEAD', '--fetch-notes', '--require-signed', '--repo', ciClone, '--json'], {
+        encoding: 'utf8',
+      })
+    ) as { ok: boolean; results: Array<{ receipt?: { gates?: Array<{ id: string }> } }> };
+    expect(ciVerifyCore.ok).toBe(true);
+    expect(ciVerifyCore.results[0]?.receipt?.gates?.map((g) => g.id).sort()).toEqual(['app-check', 'core-check']);
+
+    // 3. `lane land --attest --sign --push` on `src/app/main.ts` (leaf zone `app` -> only `app-check` required!)
+    const laneOpen = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'lane', 'open', 'lane-app-attest', '--zones', 'src/app/main.ts', '--local', '--repo', repo, '--json'],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean; lane: { worktreePath: string } };
+    expect(laneOpen.ok).toBe(true);
+    fs.writeFileSync(
+      path.join(laneOpen.lane.worktreePath, 'src', 'app', 'main.ts'),
+      "import { add } from '../core/math.ts';\nexport const v = add(3, 4);\n",
+      'utf8'
+    );
+    const laneLanded = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          cliBin,
+          'lane',
+          'land',
+          'lane-app-attest',
+          '--message',
+          'feat(app): bump add args',
+          '--attest',
+          '--sign',
+          '--sign-key',
+          trustedKey,
+          '--principal',
+          'yuri@studio',
+          '--push',
+          '--local',
+          '--repo',
+          repo,
+          '--json',
+        ],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean; pushed: boolean; notesSynced: boolean };
+    expect(laneLanded.ok).toBe(true);
+    expect(laneLanded.pushed).toBe(true);
+    expect(laneLanded.notesSynced).toBe(true);
+
+    execFileSync('git', ['pull', '--rebase'], { cwd: ciClone, stdio: 'pipe' });
+    const ciVerifyLane = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'verify', 'HEAD', '--fetch-notes', '--require-signed', '--repo', ciClone, '--json'], {
+        encoding: 'utf8',
+      })
+    ) as { ok: boolean; results: Array<{ receipt?: { gates?: Array<{ id: string }> } }> };
+    expect(ciVerifyLane.ok).toBe(true);
+    expect(ciVerifyLane.results[0]?.receipt?.gates?.map((g) => g.id)).toEqual(['app-check']);
+
+    // 4. Anti-forgery fail-closed checks:
+    // (a) Unsigned receipt (`--no-sign`) MUST fail `--require-signed`
+    fs.writeFileSync(path.join(repo, 'README.md'), '# Demo v3 unsigned\n', 'utf8');
+    execFileSync('git', ['add', 'README.md'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'docs: unsigned commit'], { cwd: repo, stdio: 'pipe' });
+    execFileSync(process.execPath, [cliBin, 'attest', 'HEAD', '--no-sign', '--repo', repo], { stdio: 'pipe' });
+    const unsignedFail = spawnSync(process.execPath, [cliBin, 'verify', 'HEAD', '--require-signed', '--repo', repo, '--json'], {
+      encoding: 'utf8',
+    });
+    expect(unsignedFail.status).toBe(1);
+    expect(unsignedFail.stdout).toContain('unsigned');
+
+    // (b) Untrusted signer key MUST fail `--require-signed`
+    execFileSync(
+      process.execPath,
+      [cliBin, 'attest', 'HEAD', '--sign', '--sign-key', untrustedKey, '--principal', 'yuri@studio', '--repo', repo],
+      { stdio: 'pipe' }
+    );
+    const untrustedFail = spawnSync(process.execPath, [cliBin, 'verify', 'HEAD', '--require-signed', '--repo', repo, '--json'], {
+      encoding: 'utf8',
+    });
+    expect(untrustedFail.status).toBe(1);
+    expect(untrustedFail.stdout).toContain('SSH signature verification failed');
+
+    // (c) Replaying a valid signed note from commit A onto commit B (different treeSha) MUST fail!
+    const validNoteRaw = execFileSync('git', ['notes', '--ref=refs/notes/fbw', 'show', 'HEAD~1'], { cwd: repo, encoding: 'utf8' });
+    execFileSync('git', ['notes', '--ref=refs/notes/fbw', 'add', '-f', '-F', '-', 'HEAD'], {
+      cwd: repo,
+      input: validNoteRaw,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const replayFail = spawnSync(process.execPath, [cliBin, 'verify', 'HEAD', '--require-signed', '--repo', repo, '--json'], {
+      encoding: 'utf8',
+    });
+    expect(replayFail.status).toBe(1);
+    expect(replayFail.stdout).toContain('treeSha');
+
+    // (d) Bypassing `.fbw/gates.json` by signing `--cmd "true"` MUST fail gate policy (`missing required gate`)
+    execFileSync(
+      process.execPath,
+      [cliBin, 'attest', 'HEAD', '--cmd', 'true', '--sign', '--sign-key', trustedKey, '--principal', 'yuri@studio', '--repo', repo],
+      { stdio: 'pipe' }
+    );
+    const missingGateFail = spawnSync(process.execPath, [cliBin, 'verify', 'HEAD', '--require-signed', '--repo', repo, '--json'], {
+      encoding: 'utf8',
+    });
+    expect(missingGateFail.status).toBe(1);
+    expect(missingGateFail.stdout).toContain('missing required gate');
+
+    // (e) `--require-cmd` passes for matching signed command and fails for different command
+    const emptyGates = path.join(repo, '.fbw', 'empty-gates.json');
+    fs.writeFileSync(emptyGates, JSON.stringify({ schema: 'fbw-gates/v1', signers: '.fbw/allowed_signers', gates: [] }), 'utf8');
+    const reqCmdOk = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'verify', 'HEAD', '--require-signed', '--require-cmd', 'true', '--gates', emptyGates, '--repo', repo, '--json'],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean };
+    expect(reqCmdOk.ok).toBe(true);
+    const reqCmdFail = spawnSync(
+      process.execPath,
+      [cliBin, 'verify', 'HEAD', '--require-signed', '--require-cmd', 'pnpm run verify', '--gates', emptyGates, '--repo', repo, '--json'],
+      { encoding: 'utf8' }
+    );
+    expect(reqCmdFail.status).toBe(1);
+    expect(reqCmdFail.stdout).toContain('does not attest required command');
+
+    // (f) Tampered gate command in `.fbw/gates.json` after signing MUST fail (`cmdSha256 mismatch`)
+    execFileSync(
+      process.execPath,
+      [cliBin, 'attest', 'HEAD', '--sign', '--sign-key', trustedKey, '--principal', 'yuri@studio', '--repo', repo],
+      { stdio: 'pipe' }
+    );
+    const tamperedGates = path.join(repo, '.fbw', 'tampered-gates.json');
+    fs.writeFileSync(
+      tamperedGates,
+      JSON.stringify({
+        schema: 'fbw-gates/v1',
+        signers: '.fbw/allowed_signers',
+        requireSigned: true,
+        gates: [{ id: 'docs-check', paths: ['**/*.md'], cmd: 'echo DIFFERENT_CMD' }],
+      }),
+      'utf8'
+    );
+    const cmdMismatchFail = spawnSync(
+      process.execPath,
+      [cliBin, 'verify', 'HEAD', '--require-signed', '--gates', tamperedGates, '--repo', repo, '--json'],
+      { encoding: 'utf8' }
+    );
+    expect(cmdMismatchFail.status).toBe(1);
+    expect(cmdMismatchFail.stdout).toContain('cmdSha256 mismatch');
+
+    // (g) Programmatic `verifyCommit` honors `gatesConfigPath` & `matchTree: true`, and `verifyReceiptSignature` rejects `signer !== signature.principal`
+    const docsOnlyGates = path.join(repo, '.fbw', 'docs-only-gates.json');
+    fs.writeFileSync(
+      docsOnlyGates,
+      JSON.stringify({
+        schema: 'fbw-gates/v1',
+        signers: '.fbw/allowed_signers',
+        requireSigned: true,
+        gates: [{ id: 'docs-check', paths: ['**/*.md'], cmd: 'test -f README.md && test ! -f dirty-untracked.tmp' }],
+      }),
+      'utf8'
+    );
+    const progOk = verifyCommit(repo, 'HEAD', {
+      requireSigned: true,
+      gatesConfigPath: '.fbw/docs-only-gates.json',
+      matchTree: true,
+    });
+    expect(progOk.ok).toBe(true);
+    expect(progOk.checks.some((c) => c.name === 'attestation_tree' && c.status === 'PASS')).toBe(true);
+    const validReceipt = readCommitReceiptNote(repo, 'HEAD');
+    expect(validReceipt).not.toBeNull();
+    const signerMismatch = verifyReceiptSignature(
+      { ...validReceipt!, signer: 'other@studio' },
+      path.join(repo, '.fbw', 'allowed_signers')
+    );
+    expect(signerMismatch.ok).toBe(false);
+    expect(signerMismatch.error).toContain('does not match signature principal');
   }, 30_000);
 });

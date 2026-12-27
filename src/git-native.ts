@@ -1,11 +1,13 @@
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FbwError } from './errors.ts';
 import { isEmptyOrDotPath, isUnsafeRepoPath, matchGlob, normalizePosix } from './globs.ts';
-import type { groundMapToRepo as GroundMapToRepoFn } from './map.ts';
+import type { classifyFilesToZones as ClassifyFilesToZonesFn, groundMapToRepo as GroundMapToRepoFn } from './map.ts';
 import type { verifyProofHash as VerifyProofHashFn } from './prover.ts';
 import { git } from './sandbox.ts';
 import {
@@ -17,17 +19,23 @@ import {
   validateGitRemoteName,
 } from './tower.ts';
 import type {
+  AttestCommitOptions,
+  AttestCommitResult,
   BlastTier,
   CommitVerifyCheck,
   CommitVerifyResult,
   CompiledMap,
+  FbwGateDefinition,
+  FbwGatesConfig,
   GitHookRunResult,
   GitHooksInstallOptions,
   GitHooksInstallResult,
   GitHooksStatusResult,
   GitProofNotePayload,
   GitProofTrailerRecord,
+  GitReceiptGateResult,
   GitReceiptNotePayload,
+  GitReceiptSignature,
   NotesSyncResult,
   VerifyRangeResult,
 } from './types.ts';
@@ -36,6 +44,7 @@ export { checkExcludedRepoPath };
 
 const lazyRequire = createRequire(import.meta.url);
 let cachedGroundMapToRepo: typeof GroundMapToRepoFn | null = null;
+let cachedClassifyFilesToZones: typeof ClassifyFilesToZonesFn | null = null;
 let cachedVerifyProofHash: typeof VerifyProofHashFn | null = null;
 
 function lazyGroundMapToRepo(...args: Parameters<typeof GroundMapToRepoFn>): ReturnType<typeof GroundMapToRepoFn> {
@@ -44,6 +53,14 @@ function lazyGroundMapToRepo(...args: Parameters<typeof GroundMapToRepoFn>): Ret
     cachedGroundMapToRepo = mod.groundMapToRepo;
   }
   return cachedGroundMapToRepo(...args);
+}
+
+function lazyClassifyFilesToZones(...args: Parameters<typeof ClassifyFilesToZonesFn>): ReturnType<typeof ClassifyFilesToZonesFn> {
+  if (!cachedClassifyFilesToZones) {
+    const mod = lazyRequire('./map.ts') as { readonly classifyFilesToZones: typeof ClassifyFilesToZonesFn };
+    cachedClassifyFilesToZones = mod.classifyFilesToZones;
+  }
+  return cachedClassifyFilesToZones(...args);
 }
 
 function lazyVerifyProofHash(...args: Parameters<typeof VerifyProofHashFn>): ReturnType<typeof VerifyProofHashFn> {
@@ -55,6 +72,9 @@ function lazyVerifyProofHash(...args: Parameters<typeof VerifyProofHashFn>): Ret
 }
 
 export const FBW_NOTES_REF = 'refs/notes/fbw';
+export const FBW_SSHSIG_NAMESPACE = 'fbw-receipt-v1';
+export const DEFAULT_GATES_CONFIG_PATH = '.fbw/gates.json';
+export const DEFAULT_ALLOWED_SIGNERS_PATH = '.fbw/allowed_signers';
 const HOOK_START_MARKER = '# >>> git-fly managed hook >>>';
 const HOOK_END_MARKER = '# <<< git-fly managed hook <<<';
 const ATTR_START_MARKER = '# >>> git-fly managed attributes >>>';
@@ -423,6 +443,413 @@ export function syncNotesWithRemote(repoRoot: string, remote: string, maxRetries
   };
 }
 
+/** Compute deterministic SHA-256 hex digest of a normalized gate command. */
+export function computeCmdSha256(cmd: string): string {
+  return crypto.createHash('sha256').update(cmd.trim()).digest('hex');
+}
+
+function canonicalSortValue(val: unknown): unknown {
+  if (Array.isArray(val)) return val.map(canonicalSortValue);
+  if (isRecord(val)) {
+    const sorted: Record<string, unknown> = {};
+    for (const k of Object.keys(val).sort()) {
+      const v = val[k];
+      if (v !== undefined) sorted[k] = canonicalSortValue(v);
+    }
+    return sorted;
+  }
+  return val;
+}
+
+/** Deterministic canonical JSON payload for OpenSSH signing (strips `signature`, sorts keys recursively). */
+export function canonicalizeReceiptForSigning(payload: GitReceiptNotePayload): string {
+  const clone: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (k === 'signature' || v === undefined) continue;
+    clone[k] = v;
+  }
+  return `${JSON.stringify(canonicalSortValue(clone))}\n`;
+}
+
+function expandHomePath(p: string): string {
+  if (p === '~') return os.homedir();
+  if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+function resolveSigningKeyPath(repoRoot: string, explicitKey?: string | null): string {
+  const candidates: string[] = [];
+  if (explicitKey?.trim()) candidates.push(explicitKey.trim());
+  if (process.env['FBW_SIGN_KEY']?.trim()) candidates.push(process.env['FBW_SIGN_KEY'].trim());
+  try {
+    const gitKey = execFileSync('git', ['config', '--get', 'user.signingkey'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (gitKey && !gitKey.startsWith('key::')) candidates.push(gitKey);
+  } catch {}
+  candidates.push('~/.ssh/id_ed25519');
+  for (const raw of candidates) {
+    const expanded = path.resolve(repoRoot, expandHomePath(raw));
+    if (fs.existsSync(expanded)) return expanded;
+  }
+  throw new FbwError(
+    'E_CLI',
+    'No SSH signing key found (pass --sign-key <path>, set FBW_SIGN_KEY, or configure git user.signingkey)'
+  );
+}
+
+function resolveSigningPrincipal(repoRoot: string, explicitPrincipal?: string | null): string {
+  if (explicitPrincipal?.trim()) return explicitPrincipal.trim();
+  if (process.env['FBW_SIGN_PRINCIPAL']?.trim()) return process.env['FBW_SIGN_PRINCIPAL'].trim();
+  try {
+    const email = execFileSync('git', ['config', '--get', 'user.email'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (email) return email;
+  } catch {}
+  try {
+    return `${os.userInfo().username}@${os.hostname()}`;
+  } catch {
+    return `user@${os.hostname()}`;
+  }
+}
+
+/** Sign a `fbw-receipt/v1` payload using native OpenSSH (`ssh-keygen -Y sign`, namespace `fbw-receipt-v1`). */
+export function signReceiptPayload(
+  payload: GitReceiptNotePayload,
+  options: { readonly repoRoot?: string | undefined; readonly signKey?: string | null | undefined; readonly principal?: string | null | undefined } = {}
+): GitReceiptNotePayload {
+  const absRoot = path.resolve(options.repoRoot ?? process.cwd());
+  const keyPath = resolveSigningKeyPath(absRoot, options.signKey);
+  const principal = resolveSigningPrincipal(absRoot, options.principal);
+  const basePayload: GitReceiptNotePayload = {
+    ...payload,
+    signer: principal,
+    signature: undefined,
+  };
+  const canonical = canonicalizeReceiptForSigning(basePayload);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fbw-sign-'));
+  const payloadFile = path.join(tmpDir, 'receipt.json');
+  try {
+    fs.writeFileSync(payloadFile, canonical, 'utf8');
+    execFileSync('ssh-keygen', ['-Y', 'sign', '-f', keyPath, '-n', FBW_SSHSIG_NAMESPACE, payloadFile], {
+      cwd: absRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const sigText = fs.readFileSync(`${payloadFile}.sig`, 'utf8').trim();
+    const signature: GitReceiptSignature = {
+      format: 'ssh-sshsig/v1',
+      namespace: FBW_SSHSIG_NAMESPACE,
+      principal,
+      sig: sigText,
+    };
+    return {
+      ...basePayload,
+      signature,
+    };
+  } catch (err) {
+    const e = err as { stderr?: Buffer | string; message?: string };
+    throw new FbwError('E_CLI', `OpenSSH signing failed with key "${keyPath}": ${String(e.stderr ?? e.message ?? '').trim()}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/** Verify an OpenSSH `ssh-sshsig/v1` signature on a `fbw-receipt/v1` payload against an `allowed_signers` file. */
+export function verifyReceiptSignature(
+  payload: GitReceiptNotePayload,
+  allowedSignersPath: string
+): { readonly ok: boolean; readonly principal: string | null; readonly error?: string | undefined } {
+  const sig = payload.signature;
+  if (!sig || sig.format !== 'ssh-sshsig/v1' || sig.namespace !== FBW_SSHSIG_NAMESPACE || !sig.principal?.trim() || !sig.sig?.trim()) {
+    return { ok: false, principal: null, error: 'Missing or malformed ssh-sshsig/v1 signature on receipt' };
+  }
+  const principal = sig.principal.trim();
+  if (payload.signer && payload.signer.trim() !== principal) {
+    return {
+      ok: false,
+      principal,
+      error: `Receipt signer "${payload.signer.trim()}" does not match signature principal "${principal}"`,
+    };
+  }
+  const absSigners = path.resolve(allowedSignersPath);
+  if (!fs.existsSync(absSigners)) {
+    return { ok: false, principal, error: `allowed_signers file not found at ${absSigners}` };
+  }
+  const canonical = canonicalizeReceiptForSigning(payload);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fbw-verify-sig-'));
+  const sigFile = path.join(tmpDir, 'receipt.sig');
+  try {
+    fs.writeFileSync(sigFile, `${sig.sig.trim()}\n`, 'utf8');
+    execFileSync(
+      'ssh-keygen',
+      ['-Y', 'verify', '-f', absSigners, '-I', principal, '-n', FBW_SSHSIG_NAMESPACE, '-s', sigFile],
+      {
+        input: canonical,
+        encoding: 'utf8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      }
+    );
+    return { ok: true, principal };
+  } catch (err) {
+    const e = err as { stderr?: Buffer | string; message?: string };
+    return {
+      ok: false,
+      principal,
+      error: `SSH signature verification failed for "${principal}": ${String(e.stderr ?? e.message ?? '').trim()}`,
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/** Load and structurally validate a `.fbw/gates.json` (`fbw-gates/v1`) policy file. */
+export function loadGatesConfig(repoRoot: string, configPath?: string | null): FbwGatesConfig | null {
+  const absRoot = path.resolve(repoRoot);
+  const explicit = Boolean(configPath && configPath.trim().length > 0);
+  const absPath = path.resolve(absRoot, explicit ? configPath!.trim() : DEFAULT_GATES_CONFIG_PATH);
+  if (!fs.existsSync(absPath)) {
+    if (explicit) {
+      throw new FbwError('E_CLI', `Gates config file not found: ${absPath}`);
+    }
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(absPath, 'utf8'));
+  } catch (err) {
+    throw new FbwError('E_SYNTAX', `Invalid JSON in gates config ${absPath}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!isRecord(parsed) || parsed['schema'] !== 'fbw-gates/v1' || !Array.isArray(parsed['gates'])) {
+    throw new FbwError('E_SYNTAX', `Invalid fbw-gates/v1 schema in ${absPath}`);
+  }
+  const seenIds = new Set<string>();
+  const gates: FbwGateDefinition[] = [];
+  for (const raw of parsed['gates']) {
+    if (!isRecord(raw) || typeof raw['id'] !== 'string' || !raw['id'].trim() || typeof raw['cmd'] !== 'string' || !raw['cmd'].trim()) {
+      throw new FbwError('E_SYNTAX', `Each gate in ${absPath} requires non-empty string "id" and "cmd"`);
+    }
+    const id = raw['id'].trim();
+    if (seenIds.has(id)) {
+      throw new FbwError('E_DUPLICATE_DECL', `Duplicate gate id "${id}" in ${absPath}`);
+    }
+    seenIds.add(id);
+    const paths = raw['paths'];
+    const zones = raw['zones'];
+    if (paths !== undefined && (!Array.isArray(paths) || !paths.every((p) => typeof p === 'string'))) {
+      throw new FbwError('E_SYNTAX', `Gate "${id}" in ${absPath} has invalid "paths" (expected string[])`);
+    }
+    if (zones !== undefined && (!Array.isArray(zones) || !zones.every((z) => typeof z === 'string'))) {
+      throw new FbwError('E_SYNTAX', `Gate "${id}" in ${absPath} has invalid "zones" (expected string[])`);
+    }
+    gates.push({
+      id,
+      cmd: raw['cmd'].trim(),
+      ...(paths !== undefined ? { paths } : {}),
+      ...(zones !== undefined ? { zones } : {}),
+      ...(typeof raw['downstream'] === 'boolean' ? { downstream: raw['downstream'] } : {}),
+      ...(typeof raw['optional'] === 'boolean' ? { optional: raw['optional'] } : {}),
+      ...(typeof raw['envTag'] === 'string' ? { envTag: raw['envTag'] } : {}),
+    });
+  }
+  return {
+    schema: 'fbw-gates/v1',
+    ...(typeof parsed['signers'] === 'string' && parsed['signers'].trim() ? { signers: parsed['signers'].trim() } : {}),
+    ...(typeof parsed['map'] === 'string' && parsed['map'].trim() ? { map: parsed['map'].trim() } : {}),
+    ...(typeof parsed['requireSigned'] === 'boolean' ? { requireSigned: parsed['requireSigned'] } : {}),
+    gates,
+  };
+}
+
+/**
+ * Select gates from a `fbw-gates/v1` config matching `changedFiles` via `paths` globs
+ * and/or grounded `zones` (expanding `compiledMap.downstream` causally when `downstream !== false`).
+ */
+export function selectMatchingGates(
+  config: FbwGatesConfig,
+  changedFiles: readonly string[],
+  compiledMap: CompiledMap | null = null,
+  options: { readonly allGates?: boolean | undefined } = {}
+): FbwGateDefinition[] {
+  if (options.allGates) return [...config.gates];
+  const needsZones = config.gates.some((g) => g.zones && g.zones.length > 0);
+  let directZones: Set<string> | null = null;
+  let expandedZones: Set<string> | null = null;
+  if (needsZones && compiledMap) {
+    const classified = lazyClassifyFilesToZones(compiledMap, changedFiles);
+    directZones = new Set(classified.zones);
+    expandedZones = new Set(classified.zones);
+    for (const z of classified.zones) {
+      for (const ds of compiledMap.downstream[z] ?? []) {
+        expandedZones.add(ds);
+      }
+    }
+  }
+  const selected: FbwGateDefinition[] = [];
+  for (const g of config.gates) {
+    const hasPaths = Boolean(g.paths && g.paths.length > 0);
+    const hasZones = Boolean(g.zones && g.zones.length > 0);
+    if (!hasPaths && !hasZones) {
+      selected.push(g);
+      continue;
+    }
+    let matched = false;
+    if (hasPaths && g.paths) {
+      if (changedFiles.some((fp) => g.paths!.some((pat) => matchGlob(pat, fp)))) {
+        matched = true;
+      }
+    }
+    if (!matched && hasZones && g.zones) {
+      if (!compiledMap || !directZones || !expandedZones) {
+        // Conservative fail-closed: if map is unavailable, never silently skip a zone-scoped gate
+        matched = true;
+      } else {
+        const zonePool = g.downstream === false ? directZones : expandedZones;
+        if (g.zones.some((z) => zonePool.has(z))) {
+          matched = true;
+        }
+      }
+    }
+    if (matched) selected.push(g);
+  }
+  return selected;
+}
+
+/**
+ * Execute verification gates against an exact commit inside a clean detached `git worktree`
+ * (eliminating dirty-tree TOCTOU), optionally sign with OpenSSH, and write `fbw-receipt/v1` to `refs/notes/fbw`.
+ */
+export function attestCommit(repoRoot: string, rev = 'HEAD', options: AttestCommitOptions = {}): AttestCommitResult {
+  const absRoot = path.resolve(repoRoot);
+  const safeRev = validateGitRev(rev, false);
+  const commitSha = git(['rev-parse', '--verify', '--end-of-options', `${safeRev}^{commit}`], absRoot);
+  const treeSha = git(['rev-parse', '--verify', '--end-of-options', `${commitSha}^{tree}`], absRoot);
+  const { files: changedFiles } = getCommitChangedFilesAndLoc(absRoot, commitSha);
+
+  let gatesToRun: FbwGateDefinition[];
+  if (options.cmd?.trim()) {
+    gatesToRun = [{ id: 'verify', cmd: options.cmd.trim(), ...(options.envTag ? { envTag: options.envTag } : {}) }];
+  } else if (options.gatesConfig) {
+    gatesToRun = selectMatchingGates(options.gatesConfig, changedFiles, options.compiledMap ?? null, {
+      allGates: options.allGates,
+    });
+  } else {
+    throw new FbwError('E_CLI', 'git fly attest requires either --cmd "<command>" or a .fbw/gates.json config');
+  }
+
+  const tmpWt = fs.mkdtempSync(path.join(os.tmpdir(), 'fbw-attest-wt-'));
+  const gatesRun: GitReceiptGateResult[] = [];
+  let requiredFailedCode: number | null = null;
+  let failedGateId: string | null = null;
+
+  try {
+    execFileSync('git', ['worktree', 'add', '--detach', '--quiet', tmpWt, commitSha], {
+      cwd: absRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const baseEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      FBW_WORKTREE: tmpWt,
+      FBW_COMMIT_SHA: commitSha,
+      FBW_TREE_SHA: treeSha,
+      FBW_REPO_ROOT: absRoot,
+    };
+
+    for (const gate of gatesToRun) {
+      const started = Date.now();
+      let exitCode = 0;
+      try {
+        execFileSync('sh', ['-c', gate.cmd], {
+          cwd: tmpWt,
+          env: baseEnv,
+          stdio: options.quiet ? 'pipe' : 'inherit',
+        });
+      } catch (err) {
+        exitCode = (err as { status?: number } | null)?.status ?? 1;
+      }
+      const durationMs = Math.max(0, Date.now() - started);
+      gatesRun.push({
+        id: gate.id,
+        cmd: gate.cmd,
+        cmdSha256: computeCmdSha256(gate.cmd),
+        exitCode,
+        durationMs,
+        ...(gate.envTag ?? options.envTag ? { envTag: gate.envTag ?? options.envTag ?? null } : {}),
+      });
+      if (exitCode !== 0 && !gate.optional) {
+        requiredFailedCode = exitCode;
+        failedGateId = gate.id;
+        break;
+      }
+    }
+  } finally {
+    try {
+      execFileSync('git', ['worktree', 'remove', '--force', tmpWt], { cwd: absRoot, stdio: ['ignore', 'ignore', 'ignore'] });
+    } catch {}
+    try {
+      if (fs.existsSync(tmpWt)) fs.rmSync(tmpWt, { recursive: true, force: true });
+    } catch {}
+    try {
+      execFileSync('git', ['worktree', 'prune'], { cwd: absRoot, stdio: ['ignore', 'ignore', 'ignore'] });
+    } catch {}
+  }
+
+  const ok = requiredFailedCode === null;
+  let receipt: GitReceiptNotePayload = {
+    schema: 'fbw-receipt/v1',
+    flight: options.flight ?? 'attest',
+    clearanceId: options.clearanceId ?? null,
+    commitSha,
+    treeSha,
+    zones: options.zones ? [...options.zones] : changedFiles,
+    mapHash: options.compiledMap?.mapHash ?? null,
+    verifyCmd: options.cmd?.trim() ?? (gatesRun.length === 1 ? gatesRun[0]!.cmd : gatesRun.map((g) => g.id).join(',')),
+    verifyExitCode: ok ? 0 : requiredFailedCode,
+    auditHash: options.auditHash ?? null,
+    owner: options.owner ?? null,
+    ...(options.envTag ? { envTag: options.envTag } : {}),
+    gates: gatesRun,
+    landedAt: new Date().toISOString(),
+  };
+
+  let signed = false;
+  let signer: string | null = null;
+  if (ok && options.sign) {
+    receipt = signReceiptPayload(receipt, {
+      repoRoot: absRoot,
+      signKey: options.signKey,
+      principal: options.principal,
+    });
+    signed = Boolean(receipt.signature);
+    signer = receipt.signer ?? null;
+  }
+
+  let noteWritten = false;
+  if (ok && options.writeNote !== false) {
+    writeCommitReceiptNote(absRoot, commitSha, receipt);
+    noteWritten = true;
+  }
+
+  return {
+    ok,
+    commitSha,
+    treeSha,
+    gatesRun,
+    signed,
+    signer,
+    noteWritten,
+    receipt,
+    ...(failedGateId ? { error: `Gate "${failedGateId}" exited with code ${requiredFailedCode}` } : {}),
+  };
+}
+
 /** Attach a lightweight `fbw-receipt/v1` JSON note onto `refs/notes/fbw` for zero-DSL `tower land` / `lane land` commits. */
 export function writeCommitReceiptNote(repoRoot: string, commitSha: string, payload: GitReceiptNotePayload): void {
   const absRoot = path.resolve(repoRoot);
@@ -615,16 +1042,23 @@ export interface VerifyCommitPolicy {
   readonly compiledMap?: CompiledMap | null | undefined;
   readonly requireProof?: boolean | undefined;
   readonly allowOverride?: boolean | undefined;
+  readonly requireSigned?: boolean | undefined;
+  readonly allowedSignersPath?: string | null | undefined;
+  readonly gatesConfig?: FbwGatesConfig | null | undefined;
+  readonly gatesConfigPath?: string | null | undefined;
+  readonly requireCmd?: string | null | undefined;
+  readonly matchTree?: boolean | undefined;
 }
 
 /**
  * Offline cryptographic & policy verification of a single Git commit against
- * `FBW-*` trailers, `refs/notes/fbw` proof certificate, envelope locks, and LOC cap.
+ * `FBW-*` trailers, `refs/notes/fbw` proof certificate, signed attestations, gate policies, envelope locks, and LOC cap.
  */
 export function verifyCommit(repoRoot: string, rev: string, policy: VerifyCommitPolicy = {}): CommitVerifyResult {
   const absRoot = path.resolve(repoRoot);
   const safeRev = validateGitRev(rev, false);
   const fullSha = git(['rev-parse', '--verify', '--end-of-options', `${safeRev}^{commit}`], absRoot);
+  const commitTreeSha = git(['rev-parse', '--verify', '--end-of-options', `${fullSha}^{tree}`], absRoot);
   const shortSha = fullSha.slice(0, 12);
   const subject = git(['show', '-s', '--format=%s', fullSha], absRoot);
   const rawTrailers = git(['show', '-s', '--format=%(trailers:only,unfold)', fullSha], absRoot);
@@ -678,6 +1112,9 @@ export function verifyCommit(repoRoot: string, rev: string, policy: VerifyCommit
     }
     if (receipt.verifyExitCode !== null && receipt.verifyExitCode !== 0) {
       mismatches.push(`receipt verifyExitCode=${receipt.verifyExitCode} (expected 0)`);
+    }
+    if (receipt.treeSha && receipt.treeSha !== commitTreeSha) {
+      mismatches.push(`receipt treeSha "${receipt.treeSha.slice(0, 12)}" != commit tree "${commitTreeSha.slice(0, 12)}"`);
     }
     if (mismatches.length > 0) {
       const detail = `Commit ${shortSha} receipt note mismatch: ${mismatches.join('; ')}`;
@@ -827,6 +1264,114 @@ export function verifyCommit(repoRoot: string, rev: string, policy: VerifyCommit
     }
   } else {
     checks.push({ name: 'measure_loc', status: 'SKIP', detail: `${diffLoc} LOC` });
+  }
+
+  // 5. Cryptographic SSH signature, tree matching & .fbw/gates.json attestation policy checks
+  const effectiveGatesConfig =
+    policy.gatesConfig !== undefined
+      ? policy.gatesConfig
+      : policy.gatesConfigPath !== undefined
+        ? loadGatesConfig(absRoot, policy.gatesConfigPath)
+        : null;
+  if (policy.matchTree) {
+    if (!receipt || !receipt.treeSha || receipt.treeSha !== commitTreeSha) {
+      const detail = `Commit ${shortSha} receipt treeSha "${receipt?.treeSha ?? 'missing'}" does not match commit tree "${commitTreeSha}"`;
+      checks.push({ name: 'attestation_tree', status: 'FAIL', detail });
+      errors.push(detail);
+    } else {
+      checks.push({ name: 'attestation_tree', status: 'PASS', detail: `receipt treeSha matches ${commitTreeSha.slice(0, 12)}` });
+    }
+  }
+  const effectiveRequireSigned = Boolean(policy.requireSigned || effectiveGatesConfig?.requireSigned);
+  if (effectiveRequireSigned || (receipt?.signature && policy.allowedSignersPath)) {
+    const signersFile = path.resolve(
+      absRoot,
+      policy.allowedSignersPath?.trim() || effectiveGatesConfig?.signers || DEFAULT_ALLOWED_SIGNERS_PATH
+    );
+    if (!receipt) {
+      const detail = `Commit ${shortSha} is missing required signed fbw-receipt/v1 note in ${FBW_NOTES_REF}`;
+      checks.push({ name: 'attestation_signature', status: 'FAIL', detail });
+      errors.push(detail);
+    } else if (!receipt.signature) {
+      const detail = `Commit ${shortSha} receipt in ${FBW_NOTES_REF} is unsigned (--require-signed)`;
+      checks.push({ name: 'attestation_signature', status: 'FAIL', detail });
+      errors.push(detail);
+    } else if (!receipt.treeSha || receipt.treeSha !== commitTreeSha) {
+      const detail = `Commit ${shortSha} signed receipt treeSha "${receipt.treeSha ?? 'missing'}" != commit tree "${commitTreeSha}"`;
+      checks.push({ name: 'attestation_signature', status: 'FAIL', detail });
+      errors.push(detail);
+    } else if (receipt.verifyExitCode !== 0) {
+      const detail = `Commit ${shortSha} signed receipt verifyExitCode=${String(receipt.verifyExitCode)} (expected 0)`;
+      checks.push({ name: 'attestation_signature', status: 'FAIL', detail });
+      errors.push(detail);
+    } else {
+      const sigRes = verifyReceiptSignature(receipt, signersFile);
+      if (!sigRes.ok) {
+        const detail = `Commit ${shortSha} ${sigRes.error ?? 'invalid SSH signature'}`;
+        checks.push({ name: 'attestation_signature', status: 'FAIL', detail });
+        errors.push(detail);
+      } else {
+        checks.push({
+          name: 'attestation_signature',
+          status: 'PASS',
+          detail: `SSH signature verified (principal=${sigRes.principal}, tree=${commitTreeSha.slice(0, 12)})`,
+        });
+      }
+    }
+  }
+
+  if (effectiveGatesConfig) {
+    const requiredGates = selectMatchingGates(effectiveGatesConfig, filesChanged, policy.compiledMap ?? null).filter((g) => !g.optional);
+    if (requiredGates.length === 0) {
+      checks.push({ name: 'attestation_gates', status: 'PASS', detail: '0 required gates matched changed files/zones' });
+    } else if (!receipt || !Array.isArray(receipt.gates)) {
+      const ids = requiredGates.map((g) => g.id).join(', ');
+      const detail = `Commit ${shortSha} is missing required gate results in ${FBW_NOTES_REF}: [${ids}]`;
+      checks.push({ name: 'attestation_gates', status: 'FAIL', detail });
+      errors.push(detail);
+    } else {
+      const byId = new Map(receipt.gates.map((rg) => [rg.id, rg]));
+      const gateErrors: string[] = [];
+      for (const reqGate of requiredGates) {
+        const observed = byId.get(reqGate.id);
+        const expectedHash = computeCmdSha256(reqGate.cmd);
+        if (!observed) {
+          gateErrors.push(`missing required gate "${reqGate.id}"`);
+        } else if (observed.cmdSha256 !== expectedHash) {
+          gateErrors.push(`gate "${reqGate.id}" cmdSha256 mismatch (command was modified)`);
+        } else if (observed.exitCode !== 0) {
+          gateErrors.push(`gate "${reqGate.id}" exited with code ${observed.exitCode}`);
+        }
+      }
+      if (gateErrors.length > 0) {
+        const detail = `Commit ${shortSha} gate policy failed: ${gateErrors.join('; ')}`;
+        checks.push({ name: 'attestation_gates', status: 'FAIL', detail });
+        errors.push(detail);
+      } else {
+        checks.push({
+          name: 'attestation_gates',
+          status: 'PASS',
+          detail: `${requiredGates.length}/${requiredGates.length} required gate(s) verified: [${requiredGates.map((g) => g.id).join(', ')}]`,
+        });
+      }
+    }
+  }
+
+  if (policy.requireCmd?.trim()) {
+    const expectedCmd = policy.requireCmd.trim();
+    const expectedHash = computeCmdSha256(expectedCmd);
+    const matched =
+      Boolean(receipt) &&
+      receipt!.verifyExitCode === 0 &&
+      (receipt!.verifyCmd?.trim() === expectedCmd ||
+        Boolean(receipt!.gates?.some((g) => g.cmdSha256 === expectedHash && g.exitCode === 0)));
+    if (!matched) {
+      const detail = `Commit ${shortSha} receipt does not attest required command "${expectedCmd}" with exitCode=0`;
+      checks.push({ name: 'attestation_cmd', status: 'FAIL', detail });
+      errors.push(detail);
+    } else {
+      checks.push({ name: 'attestation_cmd', status: 'PASS', detail: `verified command "${expectedCmd}"` });
+    }
   }
 
   return {

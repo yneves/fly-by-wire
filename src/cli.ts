@@ -63,6 +63,19 @@ interface CliOptions {
   verifyCmd: string | null;
   auditHash: string | null;
   receipt: boolean;
+  attest: boolean;
+  attestCmd: string | null;
+  gatesPath: string | null;
+  allGates: boolean;
+  sign: boolean;
+  noSign: boolean;
+  signKey: string | null;
+  principal: string | null;
+  envTag: string | null;
+  pushNotes: boolean;
+  requireSigned: boolean;
+  allowedSigners: string | null;
+  requireCmd: string | null;
   base: string;
   keepWorktree: boolean;
   pruneExpired: boolean;
@@ -158,6 +171,19 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     verifyCmd: null,
     auditHash: null,
     receipt: false,
+    attest: false,
+    attestCmd: null,
+    gatesPath: null,
+    allGates: false,
+    sign: false,
+    noSign: false,
+    signKey: null,
+    principal: null,
+    envTag: null,
+    pushNotes: false,
+    requireSigned: false,
+    allowedSigners: null,
+    requireCmd: null,
     base: 'HEAD',
     keepWorktree: false,
     pruneExpired: false,
@@ -293,6 +319,39 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       i += 1;
     } else if (a === '--receipt') {
       opts.receipt = true;
+    } else if (a === '--attest') {
+      opts.attest = true;
+    } else if (a === '--cmd') {
+      opts.attestCmd = requireValue(a, i);
+      i += 1;
+    } else if (a === '--gates') {
+      opts.gatesPath = requireValue(a, i);
+      i += 1;
+    } else if (a === '--all-gates') {
+      opts.allGates = true;
+    } else if (a === '--sign') {
+      opts.sign = true;
+    } else if (a === '--no-sign') {
+      opts.noSign = true;
+    } else if (a === '--sign-key') {
+      opts.signKey = requireValue(a, i);
+      i += 1;
+    } else if (a === '--principal') {
+      opts.principal = requireValue(a, i);
+      i += 1;
+    } else if (a === '--env-tag') {
+      opts.envTag = requireValue(a, i);
+      i += 1;
+    } else if (a === '--push-notes') {
+      opts.pushNotes = true;
+    } else if (a === '--require-signed') {
+      opts.requireSigned = true;
+    } else if (a === '--allowed-signers') {
+      opts.allowedSigners = requireValue(a, i);
+      i += 1;
+    } else if (a === '--require-cmd') {
+      opts.requireCmd = requireValue(a, i);
+      i += 1;
     } else if (a === '--base') {
       opts.base = requireValue(a, i);
       i += 1;
@@ -770,7 +829,8 @@ Usage:
 Setup & Git Hooks:
   ${progName} init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir fbw] [--hooks] [--gitattributes] [--force] [--json]
   ${progName} hooks     install|status|uninstall|pre-commit|pre-push [--repo <dir>] [--out-dir fbw] [--gitattributes] [--remote origin] [--require-proof] [--strict-loc] [--force] [--json]
-  ${progName} verify    [rev-range] [--repo <dir>] [--remote <origin>] [--fetch-notes] [--envelope <env.fbw>] [--map <map.fbw>] [--out-dir fbw] [--require-proof] [--allow-override] [--json]
+  ${progName} verify    [rev-range] [--repo <dir>] [--remote <origin>] [--fetch-notes] [--require-signed] [--allowed-signers <file>] [--gates <file>] [--require-cmd <cmd>] [--envelope <env.fbw>] [--map <map.fbw>] [--out-dir fbw] [--require-proof] [--allow-override] [--json]
+  ${progName} attest    [rev] [--cmd <cmd>] [--gates <file>] [--all-gates] [--sign] [--no-sign] [--sign-key <path>] [--principal <id>] [--env-tag <tag>] [--push-notes] [--remote <origin>] [--local] [--repo <dir>] [--json]
 
 Airspace Grounding & Formal Prover:
   ${progName} map-check <map.fbw> [--repo <dir>] [--strict] [--json]
@@ -782,8 +842,8 @@ Airspace Grounding & Formal Prover:
 Execution, Worktree Lanes, Control Tower & Multi-Repo Federation:
   ${progName} run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--tower] [--tower-remote origin] [--max-go-arounds <n>] [--lease-ttl <ms>] [--no-git-notes] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
   ${progName} trace     <flight-log.ndjson>
-  ${progName} lane      open|list|land|clean [id] [--zones z1,z2] [--base HEAD] [--message <msg>] [--verify-cmd <cmd>] [--audit-hash <h>] [--receipt] [--push] [--no-rebase] [--allow-large] [--keep-worktree] [--owner <tok>] [--pid <n>] [--bind-pid] [--lease-ttl <ms>] [--remote <origin>] [--local] [--force] [--repo <dir>] [--json]
-  ${progName} tower     status|clear|renew|handoff|check|run|land|log|fleet|remote|notam|release|serve [arg] [--repo <dir>] [--remote <origin>] [--local] [--global] [--root <dir>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--upstream u1,u2] [--replace id1,id2] [--owner <tok>] [--to <id>] [--to-owner <tok>] [--pid <n>] [--bind-pid] [--lease-ttl <ms>] [--max-hold <ms>] [--wait] [--no-wait] [--wait-timeout <ms>] [--poll-ms <ms>] [--message <msg>] [--verify-cmd <cmd>] [--audit-hash <h>] [--receipt] [--push] [--no-rebase] [--allow-large] [--limit <n>] [--flight <id>] [--prune-expired] [--all] [--max-depth <n>] [--strict] [--force] [--kind ADVISORY] [--json] [-- <cmd...>]
+  ${progName} lane      open|list|land|clean [id] [--zones z1,z2] [--base HEAD] [--message <msg>] [--verify-cmd <cmd>] [--audit-hash <h>] [--receipt] [--attest] [--sign] [--sign-key <path>] [--principal <id>] [--env-tag <tag>] [--gates <file>] [--push] [--no-rebase] [--allow-large] [--keep-worktree] [--owner <tok>] [--pid <n>] [--bind-pid] [--lease-ttl <ms>] [--remote <origin>] [--local] [--force] [--repo <dir>] [--json]
+  ${progName} tower     status|clear|renew|handoff|check|run|land|log|fleet|remote|notam|release|serve [arg] [--repo <dir>] [--remote <origin>] [--local] [--global] [--root <dir>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--upstream u1,u2] [--replace id1,id2] [--owner <tok>] [--to <id>] [--to-owner <tok>] [--pid <n>] [--bind-pid] [--lease-ttl <ms>] [--max-hold <ms>] [--wait] [--no-wait] [--wait-timeout <ms>] [--poll-ms <ms>] [--message <msg>] [--verify-cmd <cmd>] [--audit-hash <h>] [--receipt] [--attest] [--sign] [--sign-key <path>] [--principal <id>] [--env-tag <tag>] [--gates <file>] [--push] [--no-rebase] [--allow-large] [--limit <n>] [--flight <id>] [--prune-expired] [--all] [--max-depth <n>] [--strict] [--force] [--kind ADVISORY] [--json] [-- <cmd...>]
   ${progName} airspace  check|prove|compile|run <airspace.fbw|ir.json> [--root <dir>] [--out <file>] [--tla <dir>] [--smt <file.smt2>] [--adapter shell|dry-run] [--apply] [--no-soak] [--strict-map] [--require-proof] [--log <dir>] [--json]`);
 }
 
@@ -867,8 +927,72 @@ export async function main(
       return res.ok ? 0 : 1;
     }
 
+    if (cmd === 'attest') {
+      const { attestCommit, loadGatesConfig, syncNotesWithRemote } = await import('./git-native.ts');
+      const rev = positional[0] ?? 'HEAD';
+      const gatesConfig = opts.attestCmd && !opts.gatesPath ? null : loadGatesConfig(opts.repo, opts.gatesPath);
+      let compiledMap: CompiledMap | null = null;
+      const mapCandidate = opts.map ?? gatesConfig?.map ?? null;
+      if (mapCandidate) {
+        const absMap = path.resolve(opts.repo, mapCandidate);
+        if (fs.existsSync(absMap)) {
+          compiledMap = await loadAuthoritativeMap(absMap, null, null, opts.repo);
+        }
+      } else if (gatesConfig?.gates.some((g) => g.zones && g.zones.length > 0)) {
+        const defaultMap = path.join(path.resolve(opts.repo), opts.outDir, 'repo.map.fbw');
+        if (fs.existsSync(defaultMap)) {
+          compiledMap = await loadAuthoritativeMap(defaultMap, null, null, opts.repo);
+        }
+      }
+      const shouldSign = opts.noSign ? false : Boolean(opts.sign || gatesConfig?.requireSigned);
+      const effectiveOwner = opts.owner ?? (process.env['FBW_SESSION_ID']?.trim() || null);
+      const res = attestCommit(opts.repo, rev, {
+        cmd: opts.attestCmd,
+        gatesConfig,
+        compiledMap,
+        allGates: opts.allGates,
+        sign: shouldSign,
+        signKey: opts.signKey,
+        principal: opts.principal,
+        envTag: opts.envTag,
+        auditHash: opts.auditHash,
+        owner: effectiveOwner,
+        writeNote: !opts.noGitNotes,
+        quiet: opts.json,
+      });
+      let notesSynced = false;
+      if (res.ok && opts.pushNotes && res.noteWritten) {
+        const { resolveEffectiveTowerRemote } = await import('./tower.ts');
+        let resolved = resolveEffectiveTowerRemote(opts.repo, {
+          cliRemote: opts.remote,
+          forceLocal: opts.forceLocal,
+        });
+        if (!resolved.remote && !opts.forceLocal) {
+          resolved = resolveEffectiveTowerRemote(opts.repo, { cliRemote: 'auto' });
+        }
+        if (resolved.remote) {
+          const syncRes = syncNotesWithRemote(opts.repo, resolved.remote);
+          notesSynced = syncRes.ok && syncRes.pushed;
+          if (!syncRes.ok && !opts.json) {
+            console.error(`[git-fly attest] WARN: failed syncing refs/notes/fbw to ${resolved.remote}: ${syncRes.error ?? 'unknown error'}`);
+          }
+        }
+      }
+      if (opts.json) {
+        console.log(JSON.stringify({ ...res, notesSynced }, null, 2));
+      } else if (res.ok) {
+        const gateSummary = res.gatesRun.map((g) => `${g.id}:${g.exitCode}`).join(', ');
+        console.log(
+          `[ATTEST OK] commit=${res.commitSha.slice(0, 12)}  tree=${res.treeSha.slice(0, 12)}  gates=[${gateSummary}]  signed=${res.signed}${res.signer ? `(${res.signer})` : ''}${notesSynced ? '  notes=synced' : ''}`
+        );
+      } else {
+        console.error(`[ATTEST FAIL] commit=${res.commitSha.slice(0, 12)}  ${res.error ?? 'verification gate failed'}`);
+      }
+      return res.ok ? 0 : 1;
+    }
+
     if (cmd === 'verify') {
-      const { fetchNotesFromRemote, verifyCommitRange } = await import('./git-native.ts');
+      const { fetchNotesFromRemote, loadGatesConfig, verifyCommitRange } = await import('./git-native.ts');
       const range = positional[0] ?? 'HEAD';
       if (opts.remote || opts.fetchNotes) {
         const { resolveEffectiveTowerRemote } = await import('./tower.ts');
@@ -886,13 +1010,19 @@ export async function main(
           }
         }
       }
-      const policy = await loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDir);
+      const gatesConfig = loadGatesConfig(opts.repo, opts.gatesPath);
+      const mapArgForVerify = opts.map ?? gatesConfig?.map ?? null;
+      const policy = await loadOptionalRepoPolicy(opts.repo, opts.envelope, mapArgForVerify, opts.outDir);
       const res = verifyCommitRange(opts.repo, range, {
         locks: policy.locks,
         measureLoc: policy.measureLoc,
         compiledMap: policy.compiledMap,
         requireProof: opts.requireProof,
         allowOverride: opts.allowOverride,
+        requireSigned: opts.requireSigned,
+        allowedSignersPath: opts.allowedSigners,
+        gatesConfig,
+        requireCmd: opts.requireCmd,
       });
       if (opts.json) {
         console.log(JSON.stringify(res, null, 2));
@@ -1293,8 +1423,8 @@ export async function main(
             }
           }
 
-          // 3. Emit zero-DSL receipt trailers automatically when repo map exists or --receipt/--verify-cmd/--audit-hash is passed
-          const wantReceipt = Boolean(opts.receipt || opts.verifyCmd || opts.auditHash || hasMapFile);
+          // 3. Emit zero-DSL receipt trailers automatically when repo map exists or --receipt/--attest/--sign/--verify-cmd/--audit-hash is passed
+          const wantReceipt = Boolean(opts.receipt || opts.attest || opts.sign || opts.verifyCmd || opts.auditHash || hasMapFile);
           let finalMsg = commitMsg;
           if (wantReceipt) {
             const { formatReceiptTrailers } = await import('./git-native.ts');
@@ -1363,19 +1493,76 @@ export async function main(
             const headRes = runGitIn(canonicalRepo, ['rev-parse', 'HEAD'], false);
             const finalSha = headRes.ok ? headRes.stdout.trim() : null;
             if (finalSha && wantReceipt && !opts.noGitNotes) {
-              const { writeCommitReceiptNote } = await import('./git-native.ts');
-              writeCommitReceiptNote(canonicalRepo, finalSha, {
-                schema: 'fbw-receipt/v1',
-                flight: laneId,
-                clearanceId: decision.clearance!.id,
-                zones,
-                mapHash,
-                verifyCmd: opts.verifyCmd,
-                verifyExitCode,
-                auditHash: opts.auditHash,
-                owner: effectiveOwner,
-                landedAt: new Date().toISOString(),
-              });
+              if (opts.attest) {
+                const { attestCommit, loadGatesConfig } = await import('./git-native.ts');
+                const gatesConfig = opts.verifyCmd && !opts.gatesPath ? null : loadGatesConfig(canonicalRepo, opts.gatesPath);
+                const mapForAttest = hasMapFile
+                  ? await loadAuthoritativeMap(path.join(canonicalRepo, opts.outDir, 'repo.map.fbw'), null, null, canonicalRepo)
+                  : gatesConfig?.map && fs.existsSync(path.resolve(canonicalRepo, gatesConfig.map))
+                    ? await loadAuthoritativeMap(path.resolve(canonicalRepo, gatesConfig.map), null, null, canonicalRepo)
+                    : null;
+                const attRes = attestCommit(canonicalRepo, finalSha, {
+                  cmd: opts.verifyCmd,
+                  gatesConfig,
+                  compiledMap: mapForAttest,
+                  allGates: opts.allGates,
+                  sign: !opts.noSign && Boolean(opts.sign || gatesConfig?.requireSigned),
+                  signKey: opts.signKey,
+                  principal: opts.principal,
+                  envTag: opts.envTag,
+                  flight: laneId,
+                  clearanceId: decision.clearance!.id,
+                  zones,
+                  auditHash: opts.auditHash,
+                  owner: effectiveOwner,
+                  writeNote: true,
+                  quiet: opts.json,
+                });
+                if (!attRes.ok) {
+                  return { ok: false as const, step: 'attest', aborted: false, error: attRes.error ?? 'Attestation gate failed' };
+                }
+              } else {
+                const { computeCmdSha256, signReceiptPayload, writeCommitReceiptNote } = await import('./git-native.ts');
+                const treeRes = runGitIn(canonicalRepo, ['rev-parse', `${finalSha}^{tree}`], false);
+                const treeSha = treeRes.ok ? treeRes.stdout.trim() : null;
+                let payload = {
+                  schema: 'fbw-receipt/v1' as const,
+                  flight: laneId,
+                  clearanceId: decision.clearance!.id,
+                  commitSha: finalSha,
+                  treeSha,
+                  zones,
+                  mapHash,
+                  verifyCmd: opts.verifyCmd,
+                  verifyExitCode,
+                  auditHash: opts.auditHash,
+                  owner: effectiveOwner,
+                  ...(opts.envTag ? { envTag: opts.envTag } : {}),
+                  ...(opts.verifyCmd && verifyExitCode !== null
+                    ? {
+                        gates: [
+                          {
+                            id: 'verify',
+                            cmd: opts.verifyCmd,
+                            cmdSha256: computeCmdSha256(opts.verifyCmd),
+                            exitCode: verifyExitCode,
+                            durationMs: 0,
+                            ...(opts.envTag ? { envTag: opts.envTag } : {}),
+                          },
+                        ],
+                      }
+                    : {}),
+                  landedAt: new Date().toISOString(),
+                };
+                if (opts.sign && !opts.noSign) {
+                  payload = signReceiptPayload(payload, {
+                    repoRoot: canonicalRepo,
+                    signKey: opts.signKey,
+                    principal: opts.principal,
+                  }) as typeof payload;
+                }
+                writeCommitReceiptNote(canonicalRepo, finalSha, payload);
+              }
             }
             let notesSynced = false;
             if (opts.push) {
@@ -2003,10 +2190,10 @@ export async function main(
             }
           }
 
-          // Automatic zero-DSL receipt trailers & note when repo map exists OR --receipt/--verify-cmd/--audit-hash is passed
+          // Automatic zero-DSL receipt trailers & note when repo map exists OR --receipt/--attest/--sign/--verify-cmd/--audit-hash is passed
           const mapFile = path.join(path.resolve(opts.repo), opts.outDir, 'repo.map.fbw');
           const hasMapFile = fs.existsSync(mapFile);
-          const wantReceipt = Boolean(opts.receipt || opts.verifyCmd || opts.auditHash || hasMapFile);
+          const wantReceipt = Boolean(opts.receipt || opts.attest || opts.sign || opts.verifyCmd || opts.auditHash || hasMapFile);
           let mapHash: string | null = null;
           let finalCommitMsg = commitMsg;
           if (wantReceipt) {
@@ -2066,19 +2253,78 @@ export async function main(
           const shaRes = runGitStep(['rev-parse', 'HEAD'], false);
           landedSha = shaRes.ok ? shaRes.stdout.trim() : null;
           if (landedSha && wantReceipt && !opts.noGitNotes) {
-            const { writeCommitReceiptNote } = await import('./git-native.ts');
-            writeCommitReceiptNote(opts.repo, landedSha, {
-              schema: 'fbw-receipt/v1',
-              flight: flightId,
-              clearanceId: res.clearance.id,
-              zones: opts.zones,
-              mapHash,
-              verifyCmd: opts.verifyCmd,
-              verifyExitCode,
-              auditHash: opts.auditHash,
-              owner: effectiveOwner,
-              landedAt: new Date().toISOString(),
-            });
+            if (opts.attest) {
+              const { attestCommit, loadGatesConfig } = await import('./git-native.ts');
+              const gatesConfig = opts.verifyCmd && !opts.gatesPath ? null : loadGatesConfig(opts.repo, opts.gatesPath);
+              const mapForAttest = hasMapFile
+                ? await loadAuthoritativeMap(mapFile, null, null, opts.repo)
+                : gatesConfig?.map && fs.existsSync(path.resolve(opts.repo, gatesConfig.map))
+                  ? await loadAuthoritativeMap(path.resolve(opts.repo, gatesConfig.map), null, null, opts.repo)
+                  : null;
+              const attRes = attestCommit(opts.repo, landedSha, {
+                cmd: opts.verifyCmd,
+                gatesConfig,
+                compiledMap: mapForAttest,
+                allGates: opts.allGates,
+                sign: !opts.noSign && Boolean(opts.sign || gatesConfig?.requireSigned),
+                signKey: opts.signKey,
+                principal: opts.principal,
+                envTag: opts.envTag,
+                flight: flightId,
+                clearanceId: res.clearance.id,
+                zones: opts.zones,
+                auditHash: opts.auditHash,
+                owner: effectiveOwner,
+                writeNote: true,
+                quiet: opts.json,
+              });
+              if (!attRes.ok) {
+                if (opts.json) console.log(JSON.stringify({ ok: false, step: 'attest', error: attRes.error ?? 'Attestation gate failed' }, null, 2));
+                else console.error(`[git-fly tower land] attestation failed: ${attRes.error ?? 'gate failed'}`);
+                return 1;
+              }
+            } else {
+              const { computeCmdSha256, signReceiptPayload, writeCommitReceiptNote } = await import('./git-native.ts');
+              const treeRes = runGitStep(['rev-parse', `${landedSha}^{tree}`], false);
+              const treeSha = treeRes.ok ? treeRes.stdout.trim() : null;
+              let payload = {
+                schema: 'fbw-receipt/v1' as const,
+                flight: flightId,
+                clearanceId: res.clearance.id,
+                commitSha: landedSha,
+                treeSha,
+                zones: opts.zones,
+                mapHash,
+                verifyCmd: opts.verifyCmd,
+                verifyExitCode,
+                auditHash: opts.auditHash,
+                owner: effectiveOwner,
+                ...(opts.envTag ? { envTag: opts.envTag } : {}),
+                ...(opts.verifyCmd && verifyExitCode !== null
+                  ? {
+                      gates: [
+                        {
+                          id: 'verify',
+                          cmd: opts.verifyCmd,
+                          cmdSha256: computeCmdSha256(opts.verifyCmd),
+                          exitCode: verifyExitCode,
+                          durationMs: 0,
+                          ...(opts.envTag ? { envTag: opts.envTag } : {}),
+                        },
+                      ],
+                    }
+                  : {}),
+                landedAt: new Date().toISOString(),
+              };
+              if (opts.sign && !opts.noSign) {
+                payload = signReceiptPayload(payload, {
+                  repoRoot: opts.repo,
+                  signKey: opts.signKey,
+                  principal: opts.principal,
+                }) as typeof payload;
+              }
+              writeCommitReceiptNote(opts.repo, landedSha, payload);
+            }
           }
           let notesSynced = false;
           if (opts.push) {

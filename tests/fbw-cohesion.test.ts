@@ -13,6 +13,7 @@ const CANONICAL_COMMANDS = [
   'init',
   'hooks',
   'verify',
+  'attest',
   'map-check',
   'map-sync',
   'prove',

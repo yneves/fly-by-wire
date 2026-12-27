@@ -1864,17 +1864,87 @@ export interface GitProofTrailerRecord {
   readonly auditHash?: string | undefined;
 }
 
+export interface GitReceiptSignature {
+  readonly format: 'ssh-sshsig/v1';
+  readonly namespace: 'fbw-receipt-v1';
+  readonly principal: string;
+  readonly sig: string;
+}
+
+export interface GitReceiptGateResult {
+  readonly id: string;
+  readonly cmd: string;
+  readonly cmdSha256: string;
+  readonly exitCode: number;
+  readonly durationMs: number;
+  readonly envTag?: string | null | undefined;
+}
+
+export interface FbwGateDefinition {
+  readonly id: string;
+  readonly cmd: string;
+  readonly paths?: readonly string[] | undefined;
+  readonly zones?: readonly string[] | undefined;
+  readonly downstream?: boolean | undefined;
+  readonly optional?: boolean | undefined;
+  readonly envTag?: string | null | undefined;
+}
+
+export interface FbwGatesConfig {
+  readonly schema: 'fbw-gates/v1';
+  readonly signers?: string | undefined;
+  readonly map?: string | undefined;
+  readonly requireSigned?: boolean | undefined;
+  readonly gates: readonly FbwGateDefinition[];
+}
+
 export interface GitReceiptNotePayload {
   readonly schema: 'fbw-receipt/v1';
   readonly flight: string;
   readonly clearanceId: string | null;
+  readonly commitSha?: string | null | undefined;
+  readonly treeSha?: string | null | undefined;
   readonly zones: string[];
   readonly mapHash: string | null;
   readonly verifyCmd: string | null;
   readonly verifyExitCode: number | null;
   readonly auditHash: string | null;
   readonly owner: string | null;
+  readonly envTag?: string | null | undefined;
+  readonly signer?: string | null | undefined;
+  readonly gates?: GitReceiptGateResult[] | undefined;
+  readonly signature?: GitReceiptSignature | null | undefined;
   readonly landedAt: string;
+}
+
+export interface AttestCommitOptions {
+  readonly cmd?: string | null | undefined;
+  readonly gatesConfig?: FbwGatesConfig | null | undefined;
+  readonly compiledMap?: CompiledMap | null | undefined;
+  readonly allGates?: boolean | undefined;
+  readonly sign?: boolean | undefined;
+  readonly signKey?: string | null | undefined;
+  readonly principal?: string | null | undefined;
+  readonly envTag?: string | null | undefined;
+  readonly flight?: string | undefined;
+  readonly clearanceId?: string | null | undefined;
+  readonly zones?: readonly string[] | undefined;
+  readonly auditHash?: string | null | undefined;
+  readonly owner?: string | null | undefined;
+  readonly writeNote?: boolean | undefined;
+  readonly quiet?: boolean | undefined;
+}
+
+export interface AttestCommitResult {
+  readonly ok: boolean;
+  readonly commitSha: string;
+  readonly treeSha: string;
+  readonly gatesRun: GitReceiptGateResult[];
+  readonly signed: boolean;
+  readonly signer: string | null;
+  readonly noteWritten: boolean;
+  readonly receipt: GitReceiptNotePayload;
+  readonly error?: string | undefined;
 }
 
 export interface GitProofNotePayload {
