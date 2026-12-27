@@ -1,0 +1,24 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-attest-tiers",
+  "clearanceId": "clr-6c93d8ba9372",
+  "commitSha": "792c060bd73629b419338744db925d3fb435aef0",
+  "treeSha": "33710e64f4bc46e5e2d046cc2121391d3f6f2e5b",
+  "zones": [
+    "src/types.ts",
+    "src/git-native.ts",
+    "src/cli.ts",
+    "src/index.ts",
+    "README.md",
+    "SPEC.md",
+    "rules/git-fly.md",
+    "tests/fbw-cohesion.test.ts",
+    "tests/fbw-rules-installer.test.ts"
+  ],
+  "mapHash": null,
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": "1a16664d78231c2b0305",
+  "owner": null,
+  "landedAt": "2026-12-27T18:51:30.703Z"
+}
