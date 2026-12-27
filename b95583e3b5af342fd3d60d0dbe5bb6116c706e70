@@ -1,0 +1,24 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-next-gen-all7",
+  "clearanceId": "clr-5a4a49a5b712",
+  "zones": [
+    "src/types.ts",
+    "src/map.ts",
+    "src/tower.ts",
+    "src/git-native.ts",
+    "src/cli.ts",
+    "src/index.ts",
+    "rules/git-fly.md",
+    "README.md",
+    "SPEC.md",
+    "tests/fbw-cohesion.test.ts",
+    "tests/fbw-rules-installer.test.ts"
+  ],
+  "mapHash": null,
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": "13419a05554073d4446a",
+  "owner": null,
+  "landedAt": "2026-12-27T03:05:42.311Z"
+}
