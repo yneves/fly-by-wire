@@ -1,0 +1,25 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-opsec-cleanup",
+  "clearanceId": "clr-fc42a2f20e19",
+  "zones": [
+    "src/init.ts",
+    "src/tower.ts",
+    ".gitignore",
+    "README.md",
+    "examples/reuse-flight.fbw",
+    ".github/workflows/ci.yml",
+    "tests/fbw-cohesion.test.ts",
+    "tests/fbw-init.test.ts",
+    "tests/fbw-lang.test.ts",
+    "tests/fbw-reuse.test.ts",
+    "tests/fbw-rules-installer.test.ts",
+    "tests/fbw-v2-atc.test.ts"
+  ],
+  "mapHash": null,
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": "9b88ae5a3fc76e31745c",
+  "owner": null,
+  "landedAt": "2026-12-27T17:23:44.451Z"
+}
