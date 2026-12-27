@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -779,6 +779,545 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     } finally {
       renameSpy.mockRestore();
       throttleTower.releaseClearance('hold-blocker', 'RELEASED');
+    }
+  });
+
+  it('implements all 7 next-gen improvements: lane open/list/land/clean, owner/pid/handoff, zero-DSL receipts, lazy CLI startup, map-sync --apply, tower fleet, and tower check', async () => {
+    const cliBin = path.join(REPO_ROOT, 'bin', 'git-fly.ts');
+    const repo = makeTempDir('git-fly-nextgen-');
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'fbw@example.com'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'FBW'], { cwd: repo, stdio: 'pipe' });
+    fs.mkdirSync(path.join(repo, 'src', 'core'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'app'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'tests', 'spec'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'fbw'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'core', 'math.ts'), 'export const add = (a: number, b: number) => a + b;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'app', 'main.ts'), 'export const app = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'tests', 'spec', 'lock.test.ts'), 'export const locked = true;\n', 'utf8');
+    const mapFile = path.join(repo, 'fbw', 'repo.map.fbw');
+    fs.writeFileSync(
+      mapFile,
+      `map nextgen_map {
+  zone core [
+    "src/core/math.ts"
+  ] tier contract
+  zone app [
+    "src/app/main.ts"
+  ] tier internal
+  zone specs [
+    "tests/spec/lock.test.ts"
+  ] tier contract restricted
+
+  beacon unit_suite kind det covers [core, app]
+}
+`,
+      'utf8'
+    );
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'pipe' });
+
+    // #2 Session ownership, dead-PID reaping & atomic handoff
+    execFileSync(
+      process.execPath,
+      [cliBin, 'tower', 'clear', 'owned-1', '--zones', 'src/core/math.ts', '--owner', 'sess-A', '--lease-ttl', '60000', '--repo', repo],
+      { encoding: 'utf8' }
+    );
+    // Wrong owner cannot renew, release, or --replace
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [cliBin, 'tower', 'renew', 'owned-1', '--owner', 'sess-B', '--repo', repo],
+        { stdio: 'pipe' }
+      )
+    ).toThrow();
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [cliBin, 'tower', 'release', 'owned-1', '--owner', 'sess-B', '--repo', repo],
+        { stdio: 'pipe' }
+      )
+    ).toThrow();
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [cliBin, 'tower', 'clear', 'stealer', '--replace', 'owned-1', '--zones', 'src/core/math.ts', '--owner', 'sess-B', '--no-wait', '--repo', repo],
+        { stdio: 'pipe' }
+      )
+    ).toThrow();
+
+    // Atomic parent-to-child handoff
+    const handoffRes = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'tower', 'handoff', 'owned-1', '--to', 'child-1', '--owner', 'sess-A', '--to-owner', 'sess-child', '--repo', repo, '--json'],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean; fromFlightId: string; clearance: { flightId: string; owner: string } };
+    expect(handoffRes.ok).toBe(true);
+    expect(handoffRes.fromFlightId).toBe('owned-1');
+    expect(handoffRes.clearance.flightId).toBe('child-1');
+    expect(handoffRes.clearance.owner).toBe('sess-child');
+
+    // #7 Fast pre-edit clearance probe (`tower check`): asymmetric coverage + owner/flight filters
+    const checkOk = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'tower', 'check', 'src/core/math.ts', '--flight', 'child-1', '--owner', 'sess-child', '--repo', repo, '--json'],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean; covered: string[]; uncovered: string[] };
+    expect(checkOk.ok).toBe(true);
+    expect(checkOk.covered).toEqual(['src/core/math.ts']);
+    // Parent dir `src/core` is NOT covered by a clearance holding only leaf file `src/core/math.ts`
+    let parentUncovered = false;
+    try {
+      execFileSync(process.execPath, [cliBin, 'tower', 'check', 'src/core', '--repo', repo, '--json'], { stdio: 'pipe' });
+    } catch {
+      parentUncovered = true;
+    }
+    expect(parentUncovered).toBe(true);
+
+    // Release owned clearance via FBW_SESSION_ID env var
+    execFileSync(process.execPath, [cliBin, 'tower', 'release', 'child-1', '--repo', repo], {
+      env: { ...process.env, FBW_SESSION_ID: 'sess-child' },
+      encoding: 'utf8',
+    });
+
+    // Dead-PID clearance is automatically reaped on read/status
+    execFileSync(
+      process.execPath,
+      [cliBin, 'tower', 'clear', 'dead-holder', '--zones', 'src/app/main.ts', '--pid', '99999999', '--lease-ttl', '60000', '--repo', repo],
+      { encoding: 'utf8' }
+    );
+    expect(new ControlTower(repo).getStatus().clearances).toHaveLength(0);
+
+    // #5 Auto-applying `git fly map-sync --apply`: adds unmapped file + missing non-restricted depends edge, refuses restricted edges
+    fs.writeFileSync(path.join(repo, 'src', 'core', 'util.ts'), 'export const sub = (a: number, b: number) => a - b;\n', 'utf8');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'app', 'main.ts'),
+      "import { add } from '../core/math.ts';\nexport const app = add(1, 2);\n",
+      'utf8'
+    );
+    const applyRes = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'map-sync', mapFile, '--repo', repo, '--apply', '--json'], { encoding: 'utf8' })
+    ) as { ok: boolean; changed: boolean; filesAdded: Array<{ file: string; zone: string }>; dependsAdded: Array<{ fromZone: string; toZone: string }> };
+    expect(applyRes.ok).toBe(true);
+    expect(applyRes.changed).toBe(true);
+    expect(applyRes.filesAdded).toEqual([{ file: 'src/core/util.ts', zone: 'core' }]);
+    expect(applyRes.dependsAdded).toEqual([{ fromZone: 'app', toZone: 'core' }]);
+    // Strict map-check now passes cleanly!
+    const mapCheckAfter = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'map-check', mapFile, '--repo', repo, '--strict', '--json'], { encoding: 'utf8' })
+    ) as { ok: boolean };
+    expect(mapCheckAfter.ok).toBe(true);
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'sync map'], { cwd: repo, stdio: 'pipe' });
+
+    // #3 Zero-DSL proof receipts on `tower land` + `git fly verify HEAD`
+    fs.writeFileSync(path.join(repo, 'src', 'core', 'util.ts'), 'export const sub = (a: number, b: number) => a - b + 0;\n', 'utf8');
+    const receiptLand = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          cliBin,
+          'tower',
+          'land',
+          'rcpt-1',
+          '--zones',
+          'src/core/util.ts',
+          '--message',
+          'chore: receipt land',
+          '--verify-cmd',
+          'true',
+          '--audit-hash',
+          'a1b2c3d4e5f6',
+          '--no-rebase',
+          '--repo',
+          repo,
+          '--json',
+        ],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean; receipt: boolean; sha: string };
+    expect(receiptLand.ok).toBe(true);
+    expect(receiptLand.receipt).toBe(true);
+    const verifiedReceipt = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'verify', 'HEAD', '--repo', repo, '--json'], { encoding: 'utf8' })
+    ) as { ok: boolean; results: Array<{ ok: boolean; hasNote: boolean; receipt?: { schema: string; auditHash: string } }> };
+    expect(verifiedReceipt.ok).toBe(true);
+    expect(verifiedReceipt.results[0]?.hasNote).toBe(true);
+    expect(verifiedReceipt.results[0]?.receipt?.schema).toBe('fbw-receipt/v1');
+    expect(verifiedReceipt.results[0]?.receipt?.auditHash).toBe('a1b2c3d4e5f6');
+
+    // #1 Ad-hoc worktree lanes (`git fly lane open|list|land|clean`)
+    const opened = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'lane', 'open', 'lane-alpha', '--zones', 'src/app/main.ts', '--owner', 'sess-L', '--repo', repo, '--json'],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean; lane: { id: string; worktreePath: string; branch: string } };
+    expect(opened.ok).toBe(true);
+    expect(fs.existsSync(opened.lane.worktreePath)).toBe(true);
+
+    const listed = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'lane', 'list', '--repo', repo, '--json'], { encoding: 'utf8' })
+    ) as { lanes: Array<{ id: string; clearanceActive: boolean }> };
+    expect(listed.lanes).toHaveLength(1);
+    expect(listed.lanes[0]?.id).toBe('lane-alpha');
+    expect(listed.lanes[0]?.clearanceActive).toBe(true);
+
+    // Edit inside isolated lane worktree (main repo stays untouched until `lane land`!)
+    fs.writeFileSync(
+      path.join(opened.lane.worktreePath, 'src', 'app', 'main.ts'),
+      "import { add } from '../core/math.ts';\nexport const app = add(10, 20);\n",
+      'utf8'
+    );
+    expect(fs.readFileSync(path.join(repo, 'src', 'app', 'main.ts'), 'utf8')).toContain('add(1, 2)');
+
+    const landedLane = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          cliBin,
+          'lane',
+          'land',
+          'lane-alpha',
+          '--message',
+          'feat(app): bump add inputs',
+          '--verify-cmd',
+          'true',
+          '--audit-hash',
+          'feedface1234',
+          '--owner',
+          'sess-L',
+          '--no-rebase',
+          '--repo',
+          repo,
+          '--json',
+        ],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean; sha: string; receipt: boolean };
+    expect(landedLane.ok).toBe(true);
+    expect(landedLane.receipt).toBe(true);
+    // Main repo now has the landed change, worktree is cleaned, clearance is released!
+    expect(fs.readFileSync(path.join(repo, 'src', 'app', 'main.ts'), 'utf8')).toContain('add(10, 20)');
+    expect(fs.existsSync(opened.lane.worktreePath)).toBe(false);
+    expect(new ControlTower(repo).getStatus().clearances).toHaveLength(0);
+
+    // `lane open` + `lane clean` cleans up abandoned lane cleanly
+    const opened2 = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'lane', 'open', 'lane-abandon', '--zones', 'src/core/math.ts', '--repo', repo, '--json'],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean; lane: { worktreePath: string } };
+    expect(opened2.ok).toBe(true);
+    const cleaned2 = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'lane', 'clean', 'lane-abandon', '--repo', repo, '--json'], { encoding: 'utf8' })
+    ) as { ok: boolean; cleaned: boolean };
+    expect(cleaned2.ok).toBe(true);
+    expect(fs.existsSync(opened2.lane.worktreePath)).toBe(false);
+    expect(new ControlTower(repo).getStatus().clearances).toHaveLength(0);
+
+    // #6 Cross-repo fleet dashboard (`git fly tower fleet`) skips excluded repos and reports active clearances
+    const fleetRoot = makeTempDir('git-fly-fleet-');
+    const fleetRepoA = path.join(fleetRoot, 'repo-a');
+    const fleetRepoExcl = path.join(fleetRoot, 'chesscom-client');
+    for (const d of [fleetRepoA, fleetRepoExcl]) {
+      fs.mkdirSync(d, { recursive: true });
+      execFileSync('git', ['init', '-b', 'main'], { cwd: d, stdio: 'pipe' });
+    }
+    execFileSync(
+      process.execPath,
+      [cliBin, 'tower', 'clear', 'fleet-flight', '--zones', 'README.md', '--lease-ttl', '60000', '--repo', fleetRepoA],
+      { encoding: 'utf8' }
+    );
+    const fleetJson = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'fleet', '--root', fleetRoot, '--all', '--json'], {
+        env: { ...process.env, FBW_EXCLUDE_PATHS: fleetRepoExcl },
+        encoding: 'utf8',
+      })
+    ) as { totalRepos: number; repos: Array<{ repoRoot: string; clearances: Array<{ flightId: string }> }> };
+    expect(fleetJson.totalRepos).toBe(1);
+    expect(fleetJson.repos[0]?.clearances[0]?.flightId).toBe('fleet-flight');
+    execFileSync(process.execPath, [cliBin, 'tower', 'release', 'fleet-flight', '--repo', fleetRepoA], { encoding: 'utf8' });
+
+    // #4 Lazy-loaded CLI verification: `src/cli.ts` has ZERO eager static imports of heavy prover/airspace/compiler modules
+    const cliSource = fs.readFileSync(path.join(REPO_ROOT, 'src', 'cli.ts'), 'utf8');
+    expect(cliSource).not.toMatch(/^import\s+.*from\s+['"]\.\/(?:prover|airspace-prover|airspace-runtime|exporters|runtime|parser|ir|map)\.ts['"]/m);
+  });
+
+  it('closes Round 1 verification gaps (G1-G7): --bind-pid, automatic map receipts, new-zone/2-pass/syntax-general map-sync --apply, lane land failure retention, fail-fast ownership, and runtime lazy-load hooks', () => {
+    const cliBin = path.join(REPO_ROOT, 'bin', 'git-fly.ts');
+    const repo = makeTempDir('git-fly-r2-');
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'fbw@example.com'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'FBW'], { cwd: repo, stdio: 'pipe' });
+    fs.mkdirSync(path.join(repo, 'src', 'core'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'app'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'tests', 'spec'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'fbw'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'core', 'math.ts'), 'export const add = (a: number, b: number) => a + b;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'app', 'main.ts'), "import { add } from '../core/math.ts';\nexport const app = add(1, 2);\n", 'utf8');
+    fs.writeFileSync(path.join(repo, 'tests', 'spec', 'lock.test.ts'), 'export const locked = true;\n', 'utf8');
+    const mapFile = path.join(repo, 'fbw', 'repo.map.fbw');
+    // Intentionally uses single-string glob, single-ident depends, and trailing `# comment` (G6)
+    fs.writeFileSync(
+      mapFile,
+      `map r2_map {
+  zone core "src/core/math.ts" tier contract # core comment
+  zone app "src/app/main.ts" tier internal depends core # app comment
+  zone specs "tests/spec/lock.test.ts" tier contract restricted
+
+  beacon unit_suite kind det covers [core, app]
+}
+`,
+      'utf8'
+    );
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'pipe' });
+
+    // G1: `--bind-pid` populates clearance.ownerPid with a positive integer
+    const bindRes = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'tower', 'clear', 'bind-1', '--zones', 'src/core/math.ts', '--bind-pid', '--lease-ttl', '60000', '--repo', repo, '--json'],
+        { encoding: 'utf8' }
+      )
+    ) as { decision: string; clearance: { ownerPid: number | null } };
+    expect(bindRes.decision).toBe('CLEARED');
+    expect(typeof bindRes.clearance.ownerPid).toBe('number');
+    expect(bindRes.clearance.ownerPid!).toBeGreaterThan(0);
+    // Child exited so dead-PID reap removes it on next read
+    expect(new ControlTower(repo).getStatus().clearances).toHaveLength(0);
+
+    // G5: Ownership mismatch fails fast WITHOUT `--no-wait` (must not stall for 180s)
+    execFileSync(
+      process.execPath,
+      [cliBin, 'tower', 'clear', 'owned-fast', '--zones', 'src/core/math.ts', '--owner', 'sess-A', '--lease-ttl', '60000', '--repo', repo],
+      { encoding: 'utf8' }
+    );
+    const t0 = Date.now();
+    let ownerFailFast = false;
+    try {
+      execFileSync(
+        process.execPath,
+        [cliBin, 'tower', 'clear', 'stealer-wait', '--replace', 'owned-fast', '--zones', 'src/core/math.ts', '--owner', 'sess-B', '--repo', repo],
+        { stdio: 'pipe', timeout: 5000 }
+      );
+    } catch {
+      ownerFailFast = true;
+    }
+    expect(ownerFailFast).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(4000);
+    execFileSync(process.execPath, [cliBin, 'tower', 'release', 'owned-fast', '--owner', 'sess-A', '--repo', repo], { encoding: 'utf8' });
+
+    // G2: Automatic receipt & FBW-Clearance / FBW-Map-Hash trailers when fbw/repo.map.fbw exists (no --receipt/--verify-cmd/--audit-hash)
+    fs.writeFileSync(path.join(repo, 'src', 'core', 'math.ts'), 'export const add = (a: number, b: number) => a + b + 0;\n', 'utf8');
+    const autoTowerLand = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'tower', 'land', 'auto-rcpt', '--zones', 'src/core/math.ts', '--message', 'chore: auto map receipt', '--no-rebase', '--repo', repo, '--json'],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean; receipt: boolean; sha: string };
+    expect(autoTowerLand.ok).toBe(true);
+    expect(autoTowerLand.receipt).toBe(true);
+    const autoCommitBody = execFileSync('git', ['log', '-1', '--format=%B'], { cwd: repo, encoding: 'utf8' });
+    expect(autoCommitBody).toContain('FBW-Clearance:');
+    expect(autoCommitBody).toContain('FBW-Map-Hash:');
+    const autoVerified = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'verify', 'HEAD', '--repo', repo, '--json'], { encoding: 'utf8' })
+    ) as { ok: boolean; results: Array<{ hasNote: boolean; receipt?: { schema: string; mapHash: string | null } }> };
+    expect(autoVerified.ok).toBe(true);
+    expect(autoVerified.results[0]?.hasNote).toBe(true);
+    expect(autoVerified.results[0]?.receipt?.schema).toBe('fbw-receipt/v1');
+    expect(autoVerified.results[0]?.receipt?.mapHash).toMatch(/^[0-9a-f]{64}$/);
+
+    // G4: `lane land` failure preserves active clearance and original ownerPid (does NOT drop clearance or clobber PID)
+    const laneOpen = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'lane', 'open', 'lane-keep', '--zones', 'src/app/main.ts', '--owner', 'sess-K', '--pid', String(process.pid), '--repo', repo, '--json'],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean; lane: { worktreePath: string } };
+    expect(laneOpen.ok).toBe(true);
+    fs.writeFileSync(
+      path.join(laneOpen.lane.worktreePath, 'src', 'app', 'main.ts'),
+      "import { add } from '../core/math.ts';\nexport const app = add(5, 6);\n",
+      'utf8'
+    );
+    let laneVerifyFailed = false;
+    try {
+      execFileSync(
+        process.execPath,
+        [cliBin, 'lane', 'land', 'lane-keep', '--message', 'feat: fail gate', '--verify-cmd', 'exit 1', '--owner', 'sess-K', '--no-rebase', '--repo', repo, '--json'],
+        { stdio: 'pipe' }
+      );
+    } catch {
+      laneVerifyFailed = true;
+    }
+    expect(laneVerifyFailed).toBe(true);
+    // Worktree & active clearance with original ownerPid MUST still be intact!
+    expect(fs.existsSync(laneOpen.lane.worktreePath)).toBe(true);
+    const activeAfterFail = new ControlTower(repo).getStatus().clearances.find((c) => c.flightId === 'lane-keep');
+    expect(activeAfterFail).toBeDefined();
+    expect(activeAfterFail?.ownerPid).toBe(process.pid);
+
+    // Now succeed `lane land` WITHOUT receipt flags -> automatic map receipt (G2) + clean release!
+    const laneAutoLand = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'lane', 'land', 'lane-keep', '--message', 'feat: lane auto receipt', '--owner', 'sess-K', '--no-rebase', '--repo', repo, '--json'],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean; receipt: boolean };
+    expect(laneAutoLand.ok).toBe(true);
+    expect(laneAutoLand.receipt).toBe(true);
+    const laneVerified = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'verify', 'HEAD', '--repo', repo, '--json'], { encoding: 'utf8' })
+    ) as { ok: boolean; results: Array<{ hasNote: boolean; receipt?: { schema: string; mapHash: string | null } }> };
+    expect(laneVerified.ok).toBe(true);
+    expect(laneVerified.results[0]?.receipt?.schema).toBe('fbw-receipt/v1');
+    expect(laneVerified.results[0]?.receipt?.mapHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(new ControlTower(repo).getStatus().clearances).toHaveLength(0);
+
+    // G3 & G6: `map-sync --apply` patches single-glob zone + single-ident depends + trailing `#` comment,
+    // creates a NEW non-restricted zone for unmatched `tools/cli.ts`, discovers 2nd-pass depends from `tools/cli.ts` -> `core`,
+    // and passes strict `map-check`!
+    fs.mkdirSync(path.join(repo, 'tools'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'core', 'extra.ts'), 'export const mul = (a: number, b: number) => a * b;\n', 'utf8');
+    fs.writeFileSync(
+      path.join(repo, 'tools', 'helper.ts'),
+      "import { mul } from '../src/core/extra.ts';\nexport const h = mul(2, 3);\n",
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'app', 'main.ts'),
+      "import { add } from '../core/math.ts';\nimport { h } from '../../tools/helper.ts';\nexport const app = add(5, h);\n",
+      'utf8'
+    );
+    const syncApply = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'map-sync', mapFile, '--repo', repo, '--apply', '--json'], { encoding: 'utf8' })
+    ) as {
+      ok: boolean;
+      filesAdded: Array<{ file: string; zone: string }>;
+      dependsAdded: Array<{ fromZone: string; toZone: string }>;
+    };
+    expect(syncApply.ok).toBe(true);
+    expect(syncApply.filesAdded).toContainEqual({ file: 'src/core/extra.ts', zone: 'core' });
+    expect(syncApply.filesAdded).toContainEqual({ file: 'tools/helper.ts', zone: 'tools' });
+    expect(syncApply.dependsAdded).toContainEqual({ fromZone: 'tools', toZone: 'core' });
+    expect(syncApply.dependsAdded).toContainEqual({ fromZone: 'app', toZone: 'tools' });
+    const strictCheck = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'map-check', mapFile, '--repo', repo, '--strict', '--json'], { encoding: 'utf8' })
+    ) as { ok: boolean };
+    expect(strictCheck.ok).toBe(true);
+
+    // G6b: `map-sync --apply` MUST refuse edges involving `restricted` zones
+    fs.writeFileSync(
+      path.join(repo, 'src', 'app', 'main.ts'),
+      "import { locked } from '../../tests/spec/lock.test.ts';\nexport const app = locked;\n",
+      'utf8'
+    );
+    const restrictedRun = spawnSync(
+      process.execPath,
+      [cliBin, 'map-sync', mapFile, '--repo', repo, '--apply', '--json'],
+      { encoding: 'utf8' }
+    );
+    expect(restrictedRun.status).not.toBe(0);
+    const restrictedPayload = JSON.parse(restrictedRun.stdout) as {
+      ok: boolean;
+      skippedRestricted: Array<{ kind: string; detail: string }>;
+    };
+    expect(restrictedPayload.ok).toBe(false);
+    expect(restrictedPayload.skippedRestricted.length).toBeGreaterThanOrEqual(1);
+
+    // G8 & G9: `map-sync --apply` cleanly patches multiline bracketed zones with inline/trailing `#` AND `//` comments (containing `,`, `"`, `]`, `}`) and hyphenated zone names
+    const commentRepo = makeTempDir('git-fly-g8-comments-');
+    execFileSync('git', ['init', '-b', 'main'], { cwd: commentRepo, stdio: 'pipe' });
+    fs.mkdirSync(path.join(commentRepo, 'src', 'core'), { recursive: true });
+    fs.mkdirSync(path.join(commentRepo, 'src', 'app'), { recursive: true });
+    fs.mkdirSync(path.join(commentRepo, 'fbw'), { recursive: true });
+    fs.writeFileSync(path.join(commentRepo, 'src', 'core', 'a.ts'), 'export const a = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(commentRepo, 'src', 'core', 'b.ts'), 'export const b = 2;\n', 'utf8');
+    fs.writeFileSync(path.join(commentRepo, 'src', 'app', 'x.ts'), 'export const x = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(commentRepo, 'src', 'app', 'y.ts'), 'export const y = 2;\n', 'utf8');
+    const commentMap = path.join(commentRepo, 'fbw', 'repo.map.fbw');
+    fs.writeFileSync(
+      commentMap,
+      `map comment_map {
+  zone core-v1 [
+    "src/core/a.ts" // inline // comment, with "quotes", ], }
+  ] tier contract
+
+  zone app [
+    "src/app/x.ts" # inline # comment on last glob
+    // trailing // comment, with ], } before closing bracket
+    # trailing # comment line before closing bracket
+  ] tier internal
+}
+`,
+      'utf8'
+    );
+    const commentSync = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'map-sync', commentMap, '--repo', commentRepo, '--apply', '--json'], { encoding: 'utf8' })
+    ) as { ok: boolean; filesAdded: Array<{ file: string; zone: string }> };
+    expect(commentSync.ok).toBe(true);
+    expect(commentSync.filesAdded).toContainEqual({ file: 'src/core/b.ts', zone: 'core-v1' });
+    expect(commentSync.filesAdded).toContainEqual({ file: 'src/app/y.ts', zone: 'app' });
+    const patchedText = fs.readFileSync(commentMap, 'utf8');
+    expect(patchedText).toContain('// inline // comment, with "quotes", ], }');
+    expect(patchedText).toContain('# inline # comment on last glob');
+    expect(patchedText).toContain('// trailing // comment, with ], } before closing bracket');
+    expect(patchedText).toContain('# trailing # comment line before closing bracket');
+    const commentStrict = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'map-check', commentMap, '--repo', commentRepo, '--strict', '--json'], { encoding: 'utf8' })
+    ) as { ok: boolean };
+    expect(commentStrict.ok).toBe(true);
+
+    // G7: Runtime module-load probe via `node:module` `registerHooks` confirms `--version`, `tower status`, `tower check`, and `hooks status`
+    // NEVER eagerly load `src/map.ts`, `src/prover.ts`, `src/airspace-prover.ts`, `src/airspace-runtime.ts`, `src/exporters.ts`, or `src/parser.ts`!
+    const probeScript = `
+      import { registerHooks } from 'node:module';
+      const loaded = new Set();
+      registerHooks({
+        load(url, context, nextLoad) {
+          if (url.includes('/src/')) loaded.add(url.split('/src/')[1]);
+          return nextLoad(url, context);
+        },
+      });
+      const { main } = await import(${JSON.stringify(path.join(REPO_ROOT, 'src', 'cli.ts'))});
+      const args = JSON.parse(process.env.FBW_PROBE_ARGS || '[]');
+      await main(['node', 'git-fly', ...args]);
+      process.stderr.write('__LOADED__=' + JSON.stringify([...loaded].sort()) + '\\n');
+    `;
+    const heavyForbidden = ['map.ts', 'prover.ts', 'airspace-prover.ts', 'airspace-runtime.ts', 'exporters.ts', 'parser.ts'];
+    const checkLoadedFor = (cliArgs: string[]): string[] => {
+      const sp = spawnSync(
+        process.execPath,
+        ['--input-type=module', '-e', probeScript],
+        { encoding: 'utf8', env: { ...process.env, FBW_PROBE_ARGS: JSON.stringify(cliArgs) } }
+      );
+      const m = sp.stderr.match(/__LOADED__=(\[[^\n]*\])/);
+      expect(m, `Missing __LOADED__ marker for ${cliArgs.join(' ')}: ${sp.stderr}`).not.toBeNull();
+      return JSON.parse(m![1]!) as string[];
+    };
+    for (const cliArgs of [
+      ['--version'],
+      ['tower', 'status', '--repo', repo],
+      ['tower', 'check', 'src/core/math.ts', '--repo', repo],
+      ['hooks', 'status', '--repo', repo],
+    ]) {
+      const mods = checkLoadedFor(cliArgs);
+      for (const forbidden of heavyForbidden) {
+        expect(mods, `Command "${cliArgs.join(' ')}" eagerly loaded ${forbidden}`).not.toContain(forbidden);
+      }
     }
   });
 });

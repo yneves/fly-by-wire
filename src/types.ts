@@ -1347,6 +1347,20 @@ export type TowerClearanceStatus = 'CLEARED' | 'HOLD' | 'HOLD_FOR_WAKE';
 export type TowerNotamKind = 'LANDED' | 'VFR_TRAFFIC' | 'FREEZE' | 'ADVISORY';
 export type VfrTrafficStatus = 'CLEAR' | 'REBASE_OK' | 'GO_AROUND';
 
+export interface MapSyncApplyResult {
+  readonly ok: boolean;
+  readonly mapPath: string;
+  readonly mapName: string;
+  readonly changed: boolean;
+  readonly filesAdded: Array<{ readonly file: string; readonly zone: string }>;
+  readonly dependsAdded: Array<{ readonly fromZone: string; readonly toZone: string }>;
+  readonly skippedRestricted: Array<{ readonly kind: 'map_file' | 'add_depend'; readonly detail: string }>;
+  readonly skippedCycles: Array<{ readonly fromZone: string; readonly toZone: string }>;
+  readonly mapHash: string;
+  readonly remainingUndeclared: number;
+  readonly remainingUnmapped: number;
+}
+
 export interface TowerClearance {
   readonly id: string;
   readonly flightId: string;
@@ -1359,9 +1373,55 @@ export interface TowerClearance {
   readonly acquiredAt: string;
   readonly initialAcquiredAtMs?: number | undefined;
   readonly renewCount?: number | undefined;
+  readonly owner?: string | null | undefined;
+  readonly ownerPid?: number | null | undefined;
   readonly expiresAt: string;
   readonly expiresAtMs: number;
   readonly missionId: string | null;
+}
+
+export interface WorktreeLaneRecord {
+  readonly id: string;
+  readonly branch: string;
+  readonly worktreePath: string;
+  readonly baseBranch: string;
+  readonly baseSha: string;
+  readonly zones: string[];
+  readonly owner: string | null;
+  readonly clearanceId: string | null;
+  readonly createdAt: string;
+}
+
+export interface TowerFleetEntry {
+  readonly repoRoot: string;
+  readonly hasTowerState: boolean;
+  readonly clearances: TowerClearance[];
+  readonly waiters: TowerWaiter[];
+  readonly notams: TowerNotam[];
+  readonly freezeCount: number;
+  readonly seq: number;
+  readonly updatedAt: string | null;
+}
+
+export interface TowerPathCheckResult {
+  readonly ok: boolean;
+  readonly repoRoot: string;
+  readonly covered: string[];
+  readonly uncovered: string[];
+  readonly matchingClearances: Array<{
+    readonly id: string;
+    readonly flightId: string;
+    readonly owner: string | null;
+    readonly zones: string[];
+    readonly expiresAt: string;
+  }>;
+}
+
+export interface TowerHandoffResult {
+  readonly ok: boolean;
+  readonly fromFlightId: string;
+  readonly clearance: TowerClearance | null;
+  readonly reason: string;
 }
 
 export interface TowerWaiter {
@@ -1376,6 +1436,12 @@ export interface TowerWaiter {
 
 export interface TowerRenewOptions {
   readonly maxHoldMs?: number | undefined;
+  readonly force?: boolean | undefined;
+  readonly owner?: string | null | undefined;
+}
+
+export interface TowerReleaseOptions {
+  readonly owner?: string | null | undefined;
   readonly force?: boolean | undefined;
 }
 
@@ -1428,6 +1494,9 @@ export interface TowerClearanceRequest {
   readonly missionId?: string | null | undefined;
   readonly existingClearanceId?: string | null | undefined;
   readonly replaceFlightIds?: readonly string[] | undefined;
+  readonly owner?: string | null | undefined;
+  readonly ownerPid?: number | null | undefined;
+  readonly forceReplace?: boolean | undefined;
 }
 
 export interface TowerClearanceDecision {
@@ -1759,6 +1828,21 @@ export interface GitProofTrailerRecord {
   readonly vote?: string | undefined;
   readonly blastTier?: BlastTier | undefined;
   readonly override?: string | undefined;
+  readonly clearance?: string | undefined;
+  readonly auditHash?: string | undefined;
+}
+
+export interface GitReceiptNotePayload {
+  readonly schema: 'fbw-receipt/v1';
+  readonly flight: string;
+  readonly clearanceId: string | null;
+  readonly zones: string[];
+  readonly mapHash: string | null;
+  readonly verifyCmd: string | null;
+  readonly verifyExitCode: number | null;
+  readonly auditHash: string | null;
+  readonly owner: string | null;
+  readonly landedAt: string;
 }
 
 export interface GitProofNotePayload {
@@ -1804,6 +1888,7 @@ export interface CommitVerifyResult {
   readonly hasNote: boolean;
   readonly trailers: Partial<GitProofTrailerRecord>;
   readonly note: GitProofNotePayload | null;
+  readonly receipt?: GitReceiptNotePayload | null | undefined;
   readonly filesChanged: string[];
   readonly diffLoc: number;
   readonly checks: CommitVerifyCheck[];

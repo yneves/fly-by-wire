@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { makeDiagnostic } from './errors.ts';
+import { FbwError, makeDiagnostic } from './errors.ts';
 import { globsMayOverlap, isEmptyOrDotPath, isUnsafeRepoPath, listRepoFiles, matchGlob, normalizePosix } from './globs.ts';
 import type {
   CheckMapResult,
@@ -12,6 +12,7 @@ import type {
   Diagnostic,
   GroundMapOptions,
   MapGroundingResult,
+  MapSyncApplyResult,
   MapSyncReport,
   MapSyncSuggestion,
   ObservedZoneEdge,
@@ -551,7 +552,7 @@ function stripPythonCommentsAndDocstrings(source: string): string {
   const n = source.length;
   while (i < n) {
     const ch = source[i];
-    if (ch === '#') {
+    if (ch === '#' || (ch === '/' && source[i + 1] === '/')) {
       while (i < n && source[i] !== '\n') i += 1;
       continue;
     }
@@ -1858,5 +1859,554 @@ export function computeMapSyncReport(compiledMap: CompiledMap, repoRoot: string)
     undeclaredEdges: ground.undeclaredEdges,
     unusedDeclaredEdges,
     suggestions,
+  };
+}
+
+function longestCommonDirSegments(a: string, b: string): number {
+  const sa = normalizePosix(a).split('/').slice(0, -1);
+  const sb = normalizePosix(b).split('/').slice(0, -1);
+  let i = 0;
+  while (i < sa.length && i < sb.length && sa[i] === sb[i]) i += 1;
+  return i;
+}
+
+function wouldIntroduceZoneCycle(
+  zones: ReadonlyArray<{ readonly name: string; readonly depends: readonly string[] }>,
+  fromZone: string,
+  toZone: string
+): boolean {
+  if (fromZone === toZone) return true;
+  const adj = new Map<string, string[]>();
+  for (const z of zones) {
+    adj.set(z.name, [...z.depends]);
+  }
+  const existing = adj.get(fromZone) ?? [];
+  if (!existing.includes(toZone)) adj.set(fromZone, [...existing, toZone]);
+  const stack: string[] = [toZone];
+  const visited = new Set<string>();
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (cur === fromZone) return true;
+    if (visited.has(cur)) continue;
+    visited.add(cur);
+    for (const nxt of adj.get(cur) ?? []) {
+      if (!visited.has(nxt)) stack.push(nxt);
+    }
+  }
+  return false;
+}
+
+interface MapScanToken {
+  readonly kind: 'IDENT' | 'STRING' | 'LBRACK' | 'RBRACK' | 'LBRACE' | 'RBRACE' | 'COMMA' | 'OTHER';
+  readonly value: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+interface ParsedDependsSpan {
+  readonly bracketed: boolean;
+  readonly start: number;
+  readonly end: number;
+  readonly items: string[];
+}
+
+interface ParsedZoneSpan {
+  readonly name: string;
+  readonly isBracketedGlobs: boolean;
+  readonly globStart: number;
+  readonly globEnd: number;
+  readonly lastGlobStringEnd: number;
+  readonly trailingCommaEnd: number;
+  readonly existingDepends: Set<string>;
+  readonly lastDepends: ParsedDependsSpan | null;
+  readonly insertDependsPos: number;
+}
+
+interface ParsedMapBodySpans {
+  readonly openBrace: number;
+  readonly closeBrace: number;
+  readonly zones: Map<string, ParsedZoneSpan>;
+}
+
+const RESERVED_MAP_ZONE_KEYWORDS = new Set([
+  'map',
+  'map_template',
+  'zone',
+  'tier',
+  'depends',
+  'restricted',
+  'beacon',
+  'kind',
+  'covers',
+  'min',
+  'flight',
+  'envelope',
+  'lane',
+  'lanes',
+  'pulse',
+  'vote',
+  'sequence',
+  'destination',
+  'frame',
+  'procedure',
+  'use',
+  'from',
+  'as',
+  'in',
+  'on',
+  'over',
+  'list',
+  'glob',
+  'true',
+  'false',
+  'internal',
+  'contract',
+  'security',
+]);
+
+function scanMapTokens(source: string): MapScanToken[] {
+  const tokens: MapScanToken[] = [];
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      i += 1;
+      continue;
+    }
+    if (ch === '#' || (ch === '/' && source[i + 1] === '/')) {
+      while (i < n && source[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      const start = i;
+      i += 1;
+      while (i < n && source[i] !== '"') {
+        if (source[i] === '\\' && i + 1 < n) i += 2;
+        else i += 1;
+      }
+      if (i < n && source[i] === '"') i += 1;
+      tokens.push({ kind: 'STRING', value: source.slice(start, i), start, end: i });
+      continue;
+    }
+    if (ch === '[') {
+      tokens.push({ kind: 'LBRACK', value: ch, start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    if (ch === ']') {
+      tokens.push({ kind: 'RBRACK', value: ch, start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    if (ch === '{') {
+      tokens.push({ kind: 'LBRACE', value: ch, start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    if (ch === '}') {
+      tokens.push({ kind: 'RBRACE', value: ch, start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    if (ch === ',') {
+      tokens.push({ kind: 'COMMA', value: ch, start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      const start = i;
+      i += 1;
+      while (i < n && /[A-Za-z0-9_-]/.test(source[i]!)) i += 1;
+      tokens.push({ kind: 'IDENT', value: source.slice(start, i), start, end: i });
+      continue;
+    }
+    tokens.push({ kind: 'OTHER', value: ch, start: i, end: i + 1 });
+    i += 1;
+  }
+  return tokens;
+}
+
+function findMapBodySpans(source: string, mapName: string): ParsedMapBodySpans | null {
+  const tokens = scanMapTokens(source);
+  let i = 0;
+  while (i < tokens.length) {
+    const t = tokens[i]!;
+    if (t.kind === 'IDENT' && t.value === 'map' && tokens[i + 1]?.kind === 'IDENT' && tokens[i + 1]!.value === mapName) {
+      let j = i + 2;
+      while (j < tokens.length && tokens[j]!.kind !== 'LBRACE') j += 1;
+      if (j >= tokens.length) return null;
+      const openBrace = tokens[j]!.start;
+      j += 1;
+      let depth = 1;
+      const zones = new Map<string, ParsedZoneSpan>();
+      while (j < tokens.length && depth > 0) {
+        const cur = tokens[j]!;
+        if (cur.kind === 'LBRACE') {
+          depth += 1;
+          j += 1;
+          continue;
+        }
+        if (cur.kind === 'RBRACE') {
+          depth -= 1;
+          if (depth === 0) {
+            return { openBrace, closeBrace: cur.start, zones };
+          }
+          j += 1;
+          continue;
+        }
+        if (depth === 1 && cur.kind === 'IDENT' && cur.value === 'zone' && tokens[j + 1]?.kind === 'IDENT') {
+          const zName = tokens[j + 1]!.value;
+          let k = j + 2;
+          let isBracketedGlobs = false;
+          let globStart = -1;
+          let globEnd = -1;
+          let lastGlobStringEnd = -1;
+          let trailingCommaEnd = -1;
+          if (tokens[k]?.kind === 'LBRACK') {
+            isBracketedGlobs = true;
+            globStart = tokens[k]!.start;
+            k += 1;
+            while (k < tokens.length && tokens[k]!.kind !== 'RBRACK') {
+              if (tokens[k]!.kind === 'STRING') {
+                lastGlobStringEnd = tokens[k]!.end;
+                trailingCommaEnd = -1;
+              } else if (tokens[k]!.kind === 'COMMA' && lastGlobStringEnd >= 0) {
+                trailingCommaEnd = tokens[k]!.end;
+              }
+              k += 1;
+            }
+            if (k < tokens.length) {
+              globEnd = tokens[k]!.end;
+              k += 1;
+            }
+          } else if (tokens[k]?.kind === 'STRING') {
+            globStart = tokens[k]!.start;
+            globEnd = tokens[k]!.end;
+            lastGlobStringEnd = tokens[k]!.end;
+            k += 1;
+          }
+          let insertDependsPos = globEnd;
+          const existingDepends = new Set<string>();
+          let lastDepends: ParsedDependsSpan | null = null;
+          while (k < tokens.length && tokens[k]!.kind === 'IDENT') {
+            const mod = tokens[k]!.value;
+            if (mod === 'tier') {
+              k += 1;
+              if (k < tokens.length && tokens[k]!.kind === 'IDENT') {
+                insertDependsPos = tokens[k]!.end;
+                k += 1;
+              }
+            } else if (mod === 'restricted') {
+              insertDependsPos = tokens[k]!.end;
+              k += 1;
+            } else if (mod === 'depends') {
+              k += 1;
+              if (tokens[k]?.kind === 'LBRACK') {
+                const depStart = tokens[k]!.start;
+                k += 1;
+                const items: string[] = [];
+                while (k < tokens.length && tokens[k]!.kind !== 'RBRACK') {
+                  if (tokens[k]!.kind === 'IDENT') {
+                    items.push(tokens[k]!.value);
+                    existingDepends.add(tokens[k]!.value);
+                  }
+                  k += 1;
+                }
+                if (k < tokens.length) {
+                  const depEnd = tokens[k]!.end;
+                  lastDepends = { bracketed: true, start: depStart, end: depEnd, items };
+                  insertDependsPos = depEnd;
+                  k += 1;
+                }
+              } else if (tokens[k]?.kind === 'IDENT') {
+                const depTok = tokens[k]!;
+                existingDepends.add(depTok.value);
+                lastDepends = { bracketed: false, start: depTok.start, end: depTok.end, items: [depTok.value] };
+                insertDependsPos = depTok.end;
+                k += 1;
+              }
+            } else {
+              break;
+            }
+          }
+          if (globStart >= 0 && globEnd > globStart) {
+            zones.set(zName, {
+              name: zName,
+              isBracketedGlobs,
+              globStart,
+              globEnd,
+              lastGlobStringEnd,
+              trailingCommaEnd,
+              existingDepends,
+              lastDepends,
+              insertDependsPos,
+            });
+          }
+          j = k;
+          continue;
+        }
+        j += 1;
+      }
+      return null;
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function unmappedBucketKey(filePath: string): string {
+  const parts = normalizePosix(filePath).split('/').filter(Boolean);
+  if (parts.length <= 1) return 'misc';
+  if ((parts[0] === 'src' || parts[0] === 'lib' || parts[0] === 'packages') && parts.length >= 3) {
+    return `${parts[0]}_${parts[1]}`;
+  }
+  return parts[0]!;
+}
+
+function sanitizeNewZoneName(raw: string, usedNames: Set<string>): string {
+  let base = raw
+    .replace(/[^A-Za-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toLowerCase();
+  if (!base || /^\d/.test(base) || RESERVED_MAP_ZONE_KEYWORDS.has(base)) {
+    base = `z_${base || 'unmapped'}`;
+  }
+  let candidate = base;
+  let suffix = 2;
+  while (usedNames.has(candidate)) {
+    candidate = `${base}_${suffix}`;
+    suffix += 1;
+  }
+  usedNames.add(candidate);
+  return candidate;
+}
+
+/**
+ * Safely apply additive map-sync updates directly to a `*.map.fbw` file:
+ *   1. Assigns unmapped code files to the best-matching non-restricted zone (by longest shared directory prefix),
+ *      or creates a new non-restricted zone when no existing non-restricted zone shares a directory prefix.
+ *   2. Re-runs dependency discovery over the updated zone layout and appends missing `depends` edges between
+ *      non-restricted zones (refusing restricted boundaries and cycles).
+ *   3. Uses comment- and string-aware token scanning so single-glob zones, single-ident `depends`,
+ *      multi-line blocks, and trailing `#` comments are patched cleanly.
+ */
+export function applyMapSyncToFile(
+  mapFilePath: string,
+  compiledMap: CompiledMap,
+  repoRoot: string,
+  options?: { readonly validateSource?: (nextSource: string) => void }
+): MapSyncApplyResult {
+  const absMap = path.resolve(mapFilePath);
+  const absRoot = path.resolve(repoRoot);
+  const initialReport = computeMapSyncReport(compiledMap, absRoot);
+
+  const filesAdded: Array<{ readonly file: string; readonly zone: string }> = [];
+  const dependsAdded: Array<{ readonly fromZone: string; readonly toZone: string }> = [];
+  const skippedRestricted: Array<{ readonly kind: 'map_file' | 'add_depend'; readonly detail: string }> = [];
+  const skippedCycles: Array<{ readonly fromZone: string; readonly toZone: string }> = [];
+
+  const nonRestrictedZones = compiledMap.zones.filter((z) => !z.restricted);
+  const usedZoneNames = new Set(compiledMap.zones.map((z) => z.name));
+
+  const plannedFilesByZone = new Map<string, string[]>();
+  const newZonesByBucket = new Map<string, { readonly name: string; readonly files: string[]; readonly depends: string[] }>();
+
+  // Pass 1: Assign unmapped files to best-matching non-restricted zone (score > 0), else create a new non-restricted zone
+  for (const unmapped of initialReport.unmappedCodeFiles) {
+    let bestZone = nonRestrictedZones[0] ?? null;
+    let bestScore = 0;
+    for (const z of nonRestrictedZones) {
+      let zoneScore = 0;
+      for (const g of z.globs) {
+        const staticRef = g.replace(/\*.*$/, 'placeholder');
+        const score = longestCommonDirSegments(unmapped, staticRef);
+        if (score > zoneScore) zoneScore = score;
+      }
+      if (zoneScore > bestScore) {
+        bestScore = zoneScore;
+        bestZone = z;
+      }
+    }
+    if (bestZone && bestScore > 0) {
+      const list = plannedFilesByZone.get(bestZone.name) ?? [];
+      list.push(unmapped);
+      plannedFilesByZone.set(bestZone.name, list);
+      filesAdded.push({ file: unmapped, zone: bestZone.name });
+    } else {
+      const bucket = unmappedBucketKey(unmapped);
+      let entry = newZonesByBucket.get(bucket);
+      if (!entry) {
+        const newName = sanitizeNewZoneName(bucket, usedZoneNames);
+        entry = { name: newName, files: [], depends: [] };
+        newZonesByBucket.set(bucket, entry);
+      }
+      entry.files.push(unmapped);
+      filesAdded.push({ file: unmapped, zone: entry.name });
+    }
+  }
+
+  // Pass 2: Re-evaluate cross-zone imports using the updated zone layout (including newly mapped files & zones)
+  const postFileZones = [
+    ...compiledMap.zones.map((z) => ({
+      ...z,
+      globs: [...z.globs, ...(plannedFilesByZone.get(z.name) ?? [])],
+    })),
+    ...[...newZonesByBucket.values()].map((nz) => ({
+      name: nz.name,
+      globs: [...nz.files],
+      tier: 'internal' as const,
+      depends: [] as string[],
+      restricted: false,
+    })),
+  ];
+  const postFileMap: CompiledMap = {
+    ...compiledMap,
+    zones: postFileZones,
+  };
+  const postFileReport =
+    filesAdded.length > 0 ? computeMapSyncReport(postFileMap, absRoot) : initialReport;
+
+  const zoneByName = new Map(postFileZones.map((z) => [z.name, z]));
+  const newZoneByName = new Map([...newZonesByBucket.values()].map((nz) => [nz.name, nz]));
+  const workingZones = postFileZones.map((z) => ({ name: z.name, depends: [...z.depends] }));
+  const plannedDepsByExistingZone = new Map<string, string[]>();
+  const seenEdges = new Set<string>();
+
+  for (const u of postFileReport.undeclaredEdges) {
+    const key = `${u.fromZone}->${u.toZone}`;
+    if (seenEdges.has(key)) continue;
+    seenEdges.add(key);
+    const fromZ = zoneByName.get(u.fromZone);
+    const toZ = zoneByName.get(u.toZone);
+    if (!fromZ || !toZ) continue;
+    if (fromZ.restricted || toZ.restricted) {
+      skippedRestricted.push({
+        kind: 'add_depend',
+        detail: `Refusing to auto-add depends edge ${u.fromZone} -> ${u.toZone} involving restricted zone`,
+      });
+      continue;
+    }
+    if (wouldIntroduceZoneCycle(workingZones, u.fromZone, u.toZone)) {
+      skippedCycles.push({ fromZone: u.fromZone, toZone: u.toZone });
+      continue;
+    }
+    const w = workingZones.find((z) => z.name === u.fromZone);
+    if (w && !w.depends.includes(u.toZone)) w.depends.push(u.toZone);
+    const createdZone = newZoneByName.get(u.fromZone);
+    if (createdZone) {
+      if (!createdZone.depends.includes(u.toZone)) createdZone.depends.push(u.toZone);
+    } else {
+      const list = plannedDepsByExistingZone.get(u.fromZone) ?? [];
+      if (!list.includes(u.toZone)) list.push(u.toZone);
+      plannedDepsByExistingZone.set(u.fromZone, list);
+    }
+    dependsAdded.push({ fromZone: u.fromZone, toZone: u.toZone });
+  }
+
+  let source = fs.readFileSync(absMap, 'utf8');
+  let changed = false;
+
+  // Apply Pass 1 edits to existing zones (handles `[...]` with inline/trailing `#` comments, empty `[]`, and single-string `"..."` zones)
+  for (const [zoneName, newFiles] of plannedFilesByZone.entries()) {
+    if (newFiles.length === 0) continue;
+    const body = findMapBodySpans(source, compiledMap.name);
+    const span = body?.zones.get(zoneName);
+    if (!span) continue;
+    const serialized = newFiles.map((f) => JSON.stringify(f));
+    if (span.isBracketedGlobs) {
+      if (span.lastGlobStringEnd < 0) {
+        source = `${source.slice(0, span.globStart)}[${serialized.join(', ')}]${source.slice(span.globEnd)}`;
+      } else {
+        const inner = source.slice(span.globStart + 1, span.globEnd - 1);
+        const isMultiline = inner.includes('\n');
+        const hasTrailingComma = span.trailingCommaEnd >= 0;
+        const anchorPos = hasTrailingComma ? span.trailingCommaEnd : span.lastGlobStringEnd;
+        if (isMultiline) {
+          const indentMatch = inner.match(/\n([ \t]+)"/);
+          const itemIndent = indentMatch?.[1] ?? '    ';
+          const additions = serialized.map((s) => `${itemIndent}${s}`).join(',\n');
+          const afterAnchor = source.slice(anchorPos, span.globEnd - 1);
+          const nlIdx = afterAnchor.indexOf('\n');
+          if (nlIdx >= 0) {
+            const lineRest = afterAnchor.slice(0, nlIdx);
+            const restAfterLine = afterAnchor.slice(nlIdx);
+            const comma = hasTrailingComma ? '' : ',';
+            source = `${source.slice(0, anchorPos)}${comma}${lineRest}\n${additions}${restAfterLine}${source.slice(span.globEnd - 1)}`;
+          } else {
+            const comma = hasTrailingComma ? '' : ',';
+            source = `${source.slice(0, anchorPos)}${comma}\n${additions}\n${source.slice(anchorPos)}`;
+          }
+        } else {
+          const comma = hasTrailingComma ? '' : ',';
+          source = `${source.slice(0, anchorPos)}${comma} ${serialized.join(', ')}${source.slice(anchorPos)}`;
+        }
+      }
+    } else {
+      const origLiteral = source.slice(span.globStart, span.globEnd);
+      source = `${source.slice(0, span.globStart)}[${origLiteral}, ${serialized.join(', ')}]${source.slice(span.globEnd)}`;
+    }
+    changed = true;
+  }
+
+  // Apply Pass 2 depends edits to existing zones (handles single-ident, multiline, and `#` comments)
+  for (const [zoneName, newDeps] of plannedDepsByExistingZone.entries()) {
+    if (newDeps.length === 0) continue;
+    const body = findMapBodySpans(source, compiledMap.name);
+    const span = body?.zones.get(zoneName);
+    if (!span) continue;
+    const missing = newDeps.filter((d) => !span.existingDepends.has(d));
+    if (missing.length === 0) continue;
+    if (span.lastDepends) {
+      const merged = [...span.lastDepends.items, ...missing];
+      const replacement = `[${merged.join(', ')}]`;
+      source = `${source.slice(0, span.lastDepends.start)}${replacement}${source.slice(span.lastDepends.end)}`;
+    } else {
+      source = `${source.slice(0, span.insertDependsPos)} depends [${missing.join(', ')}]${source.slice(span.insertDependsPos)}`;
+    }
+    changed = true;
+  }
+
+  // Insert newly created non-restricted zones right before the closing `}` of the map block
+  if (newZonesByBucket.size > 0) {
+    const body = findMapBodySpans(source, compiledMap.name);
+    if (body) {
+      const blocks: string[] = [];
+      for (const nz of newZonesByBucket.values()) {
+        const filesBody = nz.files.map((f) => `    ${JSON.stringify(f)}`).join(',\n');
+        const depClause = nz.depends.length > 0 ? ` depends [${nz.depends.join(', ')}]` : '';
+        blocks.push(`  zone ${nz.name} [\n${filesBody}\n  ] tier internal${depClause}\n`);
+      }
+      const before = source.slice(0, body.closeBrace);
+      const sep = before.endsWith('\n') ? '\n' : '\n\n';
+      source = `${before}${sep}${blocks.join('\n')}${source.slice(body.closeBrace)}`;
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    // Structural & optional full-parser validation BEFORE mutating the map file on disk
+    const verifiedBody = findMapBodySpans(source, compiledMap.name);
+    if (!verifiedBody) {
+      throw new FbwError('E_SYNTAX', `map-sync --apply aborted: patched map "${compiledMap.name}" failed structural validation`);
+    }
+    if (options?.validateSource) {
+      options.validateSource(source);
+    }
+    fs.writeFileSync(absMap, source, 'utf8');
+  }
+
+  return {
+    ok: skippedRestricted.length === 0 && skippedCycles.length === 0,
+    mapPath: absMap,
+    mapName: compiledMap.name,
+    changed,
+    filesAdded,
+    dependsAdded,
+    skippedRestricted,
+    skippedCycles,
+    mapHash: compiledMap.mapHash,
+    remainingUndeclared: Math.max(0, postFileReport.undeclaredEdges.length - dependsAdded.length),
+    remainingUnmapped: Math.max(0, initialReport.unmappedCodeFiles.length - filesAdded.length),
   };
 }

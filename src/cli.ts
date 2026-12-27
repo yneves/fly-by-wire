@@ -1,33 +1,8 @@
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { compileAirspaceFile } from './airspace.ts';
-import { exportAirspaceSmtLib2, exportAirspaceTlaPlus, proveAirspace, verifyAirspaceIrHash } from './airspace-prover.ts';
-import { runAirspaceMission } from './airspace-runtime.ts';
-import { unifyEnvelopes } from './checker.ts';
 import { FbwError, formatDiagnostics } from './errors.ts';
-import { exportSmtLib2, exportTlaPlus } from './exporters.ts';
-import {
-  checkExcludedRepoPath,
-  getGitHooksStatus,
-  installGitHooks,
-  runPreCommitGuard,
-  runPrePushGuard,
-  uninstallGitHooks,
-  validateSafeFbwDir,
-  verifyCommitRange,
-} from './git-native.ts';
 import { globsMayOverlap, isEmptyOrDotPath, isUnsafeRepoPath, normalizePosix } from './globs.ts';
-import { AGENT_PRESETS, initRepository, isAgentPreset } from './init.ts';
-import { compileFlightFile, validateCompiledIr, verifyIrHash } from './ir.ts';
-import { loadProgramFile } from './loader.ts';
-import { checkMap, computeMapSyncReport, groundMapToRepo } from './map.ts';
-import { proveFlight } from './prover.ts';
-import { readFlightLog } from './recorder.ts';
-import { runFlight } from './runtime.ts';
-import { instantiateMaps, sanitizeQualifiedName } from './templates.ts';
-import { ControlTower, GitRemoteCasTowerStore, isBlanketTopLevelZone, startTowerServer } from './tower.ts';
-import { renderTrace } from './trace.ts';
 import { FBW_MINOR_VERSION, FBW_VERSION } from './types.ts';
 import type {
   AdapterName,
@@ -43,6 +18,11 @@ import type {
   SourceLoc,
   TowerNotamKind,
 } from './types.ts';
+
+const VALID_AGENT_PRESETS: readonly AgentPresetName[] = ['agy', 'claude', 'grok', 'codex', 'shell'];
+function isValidAgentPreset(value: string): value is AgentPresetName {
+  return (VALID_AGENT_PRESETS as readonly string[]).includes(value);
+}
 
 interface CliOptions {
   envelope: string | null;
@@ -75,6 +55,19 @@ interface CliOptions {
   push: boolean;
   noRebase: boolean;
   allowLarge: boolean;
+  owner: string | null;
+  to: string | null;
+  toOwner: string | null;
+  pid: number | undefined;
+  bindPid: boolean;
+  verifyCmd: string | null;
+  auditHash: string | null;
+  receipt: boolean;
+  base: string;
+  keepWorktree: boolean;
+  pruneExpired: boolean;
+  all: boolean;
+  maxDepth: number;
   root: string | null;
   host: string;
   port: number;
@@ -154,6 +147,19 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     push: false,
     noRebase: false,
     allowLarge: false,
+    owner: null,
+    to: null,
+    toOwner: null,
+    pid: undefined,
+    bindPid: false,
+    verifyCmd: null,
+    auditHash: null,
+    receipt: false,
+    base: 'HEAD',
+    keepWorktree: false,
+    pruneExpired: false,
+    all: false,
+    maxDepth: 2,
     root: null,
     host: '127.0.0.1',
     port: 4720,
@@ -257,6 +263,44 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       opts.noRebase = true;
     } else if (a === '--allow-large') {
       opts.allowLarge = true;
+    } else if (a === '--owner') {
+      opts.owner = requireValue(a, i);
+      i += 1;
+    } else if (a === '--to') {
+      opts.to = requireValue(a, i);
+      i += 1;
+    } else if (a === '--to-owner') {
+      opts.toOwner = requireValue(a, i);
+      i += 1;
+    } else if (a === '--pid') {
+      const n = Number(requireValue(a, i));
+      if (!Number.isInteger(n) || n <= 0) throw new FbwError('E_CLI', `--pid must be a positive integer`);
+      opts.pid = n;
+      i += 1;
+    } else if (a === '--bind-pid') {
+      opts.bindPid = true;
+    } else if (a === '--verify-cmd') {
+      opts.verifyCmd = requireValue(a, i);
+      i += 1;
+    } else if (a === '--audit-hash') {
+      opts.auditHash = requireValue(a, i);
+      i += 1;
+    } else if (a === '--receipt') {
+      opts.receipt = true;
+    } else if (a === '--base') {
+      opts.base = requireValue(a, i);
+      i += 1;
+    } else if (a === '--keep-worktree') {
+      opts.keepWorktree = true;
+    } else if (a === '--prune-expired') {
+      opts.pruneExpired = true;
+    } else if (a === '--all') {
+      opts.all = true;
+    } else if (a === '--max-depth') {
+      const n = Number(requireValue(a, i));
+      if (!Number.isInteger(n) || n < 0) throw new FbwError('E_CLI', `--max-depth must be a non-negative integer`);
+      opts.maxDepth = n;
+      i += 1;
     } else if (a === '--wait') {
       opts.wait = true;
     } else if (a === '--no-wait') {
@@ -308,15 +352,15 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       i += 1;
     } else if (a === '--agent') {
       const ag = requireValue(a, i);
-      if (!isAgentPreset(ag)) {
-        throw new FbwError('E_CLI', `Unknown --agent "${ag}" (expected ${AGENT_PRESETS.join('|')})`);
+      if (!isValidAgentPreset(ag)) {
+        throw new FbwError('E_CLI', `Unknown --agent "${ag}" (expected ${VALID_AGENT_PRESETS.join('|')})`);
       }
       opts.agent = ag;
       i += 1;
     } else if (a === '--cold') {
       const ag = requireValue(a, i);
-      if (!isAgentPreset(ag)) {
-        throw new FbwError('E_CLI', `Unknown --cold "${ag}" (expected ${AGENT_PRESETS.join('|')})`);
+      if (!isValidAgentPreset(ag)) {
+        throw new FbwError('E_CLI', `Unknown --cold "${ag}" (expected ${VALID_AGENT_PRESETS.join('|')})`);
       }
       opts.coldAgent = ag;
       i += 1;
@@ -355,12 +399,17 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   return { cmd, positional, passthrough, opts };
 }
 
-function loadAuthoritativeMap(
+async function loadAuthoritativeMap(
   mapPath: string,
   expectedName: string | null = null,
   loc: SourceLoc | null = null,
   repoRoot: string = process.cwd()
-): CompiledMap {
+): Promise<CompiledMap> {
+  const [{ loadProgramFile }, { instantiateMaps, sanitizeQualifiedName }, { checkMap }] = await Promise.all([
+    import('./loader.ts'),
+    import('./templates.ts'),
+    import('./map.ts'),
+  ]);
   const absMap = path.resolve(mapPath);
   const parsedMap = loadProgramFile(absMap, { repoRoot: path.resolve(repoRoot) });
   const maps = instantiateMaps(parsedMap);
@@ -388,10 +437,12 @@ function loadAuthoritativeMap(
   return checked.compiledMap;
 }
 
-function loadFlightOrIr(
+async function loadFlightOrIr(
   targetPath: string,
   opts: CliOptions
-): { readonly ir: FlightIr; readonly compiledMap: CompiledMap | null } {
+): Promise<{ readonly ir: FlightIr; readonly compiledMap: CompiledMap | null }> {
+  const [{ compileFlightFile, validateCompiledIr, verifyIrHash }, { loadProgramFile }, { sanitizeQualifiedName }, { unifyEnvelopes }] =
+    await Promise.all([import('./ir.ts'), import('./loader.ts'), import('./templates.ts'), import('./checker.ts')]);
   const abs = path.resolve(targetPath);
   const raw = fs.readFileSync(abs, 'utf8');
   if (abs.endsWith('.json') || raw.trimStart().startsWith('{')) {
@@ -560,7 +611,7 @@ function loadFlightOrIr(
 
     let authoritativeMap: CompiledMap | null = ir.map ?? null;
     if (opts.map) {
-      authoritativeMap = loadAuthoritativeMap(opts.map, ir.destination?.mapName ?? ir.map?.name ?? null, loc, opts.repo);
+      authoritativeMap = await loadAuthoritativeMap(opts.map, ir.destination?.mapName ?? ir.map?.name ?? null, loc, opts.repo);
     }
 
     // Re-verify ALL static preflight invariants & authoritative map constraints on compiled IR!
@@ -644,21 +695,24 @@ function formatAirspaceProofReport(proof: AirspaceProof): string {
   return lines.join('\n');
 }
 
-function loadAirspaceOrIr(targetPath: string): AirspaceIr {
+async function loadAirspaceOrIr(targetPath: string): Promise<AirspaceIr> {
   const abs = path.resolve(targetPath);
   if (abs.endsWith('.json')) {
+    const { verifyAirspaceIrHash } = await import('./airspace-prover.ts');
     const raw: unknown = JSON.parse(fs.readFileSync(abs, 'utf8'));
     return verifyAirspaceIrHash(raw);
   }
+  const { compileAirspaceFile } = await import('./airspace.ts');
   return compileAirspaceFile(abs);
 }
 
-function loadOptionalRepoPolicy(
+async function loadOptionalRepoPolicy(
   repoRoot: string,
   envelopeArg: string | null,
   mapArg: string | null,
   fbwDir = 'fbw'
-): { readonly locks: string[]; readonly measureLoc: number | null; readonly compiledMap: CompiledMap | null } {
+): Promise<{ readonly locks: string[]; readonly measureLoc: number | null; readonly compiledMap: CompiledMap | null }> {
+  const { validateSafeFbwDir } = await import('./git-native.ts');
   const absRoot = path.resolve(repoRoot);
   const safeDir = validateSafeFbwDir(fbwDir);
   const envFile = envelopeArg
@@ -678,6 +732,7 @@ function loadOptionalRepoPolicy(
   let locks: string[] = [];
   let measureLoc: number | null = null;
   if (fs.existsSync(envFile)) {
+    const { loadProgramFile } = await import('./loader.ts');
     const parsedEnv = loadProgramFile(envFile, { repoRoot: absRoot });
     const env0 = parsedEnv.envelopes[0];
     if (env0) {
@@ -688,7 +743,7 @@ function loadOptionalRepoPolicy(
 
   let compiledMap: CompiledMap | null = null;
   if (fs.existsSync(mapFile)) {
-    compiledMap = loadAuthoritativeMap(mapFile, null, null, absRoot);
+    compiledMap = await loadAuthoritativeMap(mapFile, null, null, absRoot);
   }
   return { locks, measureLoc, compiledMap };
 }
@@ -707,15 +762,16 @@ Setup & Git Hooks:
 
 Airspace Grounding & Formal Prover:
   ${progName} map-check <map.fbw> [--repo <dir>] [--strict] [--json]
-  ${progName} map-sync  <map.fbw> [--repo <dir>] [--json]
+  ${progName} map-sync  <map.fbw> [--repo <dir>] [--apply] [--json]
   ${progName} prove     <flight.fbw|ir.json> [--map <map.fbw>] [--envelope <env.fbw>] [--repo <dir>] [--strict-map] [--out <proof.json>] [--tla <dir>] [--smt <file.smt2>] [--json]
   ${progName} check     <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--json]
   ${progName} compile   <flight.fbw> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--strict-map] [--require-proof] [--out <ir.json>]
 
-Execution, Control Tower & Multi-Repo Federation:
+Execution, Worktree Lanes, Control Tower & Multi-Repo Federation:
   ${progName} run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--tower] [--tower-remote origin] [--max-go-arounds <n>] [--lease-ttl <ms>] [--no-git-notes] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
   ${progName} trace     <flight-log.ndjson>
-  ${progName} tower     status|clear|renew|run|land|log|notam|release|serve [arg] [--repo <dir>] [--remote <origin>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--upstream u1,u2] [--replace id1,id2] [--lease-ttl <ms>] [--max-hold <ms>] [--wait] [--no-wait] [--wait-timeout <ms>] [--poll-ms <ms>] [--message <msg>] [--push] [--no-rebase] [--allow-large] [--limit <n>] [--flight <id>] [--strict] [--force] [--kind ADVISORY] [--json] [-- <cmd...>]
+  ${progName} lane      open|list|land|clean [id] [--zones z1,z2] [--base HEAD] [--message <msg>] [--verify-cmd <cmd>] [--audit-hash <h>] [--receipt] [--push] [--no-rebase] [--allow-large] [--keep-worktree] [--owner <tok>] [--pid <n>] [--bind-pid] [--lease-ttl <ms>] [--force] [--repo <dir>] [--json]
+  ${progName} tower     status|clear|renew|handoff|check|run|land|log|fleet|notam|release|serve [arg] [--repo <dir>] [--remote <origin>] [--root <dir>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--upstream u1,u2] [--replace id1,id2] [--owner <tok>] [--to <id>] [--to-owner <tok>] [--pid <n>] [--bind-pid] [--lease-ttl <ms>] [--max-hold <ms>] [--wait] [--no-wait] [--wait-timeout <ms>] [--poll-ms <ms>] [--message <msg>] [--verify-cmd <cmd>] [--audit-hash <h>] [--receipt] [--push] [--no-rebase] [--allow-large] [--limit <n>] [--flight <id>] [--prune-expired] [--all] [--max-depth <n>] [--strict] [--force] [--kind ADVISORY] [--json] [-- <cmd...>]
   ${progName} airspace  check|prove|compile|run <airspace.fbw|ir.json> [--root <dir>] [--out <file>] [--tla <dir>] [--smt <file.smt2>] [--adapter shell|dry-run] [--apply] [--no-soak] [--strict-map] [--require-proof] [--log <dir>] [--json]`);
 }
 
@@ -750,7 +806,13 @@ export async function main(
     }
 
     if (cmd !== 'help' && cmd !== '--help' && cmd !== '-h') {
-      const reposToCheck: string[] = [cmd === 'init' ? (positional[0] ?? opts.repo) : opts.repo];
+      const { checkExcludedRepoPath } = await import('./tower.ts');
+      const reposToCheck: string[] = [];
+      if (cmd === 'tower' && positional[0] === 'fleet' && opts.root) {
+        reposToCheck.push(opts.root);
+      } else {
+        reposToCheck.push(cmd === 'init' ? (positional[0] ?? opts.repo) : opts.repo);
+      }
       if (cmd === 'airspace' && opts.root) {
         reposToCheck.push(opts.root);
       }
@@ -766,6 +828,7 @@ export async function main(
     }
 
     if (cmd === 'init') {
+      const { initRepository } = await import('./init.ts');
       const targetRepo = positional[0] ?? opts.repo;
       const res = initRepository({
         repoRoot: targetRepo,
@@ -793,8 +856,9 @@ export async function main(
     }
 
     if (cmd === 'verify') {
+      const { verifyCommitRange } = await import('./git-native.ts');
       const range = positional[0] ?? 'HEAD';
-      const policy = loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDir);
+      const policy = await loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDir);
       const res = verifyCommitRange(opts.repo, range, {
         locks: policy.locks,
         measureLoc: policy.measureLoc,
@@ -821,9 +885,12 @@ export async function main(
     }
 
     if (cmd === 'hooks') {
+      const { getGitHooksStatus, installGitHooks, runPreCommitGuard, runPrePushGuard, uninstallGitHooks } = await import(
+        './git-native.ts'
+      );
       const sub = positional[0] ?? 'status';
       if (sub === 'install') {
-        const policy = loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDir);
+        const policy = await loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDir);
         const res = installGitHooks(
           {
             repoRoot: opts.repo,
@@ -860,7 +927,7 @@ export async function main(
         return 0;
       }
       if (sub === 'pre-commit') {
-        const policy = loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDir);
+        const policy = await loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDir);
         const res = runPreCommitGuard(opts.repo, { ...policy, strictMap: opts.strictMap, strictLoc: opts.strictLoc });
         if (opts.json) console.log(JSON.stringify(res, null, 2));
         else {
@@ -872,7 +939,7 @@ export async function main(
         return res.ok ? 0 : 1;
       }
       if (sub === 'pre-push') {
-        const policy = loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDir);
+        const policy = await loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDir);
         let stdinText: string | undefined;
         if (!process.stdin.isTTY) {
           try {
@@ -903,13 +970,433 @@ export async function main(
       printHelp(progName);
       return 0;
     }
-    if (!firstTarget && cmd !== 'tower') {
+    if (!firstTarget && cmd !== 'tower' && cmd !== 'lane') {
       printHelp(progName);
       return 1;
     }
 
+    const effectiveOwner = opts.owner ?? (process.env['FBW_SESSION_ID']?.trim() || null);
+    const effectivePid = opts.pid ?? (opts.bindPid ? process.pid : undefined);
+
+    if (cmd === 'lane') {
+      const {
+        ControlTower,
+        GitRemoteCasTowerStore,
+        isBlanketTopLevelZone,
+        resolveCanonicalRepoRoot,
+        validateLaneId,
+        WorktreeLaneRegistry,
+      } = await import('./tower.ts');
+      const sub = firstTarget ?? 'list';
+      const canonicalRepo = resolveCanonicalRepoRoot(opts.repo);
+      const tower = opts.remote
+        ? new ControlTower(canonicalRepo, new GitRemoteCasTowerStore(canonicalRepo, { remote: opts.remote }))
+        : new ControlTower(canonicalRepo);
+      const registry = new WorktreeLaneRegistry(canonicalRepo);
+
+      const runGitIn = (
+        cwd: string,
+        args: string[],
+        inheritIo: boolean,
+        extraEnv?: Record<string, string>
+      ): { readonly ok: boolean; readonly stdout: string; readonly stderr: string } => {
+        try {
+          const out = execFileSync('git', args, {
+            cwd,
+            env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
+            encoding: 'utf8',
+            stdio: inheritIo ? ['ignore', 'inherit', 'inherit'] : ['ignore', 'pipe', 'pipe'],
+          });
+          return { ok: true, stdout: out ?? '', stderr: '' };
+        } catch (err) {
+          const e = err as { stdout?: Buffer | string; stderr?: Buffer | string; message?: string };
+          return { ok: false, stdout: String(e.stdout ?? ''), stderr: String(e.stderr ?? e.message ?? '') };
+        }
+      };
+
+      if (sub === 'list') {
+        const lanes = registry.list();
+        const status = tower.getStatus();
+        const activeByFlight = new Map(status.clearances.map((c) => [c.flightId, c]));
+        const enriched = lanes.map((l) => {
+          const clr = activeByFlight.get(l.id) ?? null;
+          return {
+            ...l,
+            existsOnDisk: fs.existsSync(l.worktreePath),
+            clearanceActive: clr !== null,
+            clearanceExpiresAt: clr?.expiresAt ?? null,
+          };
+        });
+        if (opts.json) {
+          console.log(JSON.stringify({ repoRoot: canonicalRepo, lanes: enriched }, null, 2));
+        } else if (enriched.length === 0) {
+          console.log(`LANES  repo=${canonicalRepo}  count=0`);
+        } else {
+          console.log(`LANES  repo=${canonicalRepo}  count=${enriched.length}`);
+          for (const l of enriched) {
+            console.log(
+              `  [${l.clearanceActive ? 'ACTIVE' : 'EXPIRED'}] ${l.id}  branch=${l.branch}  zones=[${l.zones.join(', ')}]${l.owner ? `  owner=${l.owner}` : ''}  worktree=${l.worktreePath}`
+            );
+          }
+        }
+        return 0;
+      }
+
+      if (sub === 'open') {
+        const laneId = validateLaneId(positional[1] ?? '');
+        if (opts.zones.length === 0) {
+          throw new FbwError('E_CLI', `${progName} lane open requires --zones <f1,f2>`);
+        }
+        if (registry.get(laneId)) {
+          throw new FbwError('E_TOWER_CONFLICT', `Lane "${laneId}" already exists (run "${progName} lane clean ${laneId}" first)`);
+        }
+        if (!opts.json) {
+          const blanket = opts.zones.filter((z) => isBlanketTopLevelZone(z));
+          if (blanket.length > 0) {
+            console.error(
+              `[ADVISORY] Blanket top-level zone(s) [${blanket.join(', ')}] serialize the entire directory; prefer exact file paths or leaf directories.`
+            );
+          }
+        }
+        const baseBranchRes = runGitIn(canonicalRepo, ['rev-parse', '--abbrev-ref', 'HEAD'], false);
+        const baseBranch = baseBranchRes.ok ? baseBranchRes.stdout.trim() : 'main';
+        const baseShaRes = runGitIn(canonicalRepo, ['rev-parse', '--verify', `${opts.base}^{commit}`], false);
+        if (!baseShaRes.ok) {
+          throw new FbwError('E_CLI', `Cannot resolve base commit "${opts.base}": ${baseShaRes.stderr.trim()}`);
+        }
+        const baseSha = baseShaRes.stdout.trim();
+        const req = {
+          flightId: laneId,
+          flightName: laneId,
+          irHash: '0'.repeat(64),
+          mapHash: null,
+          zones: opts.zones,
+          upstreamZones: opts.upstream,
+          baseSha,
+          ...(opts.leaseTtlMs !== undefined ? { ttlMs: opts.leaseTtlMs } : {}),
+          ...(effectiveOwner ? { owner: effectiveOwner } : {}),
+          ...(effectivePid !== undefined ? { ownerPid: effectivePid } : {}),
+        };
+        const decision = !opts.noWait
+          ? await tower.waitForClearance(req, { timeoutMs: opts.waitTimeoutMs, pollMs: opts.pollMs })
+          : tower.requestClearance(req);
+        if (decision.decision !== 'CLEARED' || !decision.clearance) {
+          if (opts.json) console.log(JSON.stringify({ ok: false, decision }, null, 2));
+          else console.error(`[${decision.decision}] lane=${laneId}  ${decision.reason}`);
+          return 1;
+        }
+        const wtPath = path.join(registry.lanesBaseDir, laneId);
+        const branch = `fbw-lane/${laneId}`;
+        fs.mkdirSync(registry.lanesBaseDir, { recursive: true });
+        const wtRes = runGitIn(canonicalRepo, ['worktree', 'add', '-b', branch, wtPath, baseSha], false);
+        if (!wtRes.ok) {
+          tower.releaseClearance(laneId, 'RELEASED', null, [], { owner: effectiveOwner, force: true });
+          throw new FbwError('E_CLI', `Failed to create lane worktree at ${wtPath}: ${wtRes.stderr.trim()}`);
+        }
+        const record = {
+          id: laneId,
+          branch,
+          worktreePath: wtPath,
+          baseBranch,
+          baseSha,
+          zones: decision.clearance.zones,
+          owner: effectiveOwner,
+          clearanceId: decision.clearance.id,
+          createdAt: new Date().toISOString(),
+        };
+        registry.upsert(record);
+        if (opts.json) {
+          console.log(JSON.stringify({ ok: true, lane: record, clearance: decision.clearance }, null, 2));
+        } else {
+          console.log(
+            `[LANE OPEN] id=${laneId}  branch=${branch}  clearance=${decision.clearance.id}  zones=[${record.zones.join(', ')}]  worktree=${wtPath}`
+          );
+        }
+        return 0;
+      }
+
+      if (sub === 'clean') {
+        const laneId = validateLaneId(positional[1] ?? '');
+        const lane = registry.get(laneId);
+        if (lane && lane.owner && !opts.force && effectiveOwner !== lane.owner) {
+          throw new FbwError(
+            'E_TOWER_CONFLICT',
+            `Ownership mismatch: lane "${laneId}" is owned by "${lane.owner}" (pass matching --owner or --force)`
+          );
+        }
+        const wtPath = lane?.worktreePath ?? path.join(registry.lanesBaseDir, laneId);
+        const branch = lane?.branch ?? `fbw-lane/${laneId}`;
+        if (fs.existsSync(wtPath)) {
+          runGitIn(canonicalRepo, ['worktree', 'remove', '--force', wtPath], false);
+          if (fs.existsSync(wtPath)) fs.rmSync(wtPath, { recursive: true, force: true });
+        }
+        runGitIn(canonicalRepo, ['worktree', 'prune'], false);
+        runGitIn(canonicalRepo, ['branch', '-D', branch], false);
+        registry.remove(laneId);
+        tower.releaseClearance(laneId, 'RELEASED', null, [], { owner: effectiveOwner, force: opts.force });
+        if (opts.json) {
+          console.log(JSON.stringify({ ok: true, id: laneId, cleaned: true }, null, 2));
+        } else {
+          console.log(`[LANE CLEANED] id=${laneId}  branch=${branch}`);
+        }
+        return 0;
+      }
+
+      if (sub === 'land') {
+        const laneId = validateLaneId(positional[1] ?? '');
+        const commitMsg = opts.message ?? opts.map;
+        if (!commitMsg || commitMsg.trim().length === 0) {
+          throw new FbwError('E_CLI', `${progName} lane land requires --message "<msg>" (or -m "<msg>")`);
+        }
+        const lane = registry.get(laneId);
+        if (!lane) {
+          throw new FbwError('E_CLI', `Unknown lane "${laneId}" (run "${progName} lane list" to inspect active lanes)`);
+        }
+        if (lane.owner && !opts.force && effectiveOwner !== lane.owner) {
+          throw new FbwError(
+            'E_TOWER_CONFLICT',
+            `Ownership mismatch: lane "${laneId}" is owned by "${lane.owner}" (pass matching --owner or --force)`
+          );
+        }
+        if (!fs.existsSync(lane.worktreePath)) {
+          throw new FbwError('E_CLI', `Lane "${laneId}" worktree missing at ${lane.worktreePath}`);
+        }
+        const zones = opts.zones.length > 0 ? opts.zones : lane.zones;
+        const effectiveTtlMs = opts.leaseTtlMs ?? 300_000;
+        const existingLaneClr = tower.getStatus().clearances.find((c) => c.flightId === laneId) ?? null;
+        const preservedPid = existingLaneClr?.ownerPid ?? effectivePid;
+        // Re-affirm clearance without overwriting existing ownerPid with this short-lived CLI process PID
+        const req = {
+          flightId: laneId,
+          flightName: laneId,
+          irHash: '0'.repeat(64),
+          mapHash: null,
+          zones,
+          upstreamZones: opts.upstream,
+          baseSha: lane.baseSha,
+          ttlMs: effectiveTtlMs,
+          ...(effectiveOwner ? { owner: effectiveOwner } : {}),
+          ...(preservedPid !== undefined && preservedPid !== null ? { ownerPid: preservedPid } : {}),
+          ...(opts.force ? { forceReplace: true } : {}),
+        };
+        const decision = !opts.noWait
+          ? await tower.waitForClearance(req, { timeoutMs: opts.waitTimeoutMs, pollMs: opts.pollMs })
+          : tower.requestClearance(req);
+        if (decision.decision !== 'CLEARED' || !decision.clearance) {
+          if (opts.json) console.log(JSON.stringify({ ok: false, decision }, null, 2));
+          else console.error(`[${decision.decision}] lane=${laneId}  ${decision.reason}`);
+          return 1;
+        }
+        const heartbeatMs = Math.max(1_000, Math.min(Math.floor(effectiveTtlMs / 3), 60_000));
+        const heartbeat = setInterval(() => {
+          try {
+            tower.renewClearanceDetailed(laneId, effectiveTtlMs, { force: true });
+          } catch {}
+        }, heartbeatMs);
+        heartbeat.unref();
+
+        let landedSha: string | null = null;
+        try {
+          // 1. Strict map-check inside lane worktree if fbw/repo.map.fbw exists
+          let mapHash: string | null = null;
+          const mapFile = path.join(lane.worktreePath, opts.outDir, 'repo.map.fbw');
+          const hasMapFile = fs.existsSync(mapFile);
+          if (hasMapFile) {
+            const compiledMap = await loadAuthoritativeMap(mapFile, null, null, lane.worktreePath);
+            const { groundMapToRepo } = await import('./map.ts');
+            const ground = groundMapToRepo(compiledMap, lane.worktreePath, { strict: true });
+            if (!ground.ok) {
+              if (opts.json) console.log(JSON.stringify({ ok: false, step: 'map-check', diagnostics: ground.diagnostics }, null, 2));
+              else console.error(formatDiagnostics(ground.diagnostics));
+              return 1;
+            }
+            mapHash = compiledMap.mapHash;
+          }
+
+          // 2. Optional --verify-cmd gate inside lane worktree
+          let verifyExitCode: number | null = null;
+          if (opts.verifyCmd) {
+            try {
+              execFileSync('sh', ['-c', opts.verifyCmd], {
+                cwd: lane.worktreePath,
+                stdio: opts.json ? 'pipe' : 'inherit',
+              });
+              verifyExitCode = 0;
+            } catch (err) {
+              const code = (err as { status?: number } | null)?.status ?? 1;
+              if (opts.json) console.log(JSON.stringify({ ok: false, step: 'verify-cmd', exitCode: code }, null, 2));
+              else console.error(`[git-fly lane land] --verify-cmd exited with code ${code}`);
+              return 1;
+            }
+          }
+
+          // 3. Emit zero-DSL receipt trailers automatically when repo map exists or --receipt/--verify-cmd/--audit-hash is passed
+          const wantReceipt = Boolean(opts.receipt || opts.verifyCmd || opts.auditHash || hasMapFile);
+          let finalMsg = commitMsg;
+          if (wantReceipt) {
+            const { formatReceiptTrailers } = await import('./git-native.ts');
+            const trailers = formatReceiptTrailers({
+              clearanceId: decision.clearance.id,
+              mapHash,
+              auditHash: opts.auditHash,
+            });
+            if (trailers) finalMsg = `${commitMsg.trimEnd()}\n\n${trailers}`;
+          }
+
+          // 4. Commit ONLY lane zones in the lane worktree (if there are uncommitted edits)
+          const extraEnv = opts.allowLarge ? { FBW_ALLOW_LARGE_COMMIT: '1' } : undefined;
+          const intentAdded: string[] = [];
+          const untrackedRes = runGitIn(
+            lane.worktreePath,
+            ['ls-files', '--others', '--exclude-standard', '-z', '--', ...zones],
+            false
+          );
+          if (untrackedRes.ok && untrackedRes.stdout) {
+            for (const fp of untrackedRes.stdout.split('\0')) {
+              if (fp) intentAdded.push(fp);
+            }
+          }
+          if (intentAdded.length > 0) {
+            const addRes = runGitIn(lane.worktreePath, ['add', '-N', '--', ...intentAdded], !opts.json, extraEnv);
+            if (!addRes.ok) {
+              if (opts.json) console.log(JSON.stringify({ ok: false, step: 'git add -N', error: addRes.stderr }, null, 2));
+              else if (addRes.stderr) console.error(addRes.stderr.trim());
+              return 1;
+            }
+          }
+          const wtDirty = runGitIn(lane.worktreePath, ['status', '--porcelain', '--', ...zones], false);
+          if (wtDirty.ok && wtDirty.stdout.trim().length > 0) {
+            const commitRes = runGitIn(lane.worktreePath, ['commit', '--only', '-m', finalMsg, '--', ...zones], !opts.json, extraEnv);
+            if (!commitRes.ok) {
+              if (intentAdded.length > 0) runGitIn(lane.worktreePath, ['reset', '--', ...intentAdded], false);
+              if (opts.json) console.log(JSON.stringify({ ok: false, step: 'git commit', error: commitRes.stderr || commitRes.stdout }, null, 2));
+              else if (commitRes.stderr) console.error(commitRes.stderr.trim());
+              return 1;
+            }
+          }
+          const laneCommitsRes = runGitIn(lane.worktreePath, ['rev-list', '--reverse', `${lane.baseSha}..HEAD`], false);
+          const laneCommits = laneCommitsRes.ok ? laneCommitsRes.stdout.split('\n').map((s) => s.trim()).filter(Boolean) : [];
+          if (laneCommits.length === 0) {
+            if (opts.json) console.log(JSON.stringify({ ok: false, step: 'lane-commits', error: 'No commits or zone edits to land in lane' }, null, 2));
+            else console.error(`[git-fly lane land] No commits or zone edits to land in lane "${laneId}".`);
+            return 1;
+          }
+
+          // 5. Serialize landing onto primary branch under Tower runway lock
+          const landResult = await tower.withRunwayLock(async () => {
+            const cpRes = runGitIn(canonicalRepo, ['cherry-pick', ...laneCommits], !opts.json, extraEnv);
+            if (!cpRes.ok) {
+              runGitIn(canonicalRepo, ['cherry-pick', '--abort'], false);
+              return { ok: false as const, step: 'git cherry-pick', aborted: true, error: cpRes.stderr || cpRes.stdout };
+            }
+            const hasUpstream = runGitIn(canonicalRepo, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], false).ok;
+            if (!opts.noRebase && hasUpstream) {
+              const pullRes = runGitIn(canonicalRepo, ['pull', '--rebase', '--autostash'], !opts.json, extraEnv);
+              if (!pullRes.ok) {
+                runGitIn(canonicalRepo, ['rebase', '--abort'], false);
+                return { ok: false as const, step: 'git pull --rebase', aborted: true, error: pullRes.stderr || pullRes.stdout };
+              }
+            }
+            const headRes = runGitIn(canonicalRepo, ['rev-parse', 'HEAD'], false);
+            const finalSha = headRes.ok ? headRes.stdout.trim() : null;
+            if (finalSha && wantReceipt && !opts.noGitNotes) {
+              const { writeCommitReceiptNote } = await import('./git-native.ts');
+              writeCommitReceiptNote(canonicalRepo, finalSha, {
+                schema: 'fbw-receipt/v1',
+                flight: laneId,
+                clearanceId: decision.clearance!.id,
+                zones,
+                mapHash,
+                verifyCmd: opts.verifyCmd,
+                verifyExitCode,
+                auditHash: opts.auditHash,
+                owner: effectiveOwner,
+                landedAt: new Date().toISOString(),
+              });
+            }
+            if (opts.push) {
+              const pushRes = runGitIn(canonicalRepo, ['push'], !opts.json, extraEnv);
+              if (!pushRes.ok) {
+                return { ok: false as const, step: 'git push', aborted: false, error: pushRes.stderr || pushRes.stdout };
+              }
+            }
+            return { ok: true as const, sha: finalSha };
+          });
+
+          if (!landResult.ok) {
+            if (opts.json) console.log(JSON.stringify(landResult, null, 2));
+            else console.error(`[git-fly lane land] ${landResult.step} failed${landResult.aborted ? ' (cleanly aborted)' : ''}: ${landResult.error.trim()}`);
+            return 1;
+          }
+
+          landedSha = landResult.sha;
+          if (!opts.keepWorktree) {
+            runGitIn(canonicalRepo, ['worktree', 'remove', '--force', lane.worktreePath], false);
+            if (fs.existsSync(lane.worktreePath)) fs.rmSync(lane.worktreePath, { recursive: true, force: true });
+            runGitIn(canonicalRepo, ['worktree', 'prune'], false);
+            runGitIn(canonicalRepo, ['branch', '-D', lane.branch], false);
+            registry.remove(laneId);
+          }
+          if (opts.json) {
+            console.log(
+              JSON.stringify(
+                { ok: true, lane: laneId, sha: landedSha, zones, receipt: wantReceipt && !opts.noGitNotes, pushed: opts.push },
+                null,
+                2
+              )
+            );
+          } else {
+            console.log(
+              `[LANE LANDED] id=${laneId}  sha=${landedSha?.slice(0, 8) ?? 'unknown'}  zones=[${zones.join(', ')}]${opts.push ? '  pushed=true' : ''}`
+            );
+          }
+          return 0;
+        } finally {
+          clearInterval(heartbeat);
+          if (landedSha) {
+            tower.releaseClearance(laneId, 'LANDED', landedSha, zones, {
+              owner: effectiveOwner,
+              force: true,
+            });
+          }
+        }
+      }
+
+      throw new FbwError('E_CLI', `Unknown lane subcommand "${sub}" (expected open, list, land, clean)`);
+    }
+
     if (cmd === 'tower') {
+      const { ControlTower, GitRemoteCasTowerStore, isBlanketTopLevelZone, scanTowerFleet, startTowerServer } = await import(
+        './tower.ts'
+      );
       const sub = firstTarget ?? 'status';
+      if (sub === 'fleet') {
+        const rootDir = opts.root ?? opts.repo;
+        const entries = scanTowerFleet(rootDir, {
+          pruneExpired: opts.pruneExpired,
+          maxDepth: opts.maxDepth,
+        });
+        const shown = opts.all ? entries : entries.filter((e) => e.hasTowerState || e.clearances.length > 0 || e.waiters.length > 0);
+        if (opts.json) {
+          console.log(JSON.stringify({ root: path.resolve(rootDir), totalRepos: entries.length, repos: shown }, null, 2));
+        } else {
+          console.log(`TOWER FLEET  root=${path.resolve(rootDir)}  scanned=${entries.length}  shown=${shown.length}`);
+          for (const e of shown) {
+            const flag = e.freezeCount > 0 ? `  FREEZE=${e.freezeCount}` : '';
+            console.log(
+              `  ${e.repoRoot}  clearances=${e.clearances.length}  waiters=${e.waiters.length}  notams=${e.notams.length}${flag}  seq=${e.seq}`
+            );
+            for (const c of e.clearances) {
+              console.log(`    [CLEARED] ${c.id}  flight=${c.flightId}${c.owner ? `  owner=${c.owner}` : ''}  zones=[${c.zones.join(', ')}]  expires=${c.expiresAt}`);
+            }
+            for (const w of e.waiters) {
+              console.log(`    [WAITING] ${w.id}  flight=${w.flightId}  zones=[${w.zones.join(', ')}]  pid=${w.pid}`);
+            }
+          }
+        }
+        return 0;
+      }
+
       const tower = opts.remote
         ? new ControlTower(opts.repo, new GitRemoteCasTowerStore(opts.repo, { remote: opts.remote }))
         : new ControlTower(opts.repo);
@@ -980,8 +1467,9 @@ export async function main(
             const startMs = c.initialAcquiredAtMs ?? (Date.parse(c.acquiredAt) || now);
             const heldSec = Math.max(0, Math.round((now - startMs) / 1000));
             const renews = c.renewCount ?? 0;
+            const ownerPart = c.owner ? `  owner=${c.owner}` : '';
             const meta = renews > 0 ? `  held=${heldSec}s  renews=${renews}` : `  held=${heldSec}s`;
-            console.log(`  [CLEARED] ${c.id}  flight=${c.flightId}  zones=[${c.zones.join(', ')}]  expires=${c.expiresAt}${meta}`);
+            console.log(`  [CLEARED] ${c.id}  flight=${c.flightId}${ownerPart}  zones=[${c.zones.join(', ')}]  expires=${c.expiresAt}${meta}`);
           }
           for (const w of activeWaiters) {
             const waitSec = Math.max(0, Math.round((now - w.sinceMs) / 1000));
@@ -1015,6 +1503,59 @@ export async function main(
         }
         return 0;
       }
+      if (sub === 'check') {
+        const rawPaths =
+          opts.zones.length > 0
+            ? opts.zones
+            : positional
+                .slice(1)
+                .flatMap((tok) => tok.split(','))
+                .map((s) => s.trim())
+                .filter(Boolean);
+        if (rawPaths.length === 0) {
+          throw new FbwError('E_CLI', `${progName} tower check requires one or more file paths (e.g. ${progName} tower check src/a.ts,src/b.ts)`);
+        }
+        const checkRes = tower.checkPathsCleared(rawPaths, {
+          flightId: opts.flightFilter,
+          owner: opts.owner ?? null,
+        });
+        if (opts.json) {
+          console.log(JSON.stringify(checkRes, null, 2));
+        } else if (checkRes.ok) {
+          console.log(
+            `[CHECK OK] covered=[${checkRes.covered.join(', ')}]  clearances=[${checkRes.matchingClearances.map((c) => c.flightId).join(', ')}]`
+          );
+        } else {
+          console.error(
+            `[CHECK FAIL] uncovered=[${checkRes.uncovered.join(', ')}]  covered=[${checkRes.covered.join(', ')}]`
+          );
+        }
+        return checkRes.ok ? 0 : 1;
+      }
+      if (sub === 'handoff') {
+        const fromId = positional[1]?.trim() ?? '';
+        const toId = (opts.to ?? positional[2] ?? '').trim();
+        if (!fromId || !toId) {
+          throw new FbwError('E_CLI', `${progName} tower handoff requires <from-flight-id> --to <new-flight-id>`);
+        }
+        const res = tower.handoffClearance(fromId, toId, {
+          owner: effectiveOwner,
+          toOwner: opts.toOwner !== null ? opts.toOwner : undefined,
+          toPid: effectivePid,
+          ttlMs: opts.leaseTtlMs,
+          force: opts.force,
+        });
+        if (opts.json) {
+          console.log(JSON.stringify(res, null, 2));
+        } else if (res.ok && res.clearance) {
+          console.log(
+            `[HANDOFF] id=${res.clearance.id}  from=${res.fromFlightId}  to=${res.clearance.flightId}${res.clearance.owner ? `  owner=${res.clearance.owner}` : ''}  expires=${res.clearance.expiresAt}`
+          );
+        } else {
+          console.error(res.reason);
+        }
+        return res.ok ? 0 : 1;
+      }
       if (sub === 'clear' || sub === 'acquire') {
         const flightId = positional[1]?.trim() ?? '';
         if (!flightId) {
@@ -1034,6 +1575,9 @@ export async function main(
           baseSha: 'HEAD',
           ...(opts.leaseTtlMs !== undefined ? { ttlMs: opts.leaseTtlMs } : {}),
           ...(opts.replace.length > 0 ? { replaceFlightIds: opts.replace } : {}),
+          ...(effectiveOwner ? { owner: effectiveOwner } : {}),
+          ...(effectivePid !== undefined ? { ownerPid: effectivePid } : {}),
+          ...(opts.force ? { forceReplace: true } : {}),
         };
         const shouldWait = !opts.noWait;
         const res = shouldWait
@@ -1064,8 +1608,10 @@ export async function main(
         const detailed = tower.renewClearanceDetailed(targetId, opts.leaseTtlMs, {
           maxHoldMs: opts.maxHoldMs,
           force: opts.force,
+          owner: effectiveOwner,
         });
-        if (!detailed.ok && !detailed.blockedByFairness && opts.zones.length > 0) {
+        const isOwnerErr = detailed.reason.startsWith('Ownership mismatch:');
+        if (!detailed.ok && !detailed.blockedByFairness && !isOwnerErr && opts.zones.length > 0) {
           // Seamless re-acquire when an expired lease is renewed with --zones
           warnBlanketZones(opts.zones);
           const req = {
@@ -1078,6 +1624,9 @@ export async function main(
             baseSha: 'HEAD',
             ...(opts.leaseTtlMs !== undefined ? { ttlMs: opts.leaseTtlMs } : {}),
             ...(opts.replace.length > 0 ? { replaceFlightIds: opts.replace } : {}),
+            ...(effectiveOwner ? { owner: effectiveOwner } : {}),
+            ...(effectivePid !== undefined ? { ownerPid: effectivePid } : {}),
+            ...(opts.force ? { forceReplace: true } : {}),
           };
           const reacquired = !opts.noWait
             ? await tower.waitForClearance(req, {
@@ -1146,6 +1695,9 @@ export async function main(
           baseSha: 'HEAD',
           ttlMs: effectiveTtlMs,
           ...(opts.replace.length > 0 ? { replaceFlightIds: opts.replace } : {}),
+          ...(effectiveOwner ? { owner: effectiveOwner } : {}),
+          ownerPid: opts.pid ?? process.pid,
+          ...(opts.force ? { forceReplace: true } : {}),
         };
         const shouldWait = !opts.noWait;
         const res = shouldWait
@@ -1203,7 +1755,7 @@ export async function main(
           });
         } finally {
           clearInterval(heartbeat);
-          tower.releaseClearance(flightId, 'RELEASED', null, []);
+          tower.releaseClearance(flightId, 'RELEASED', null, [], { owner: effectiveOwner, force: true });
         }
         return childExit;
       }
@@ -1231,6 +1783,9 @@ export async function main(
           baseSha: 'HEAD',
           ttlMs: effectiveTtlMs,
           ...(opts.replace.length > 0 ? { replaceFlightIds: opts.replace } : {}),
+          ...(effectiveOwner ? { owner: effectiveOwner } : {}),
+          ownerPid: opts.pid ?? process.pid,
+          ...(opts.force ? { forceReplace: true } : {}),
         };
         const shouldWait = !opts.noWait;
         const res = shouldWait
@@ -1278,6 +1833,43 @@ export async function main(
         let landedSha: string | null = null;
         const intentAdded: string[] = [];
         try {
+          // Optional --verify-cmd gate before staging/committing
+          let verifyExitCode: number | null = null;
+          if (opts.verifyCmd) {
+            try {
+              execFileSync('sh', ['-c', opts.verifyCmd], {
+                cwd: opts.repo,
+                stdio: opts.json ? 'pipe' : 'inherit',
+              });
+              verifyExitCode = 0;
+            } catch (err) {
+              const code = (err as { status?: number } | null)?.status ?? 1;
+              if (opts.json) console.log(JSON.stringify({ ok: false, step: 'verify-cmd', exitCode: code }, null, 2));
+              else console.error(`[git-fly tower land] --verify-cmd exited with code ${code}`);
+              return 1;
+            }
+          }
+
+          // Automatic zero-DSL receipt trailers & note when repo map exists OR --receipt/--verify-cmd/--audit-hash is passed
+          const mapFile = path.join(path.resolve(opts.repo), opts.outDir, 'repo.map.fbw');
+          const hasMapFile = fs.existsSync(mapFile);
+          const wantReceipt = Boolean(opts.receipt || opts.verifyCmd || opts.auditHash || hasMapFile);
+          let mapHash: string | null = null;
+          let finalCommitMsg = commitMsg;
+          if (wantReceipt) {
+            if (hasMapFile) {
+              const compiledMap = await loadAuthoritativeMap(mapFile, null, null, opts.repo);
+              mapHash = compiledMap.mapHash;
+            }
+            const { formatReceiptTrailers } = await import('./git-native.ts');
+            const trailers = formatReceiptTrailers({
+              clearanceId: res.clearance.id,
+              mapHash,
+              auditHash: opts.auditHash,
+            });
+            if (trailers) finalCommitMsg = `${commitMsg.trimEnd()}\n\n${trailers}`;
+          }
+
           // Track only untracked files within `--zones` via intent-to-add (`-N`), then commit with `--only -- <zones>`
           // so unrelated pre-staged index entries from concurrent sessions are NEVER accidentally committed.
           const untrackedRes = runGitStep(['ls-files', '--others', '--exclude-standard', '-z', '--', ...opts.zones], false);
@@ -1294,7 +1886,7 @@ export async function main(
               return 1;
             }
           }
-          const commitRes = runGitStep(['commit', '--only', '-m', commitMsg, '--', ...opts.zones], !opts.json);
+          const commitRes = runGitStep(['commit', '--only', '-m', finalCommitMsg, '--', ...opts.zones], !opts.json);
           if (!commitRes.ok) {
             if (intentAdded.length > 0) {
               runGitStep(['reset', '--', ...intentAdded], false);
@@ -1318,6 +1910,23 @@ export async function main(
               return 1;
             }
           }
+          const shaRes = runGitStep(['rev-parse', 'HEAD'], false);
+          landedSha = shaRes.ok ? shaRes.stdout.trim() : null;
+          if (landedSha && wantReceipt && !opts.noGitNotes) {
+            const { writeCommitReceiptNote } = await import('./git-native.ts');
+            writeCommitReceiptNote(opts.repo, landedSha, {
+              schema: 'fbw-receipt/v1',
+              flight: flightId,
+              clearanceId: res.clearance.id,
+              zones: opts.zones,
+              mapHash,
+              verifyCmd: opts.verifyCmd,
+              verifyExitCode,
+              auditHash: opts.auditHash,
+              owner: effectiveOwner,
+              landedAt: new Date().toISOString(),
+            });
+          }
           if (opts.push) {
             const pushRes = runGitStep(['push'], !opts.json);
             if (!pushRes.ok) {
@@ -1326,17 +1935,24 @@ export async function main(
               return 1;
             }
           }
-          const shaRes = runGitStep(['rev-parse', 'HEAD'], false);
-          landedSha = shaRes.ok ? shaRes.stdout.trim() : null;
           if (opts.json) {
-            console.log(JSON.stringify({ ok: true, flightId, sha: landedSha, zones: opts.zones, pushed: opts.push }, null, 2));
+            console.log(
+              JSON.stringify(
+                { ok: true, flightId, sha: landedSha, zones: opts.zones, receipt: wantReceipt && !opts.noGitNotes, pushed: opts.push },
+                null,
+                2
+              )
+            );
           } else {
             console.log(`[LANDED] flight=${flightId}  sha=${landedSha?.slice(0, 8) ?? 'unknown'}  zones=[${opts.zones.join(', ')}]${opts.push ? '  pushed=true' : ''}`);
           }
           return 0;
         } finally {
           clearInterval(heartbeat);
-          tower.releaseClearance(flightId, landedSha ? 'LANDED' : 'RELEASED', landedSha, opts.zones);
+          tower.releaseClearance(flightId, landedSha ? 'LANDED' : 'RELEASED', landedSha, opts.zones, {
+            owner: effectiveOwner,
+            force: true,
+          });
         }
       }
       if (sub === 'notam') {
@@ -1356,7 +1972,10 @@ export async function main(
       if (sub === 'release') {
         const targetId = positional[1];
         if (!targetId) throw new FbwError('E_CLI', `${progName} tower release requires a flightId or clearanceId`);
-        const released = tower.releaseClearance(targetId, 'RELEASED', null, []);
+        const released = tower.releaseClearance(targetId, 'RELEASED', null, [], {
+          owner: effectiveOwner,
+          force: opts.force,
+        });
         if (released) {
           if (opts.json) console.log(JSON.stringify({ ok: true, alreadyReleased: false, released }, null, 2));
           else console.log(`RELEASED  id=${released.id}  flight=${released.flightId}`);
@@ -1384,17 +2003,24 @@ export async function main(
         });
         return 0;
       }
-      throw new FbwError('E_CLI', `Unknown tower subcommand "${sub}" (expected status, clear, renew, run, land, log, notam, release, serve)`);
+      throw new FbwError(
+        'E_CLI',
+        `Unknown tower subcommand "${sub}" (expected status, clear, renew, handoff, check, run, land, log, fleet, notam, release, serve)`
+      );
     }
 
     if (cmd === 'airspace') {
+      const [{ exportAirspaceSmtLib2, exportAirspaceTlaPlus, proveAirspace }, { runAirspaceMission }] = await Promise.all([
+        import('./airspace-prover.ts'),
+        import('./airspace-runtime.ts'),
+      ]);
       const sub = positional[0];
       const target = positional[1];
       if (!sub || !target) {
         printHelp(progName);
         return 1;
       }
-      const ir = loadAirspaceOrIr(target);
+      const ir = await loadAirspaceOrIr(target);
       if (sub === 'check') {
         const proof = opts.requireProof ? proveAirspace(ir) : null;
         if (proof && proof.status !== 'PROVEN') {
@@ -1507,7 +2133,37 @@ export async function main(
         printHelp(progName);
         return 1;
       }
-      const mapCompiled = loadAuthoritativeMap(firstTarget, null, null, opts.repo);
+      const { applyMapSyncToFile, computeMapSyncReport, groundMapToRepo } = await import('./map.ts');
+      const mapCompiled = await loadAuthoritativeMap(firstTarget, null, null, opts.repo);
+      if (opts.applyToRepo) {
+        const { parseSource } = await import('./parser.ts');
+        const applied = applyMapSyncToFile(firstTarget, mapCompiled, opts.repo, {
+          validateSource: (nextSource) => {
+            parseSource(nextSource, path.resolve(firstTarget));
+          },
+        });
+        // Re-verify updated map on disk with strict grounding
+        const recompiled = await loadAuthoritativeMap(firstTarget, null, null, opts.repo);
+        const recheck = groundMapToRepo(recompiled, opts.repo, { strict: true });
+        const finalReport = {
+          ...applied,
+          ok: applied.ok && recheck.ok,
+          mapHash: recompiled.mapHash,
+          remainingUndeclared: recheck.undeclaredEdges.length,
+        };
+        if (opts.json) {
+          console.log(JSON.stringify(finalReport, null, 2));
+        } else {
+          console.log(
+            `MAP SYNC APPLY ${finalReport.ok ? 'OK' : 'PARTIAL'}  map=${finalReport.mapName}  changed=${finalReport.changed}  filesAdded=${finalReport.filesAdded.length}  depsAdded=${finalReport.dependsAdded.length}  skippedRestricted=${finalReport.skippedRestricted.length}  skippedCycles=${finalReport.skippedCycles.length}  hash=${finalReport.mapHash.slice(0, 12)}`
+          );
+          for (const f of finalReport.filesAdded) console.log(`  + file ${f.file} -> zone ${f.zone}`);
+          for (const d of finalReport.dependsAdded) console.log(`  + depends ${d.fromZone} -> ${d.toZone}`);
+          for (const s of finalReport.skippedRestricted) console.error(`  ! [restricted] ${s.detail}`);
+          for (const c of finalReport.skippedCycles) console.error(`  ! [cycle] ${c.fromZone} -> ${c.toZone}`);
+        }
+        return finalReport.ok ? 0 : 1;
+      }
       const report = computeMapSyncReport(mapCompiled, opts.repo);
       if (opts.json) {
         console.log(JSON.stringify(report, null, 2));
@@ -1528,6 +2184,11 @@ export async function main(
     }
 
     if (cmd === 'map-check') {
+      const [{ loadProgramFile }, { instantiateMaps, sanitizeQualifiedName }, { checkMap, groundMapToRepo }] = await Promise.all([
+        import('./loader.ts'),
+        import('./templates.ts'),
+        import('./map.ts'),
+      ]);
       const absMap = path.resolve(firstTarget);
       const parsedMap = loadProgramFile(absMap, { repoRoot: path.resolve(opts.repo) });
       const allInstantiated = instantiateMaps(parsedMap);
@@ -1586,7 +2247,11 @@ export async function main(
     }
 
     if (cmd === 'prove') {
-      const { ir, compiledMap } = loadFlightOrIr(firstTarget, { ...opts, prove: true, allowRefuted: true });
+      const [{ proveFlight }, { exportSmtLib2, exportTlaPlus }] = await Promise.all([
+        import('./prover.ts'),
+        import('./exporters.ts'),
+      ]);
+      const { ir, compiledMap } = await loadFlightOrIr(firstTarget, { ...opts, prove: true, allowRefuted: true });
       const proof = proveFlight(ir, compiledMap, {
         repoRoot: compiledMap ? opts.repo : null,
         strictMap: opts.strictMap,
@@ -1634,6 +2299,7 @@ export async function main(
     }
 
     if (cmd === 'check') {
+      const { compileFlightFile } = await import('./ir.ts');
       const ir = compileFlightFile(firstTarget, {
         envelopePath: opts.envelope,
         mapPath: opts.map,
@@ -1667,6 +2333,7 @@ export async function main(
     }
 
     if (cmd === 'compile') {
+      const { compileFlightFile } = await import('./ir.ts');
       const ir = compileFlightFile(firstTarget, {
         envelopePath: opts.envelope,
         mapPath: opts.map,
@@ -1687,7 +2354,8 @@ export async function main(
     }
 
     if (cmd === 'run') {
-      const { ir, compiledMap } = loadFlightOrIr(firstTarget, opts);
+      const [{ runFlight }, { renderTrace }] = await Promise.all([import('./runtime.ts'), import('./trace.ts')]);
+      const { ir, compiledMap } = await loadFlightOrIr(firstTarget, opts);
       const result = await runFlight(ir, {
         repoRoot: opts.repo,
         compiledMap,
@@ -1714,6 +2382,7 @@ export async function main(
     }
 
     if (cmd === 'trace') {
+      const [{ readFlightLog }, { renderTrace }] = await Promise.all([import('./recorder.ts'), import('./trace.ts')]);
       const events = readFlightLog(path.resolve(firstTarget));
       console.log(renderTrace(events));
       return 0;

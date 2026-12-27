@@ -1,18 +1,18 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FbwError } from './errors.ts';
 import { isEmptyOrDotPath, isUnsafeRepoPath, matchGlob, normalizePosix } from './globs.ts';
-import { groundMapToRepo } from './map.ts';
-import { verifyProofHash } from './prover.ts';
+import type { groundMapToRepo as GroundMapToRepoFn } from './map.ts';
+import type { verifyProofHash as VerifyProofHashFn } from './prover.ts';
 import { git } from './sandbox.ts';
 import {
   acquireExclusiveLock,
+  checkExcludedRepoPath,
   GitNativeTowerStore,
   GitRemoteCasTowerStore,
-  resolveCanonicalRepoRoot,
   resolveGitCommonDir,
   validateGitRemoteName,
 } from './tower.ts';
@@ -27,8 +27,31 @@ import type {
   GitHooksStatusResult,
   GitProofNotePayload,
   GitProofTrailerRecord,
+  GitReceiptNotePayload,
   VerifyRangeResult,
 } from './types.ts';
+
+export { checkExcludedRepoPath };
+
+const lazyRequire = createRequire(import.meta.url);
+let cachedGroundMapToRepo: typeof GroundMapToRepoFn | null = null;
+let cachedVerifyProofHash: typeof VerifyProofHashFn | null = null;
+
+function lazyGroundMapToRepo(...args: Parameters<typeof GroundMapToRepoFn>): ReturnType<typeof GroundMapToRepoFn> {
+  if (!cachedGroundMapToRepo) {
+    const mod = lazyRequire('./map.ts') as { readonly groundMapToRepo: typeof GroundMapToRepoFn };
+    cachedGroundMapToRepo = mod.groundMapToRepo;
+  }
+  return cachedGroundMapToRepo(...args);
+}
+
+function lazyVerifyProofHash(...args: Parameters<typeof VerifyProofHashFn>): ReturnType<typeof VerifyProofHashFn> {
+  if (!cachedVerifyProofHash) {
+    const mod = lazyRequire('./prover.ts') as { readonly verifyProofHash: typeof VerifyProofHashFn };
+    cachedVerifyProofHash = mod.verifyProofHash;
+  }
+  return cachedVerifyProofHash(...args);
+}
 
 export const FBW_NOTES_REF = 'refs/notes/fbw';
 const HOOK_START_MARKER = '# >>> git-fly managed hook >>>';
@@ -56,100 +79,6 @@ const DEFAULT_LOC_IGNORE_GLOBS: readonly string[] = [
   '**/benchmarks/**/submissions*/**',
   'fbw/**',
 ];
-
-/**
- * Fail-closed exclusion guard checking `FBW_EXCLUDE_PATHS` and `~/.config/git-fly/exclude`.
- * Prevents `git fly` from creating clearances, tower refs, or hooks in excluded repositories.
- */
-export function checkExcludedRepoPath(repoRoot: string): {
-  readonly excluded: boolean;
-  readonly matchedRule: string | null;
-  readonly source: string | null;
-} {
-  const home = (process.env['HOME'] && process.env['HOME'].trim().length > 0 ? process.env['HOME'] : os.homedir()).replace(/\/+$/, '');
-  const absRepo = normalizePosix(path.resolve(repoRoot)).replace(/\/+$/, '');
-  const candidates = new Set<string>([absRepo]);
-  const addCandidate = (p: string): void => {
-    const norm = normalizePosix(path.resolve(p)).replace(/\/+$/, '');
-    if (norm) candidates.add(norm);
-    try {
-      const real = normalizePosix(fs.realpathSync(p)).replace(/\/+$/, '');
-      if (real) candidates.add(real);
-    } catch {
-      // Non-existent path is still checked via resolved path
-    }
-  };
-  addCandidate(absRepo);
-  // Also resolve canonical primary repo root so linked worktrees outside an excluded repo cannot bypass exclusions
-  if (fs.existsSync(absRepo)) {
-    addCandidate(resolveCanonicalRepoRoot(absRepo));
-  }
-
-  const expandPatterns = (raw: string): string[] => {
-    let p = raw.trim();
-    if (!p) return [];
-    if (p === '~') p = home;
-    else if (p.startsWith('~/')) p = `${home}/${p.slice(2)}`;
-    const norm = normalizePosix(p).replace(/\/+$/, '');
-    const out = new Set<string>([norm]);
-    const firstWild = norm.search(/[*?[]/);
-    if (firstWild === -1) {
-      try {
-        out.add(normalizePosix(fs.realpathSync(norm)).replace(/\/+$/, ''));
-      } catch {}
-    } else {
-      const slashBefore = norm.lastIndexOf('/', firstWild);
-      if (slashBefore > 0) {
-        const prefix = norm.slice(0, slashBefore);
-        const rest = norm.slice(slashBefore);
-        try {
-          const realPrefix = normalizePosix(fs.realpathSync(prefix)).replace(/\/+$/, '');
-          out.add(`${realPrefix}${rest}`);
-        } catch {}
-      }
-    }
-    return [...out];
-  };
-
-  const ruleMatches = (rawPat: string): boolean => {
-    for (const pat of expandPatterns(rawPat)) {
-      if (!pat) continue;
-      const hasWild = pat.includes('*') || pat.includes('?') || pat.includes('[');
-      for (const cand of candidates) {
-        if (cand === pat || cand.startsWith(`${pat}/`)) return true;
-        if (hasWild && (matchGlob(pat, cand) || matchGlob(`${pat}/**`, cand))) return true;
-      }
-    }
-    return false;
-  };
-
-  const envRaw = process.env['FBW_EXCLUDE_PATHS'] ?? '';
-  if (envRaw.trim().length > 0) {
-    for (const token of envRaw.split(/[\n:,]/)) {
-      if (token.trim() && ruleMatches(token)) {
-        return { excluded: true, matchedRule: token.trim(), source: 'FBW_EXCLUDE_PATHS' };
-      }
-    }
-  }
-
-  const excludeFile = path.join(home, '.config', 'git-fly', 'exclude');
-  if (fs.existsSync(excludeFile)) {
-    try {
-      const lines = fs.readFileSync(excludeFile, 'utf8').split(/\r?\n/);
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line || line.startsWith('#')) continue;
-        if (ruleMatches(line)) {
-          return { excluded: true, matchedRule: line, source: excludeFile };
-        }
-      }
-    } catch {
-      // Ignore unreadable exclusion file
-    }
-  }
-
-  return { excluded: false, matchedRule: null, source: null };
-}
 
 function getLocIgnoredStagedFiles(repoRoot: string, stagedFiles: readonly string[]): Set<string> {
   const ignored = new Set<string>();
@@ -284,6 +213,19 @@ export function formatFbwTrailers(record: GitProofTrailerRecord): string {
   return lines.join('\n');
 }
 
+/** Format lightweight RFC-822 trailers for zero-DSL `tower land` / `lane land` receipts. */
+export function formatReceiptTrailers(record: {
+  readonly clearanceId?: string | null | undefined;
+  readonly mapHash?: string | null | undefined;
+  readonly auditHash?: string | null | undefined;
+}): string {
+  const lines: string[] = [];
+  if (record.clearanceId) lines.push(`FBW-Clearance: ${record.clearanceId}`);
+  if (record.mapHash) lines.push(`FBW-Map-Hash: ${record.mapHash}`);
+  if (record.auditHash) lines.push(`FBW-Audit-Hash: ${record.auditHash}`);
+  return lines.join('\n');
+}
+
 /** Parse `FBW-*` commit trailers strictly from the trailing RFC-822 trailer block. */
 export function parseFbwTrailers(
   commitMessage: string,
@@ -299,6 +241,8 @@ export function parseFbwTrailers(
     vote?: string;
     blastTier?: BlastTier;
     override?: string;
+    clearance?: string;
+    auditHash?: string;
   } = {};
   const trimmed = commitMessage.trim();
   if (!trimmed) return out;
@@ -339,8 +283,37 @@ export function parseFbwTrailers(
     else if (key === 'fbw-vote') out.vote = val;
     else if (key === 'fbw-blast-tier' && isBlastTier(val)) out.blastTier = val;
     else if (key === 'fbw-override') out.override = val;
+    else if (key === 'fbw-clearance') out.clearance = val;
+    else if (key === 'fbw-audit-hash') out.auditHash = val;
   }
   return out;
+}
+
+/** Attach a lightweight `fbw-receipt/v1` JSON note onto `refs/notes/fbw` for zero-DSL `tower land` / `lane land` commits. */
+export function writeCommitReceiptNote(repoRoot: string, commitSha: string, payload: GitReceiptNotePayload): void {
+  const absRoot = path.resolve(repoRoot);
+  const safeRev = validateGitRev(commitSha, false);
+  const resolvedSha = git(['rev-parse', '--verify', '--end-of-options', `${safeRev}^{commit}`], absRoot);
+  const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+  const notesLockPath = path.join(resolveGitCommonDir(absRoot), 'fbw-tower', 'notes.lock');
+  const release = acquireExclusiveLock(notesLockPath, 15_000);
+  try {
+    execFileSync('git', ['notes', `--ref=${FBW_NOTES_REF}`, 'add', '-f', '-F', '-', resolvedSha], {
+      cwd: absRoot,
+      input: serialized,
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: process.env['GIT_AUTHOR_NAME'] ?? 'git-fly',
+        GIT_AUTHOR_EMAIL: process.env['GIT_AUTHOR_EMAIL'] ?? 'git-fly@fly-by-wire.local',
+        GIT_COMMITTER_NAME: process.env['GIT_COMMITTER_NAME'] ?? 'git-fly',
+        GIT_COMMITTER_EMAIL: process.env['GIT_COMMITTER_EMAIL'] ?? 'git-fly@fly-by-wire.local',
+      },
+    });
+  } finally {
+    release();
+  }
 }
 
 /** Attach a structured `fbw-commit-proof/v1` JSON note onto `refs/notes/fbw` for `commitSha` atomically across processes. */
@@ -373,7 +346,12 @@ export function writeCommitProofNote(repoRoot: string, commitSha: string, payloa
 function readCommitProofNoteDetailed(
   absRoot: string,
   fullSha: string
-): { readonly present: boolean; readonly note: GitProofNotePayload | null; readonly error: string | null } {
+): {
+  readonly present: boolean;
+  readonly note: GitProofNotePayload | null;
+  readonly receipt: GitReceiptNotePayload | null;
+  readonly error: string | null;
+} {
   let raw = '';
   try {
     raw = execFileSync('git', ['notes', `--ref=${FBW_NOTES_REF}`, 'show', fullSha], {
@@ -382,13 +360,27 @@ function readCommitProofNoteDetailed(
       stdio: ['ignore', 'pipe', 'ignore'],
     });
   } catch {
-    return { present: false, note: null, error: null };
+    return { present: false, note: null, receipt: null, error: null };
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return { present: true, note: null, error: `Malformed JSON in ${FBW_NOTES_REF} note` };
+    return { present: true, note: null, receipt: null, error: `Malformed JSON in ${FBW_NOTES_REF} note` };
+  }
+  if (isRecord(parsed) && parsed['schema'] === 'fbw-receipt/v1') {
+    if (
+      typeof parsed['flight'] !== 'string' ||
+      parsed['flight'].trim().length === 0 ||
+      !Array.isArray(parsed['zones']) ||
+      !parsed['zones'].every((x) => typeof x === 'string') ||
+      !(parsed['clearanceId'] === null || typeof parsed['clearanceId'] === 'string') ||
+      !(parsed['mapHash'] === null || (typeof parsed['mapHash'] === 'string' && FULL_SHA256_RE.test(parsed['mapHash']))) ||
+      !(parsed['auditHash'] === null || typeof parsed['auditHash'] === 'string')
+    ) {
+      return { present: true, note: null, receipt: null, error: `Invalid fbw-receipt/v1 note schema in ${FBW_NOTES_REF}` };
+    }
+    return { present: true, note: null, receipt: parsed as unknown as GitReceiptNotePayload, error: null };
   }
   if (
     !isRecord(parsed) ||
@@ -404,9 +396,22 @@ function readCommitProofNoteDetailed(
     !parsed['laneOwns'].every((x) => typeof x === 'string') ||
     !(parsed['proof'] === undefined || parsed['proof'] === null || isRecord(parsed['proof']))
   ) {
-    return { present: true, note: null, error: `Invalid fbw-commit-proof/v1 note schema in ${FBW_NOTES_REF}` };
+    return { present: true, note: null, receipt: null, error: `Invalid fbw-commit-proof/v1 note schema in ${FBW_NOTES_REF}` };
   }
-  return { present: true, note: parsed as unknown as GitProofNotePayload, error: null };
+  return { present: true, note: parsed as unknown as GitProofNotePayload, receipt: null, error: null };
+}
+
+/** Read and structurally validate a `fbw-receipt/v1` note attached to `commitSha`. */
+export function readCommitReceiptNote(repoRoot: string, commitSha: string): GitReceiptNotePayload | null {
+  const absRoot = path.resolve(repoRoot);
+  const safeRev = validateGitRev(commitSha, false);
+  let fullSha = '';
+  try {
+    fullSha = git(['rev-parse', '--verify', '--end-of-options', `${safeRev}^{commit}`], absRoot);
+  } catch {
+    return null;
+  }
+  return readCommitProofNoteDetailed(absRoot, fullSha).receipt;
 }
 
 /** Read and structurally validate the `refs/notes/fbw` proof note attached to `commitSha`. */
@@ -493,7 +498,8 @@ export function verifyCommit(repoRoot: string, rev: string, policy: VerifyCommit
   const hasTrailers = Boolean(trailers.flight || trailers.irHash || trailers.proofHash);
   const noteLookup = readCommitProofNoteDetailed(absRoot, fullSha);
   const note = noteLookup.note;
-  const hasNote = note !== null;
+  const receipt = noteLookup.receipt;
+  const hasNote = note !== null || receipt !== null;
   const { files: filesChanged, loc: diffLoc } = getCommitChangedFilesAndLoc(absRoot, fullSha);
 
   const checks: CommitVerifyCheck[] = [];
@@ -511,16 +517,45 @@ export function verifyCommit(repoRoot: string, rev: string, policy: VerifyCommit
   } else {
     checks.push({
       name: 'proof_trailers',
-      status: hasTrailers ? 'PASS' : 'SKIP',
-      detail: hasTrailers ? `flight=${trailers.flight ?? 'unknown'} ir=${String(trailers.irHash ?? '').slice(0, 12)}` : 'No FBW-* trailers (VFR/human commit)',
+      status: hasTrailers || Boolean(trailers.clearance || trailers.auditHash) ? 'PASS' : 'SKIP',
+      detail: hasTrailers
+        ? `flight=${trailers.flight ?? 'unknown'} ir=${String(trailers.irHash ?? '').slice(0, 12)}`
+        : trailers.clearance || trailers.auditHash
+          ? `receipt clearance=${trailers.clearance ?? 'none'} audit=${trailers.auditHash ?? 'none'}`
+          : 'No FBW-* trailers (VFR/human commit)',
     });
   }
 
-  // 2. Trailer <-> refs/notes/fbw hash & proofHash integrity check
-  if (noteLookup.present && !note) {
+  // 2. Trailer <-> refs/notes/fbw hash & proofHash / receipt integrity check
+  if (noteLookup.present && !note && !receipt) {
     const detail = `Commit ${shortSha} has corrupt proof note: ${noteLookup.error ?? 'invalid schema'}`;
     checks.push({ name: 'proof_note_integrity', status: 'FAIL', detail });
     errors.push(detail);
+  } else if (receipt && !note) {
+    const mismatches: string[] = [];
+    if (trailers.clearance && receipt.clearanceId !== trailers.clearance) {
+      mismatches.push(`clearance trailer "${trailers.clearance}" != receipt "${receipt.clearanceId ?? ''}"`);
+    }
+    if (trailers.mapHash && !hashesMatch(trailers.mapHash, receipt.mapHash)) {
+      mismatches.push(`mapHash trailer "${trailers.mapHash}" != receipt "${receipt.mapHash ?? ''}"`);
+    }
+    if (trailers.auditHash && receipt.auditHash !== trailers.auditHash) {
+      mismatches.push(`auditHash trailer "${trailers.auditHash}" != receipt "${receipt.auditHash ?? ''}"`);
+    }
+    if (receipt.verifyExitCode !== null && receipt.verifyExitCode !== 0) {
+      mismatches.push(`receipt verifyExitCode=${receipt.verifyExitCode} (expected 0)`);
+    }
+    if (mismatches.length > 0) {
+      const detail = `Commit ${shortSha} receipt note mismatch: ${mismatches.join('; ')}`;
+      checks.push({ name: 'proof_note_integrity', status: 'FAIL', detail });
+      errors.push(detail);
+    } else {
+      checks.push({
+        name: 'proof_note_integrity',
+        status: 'PASS',
+        detail: `refs/notes/fbw receipt verified (flight=${receipt.flight}, clearance=${receipt.clearanceId ?? 'none'}, audit=${receipt.auditHash ?? 'none'})`,
+      });
+    }
   } else if (hasNote && note) {
     const mismatches: string[] = [];
     if (hasTrailers) {
@@ -548,7 +583,7 @@ export function verifyCommit(repoRoot: string, rev: string, policy: VerifyCommit
       if (!note.proof) {
         mismatches.push('missing embedded flight-proof/v1 certificate in refs/notes/fbw');
       } else {
-        if (!verifyProofHash(note.proof)) {
+        if (!lazyVerifyProofHash(note.proof)) {
           mismatches.push('embedded flight-proof/v1 certificate failed cryptographic verifyProofHash()');
         }
         if (note.proof.status !== 'PROVEN') {
@@ -669,6 +704,7 @@ export function verifyCommit(repoRoot: string, rev: string, policy: VerifyCommit
     hasNote,
     trailers,
     note,
+    ...(receipt ? { receipt } : {}),
     filesChanged,
     diffLoc,
     checks,
@@ -698,7 +734,7 @@ export function verifyCommitRange(repoRoot: string, range = 'HEAD', policy: Veri
   let mapGrounded: boolean | null = null;
   let mapError: string | null = null;
   if (policy.compiledMap) {
-    const g = groundMapToRepo(policy.compiledMap, absRoot, { strict: true });
+    const g = lazyGroundMapToRepo(policy.compiledMap, absRoot, { strict: true });
     mapGrounded = g.ok;
     if (!g.ok) {
       const d0 = g.diagnostics[0];
@@ -953,7 +989,7 @@ export function runPreCommitGuard(
 
   if (policy.compiledMap) {
     // Always enforce E_MAP_DRIFT (undeclared cross-zone imports); only enforce E_MAP_EMPTY_ZONE when strictMap is requested
-    const ground = groundMapToRepo(policy.compiledMap, absRoot, { strict: Boolean(policy.strictMap) });
+    const ground = lazyGroundMapToRepo(policy.compiledMap, absRoot, { strict: Boolean(policy.strictMap) });
     if (!ground.ok) {
       const d0 = ground.diagnostics[0];
       const msg = d0 ? `[${d0.code}] ${d0.message}` : 'T0 map grounding failed';
@@ -1125,7 +1161,7 @@ export function runPrePushGuard(
   const errors: string[] = [];
 
   if (policy.compiledMap) {
-    const ground = groundMapToRepo(policy.compiledMap, absRoot, { strict: true });
+    const ground = lazyGroundMapToRepo(policy.compiledMap, absRoot, { strict: true });
     if (!ground.ok) {
       const d0 = ground.diagnostics[0];
       const msg = d0 ? `[${d0.code}] ${d0.message}` : 'T0 map grounding failed';

@@ -2,10 +2,10 @@ import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { FbwError } from './errors.ts';
 import { globsMayOverlap, matchGlob, normalizePosix } from './globs.ts';
-import { classifyFilesToZones } from './map.ts';
 import { git } from './sandbox.ts';
 import type {
   CompiledMap,
@@ -15,8 +15,12 @@ import type {
   TowerClearanceDecision,
   TowerClearanceRequest,
   TowerController,
+  TowerFleetEntry,
+  TowerHandoffResult,
   TowerLogEvent,
   TowerNotam,
+  TowerPathCheckResult,
+  TowerReleaseOptions,
   TowerRenewOptions,
   TowerRenewResult,
   TowerServerHandle,
@@ -26,6 +30,7 @@ import type {
   TowerWaiter,
   TowerWaitOptions,
   VfrTrafficAssessment,
+  WorktreeLaneRecord,
 } from './types.ts';
 
 const DEFAULT_LEASE_TTL_MS = 5 * 60_000;
@@ -39,6 +44,7 @@ const MAX_NOTAMS = 200;
 const MAX_HTTP_BODY_BYTES = 64 * 1024;
 const TOWER_REF = 'refs/fbw/tower';
 const SAFE_ID_RE = /^[A-Za-z0-9_.:/-]+$/;
+const SAFE_LANE_ID_RE = /^[A-Za-z0-9._-]+$/;
 const LOOPBACK_HOSTS = new Set<string>(['127.0.0.1', '::1', 'localhost']);
 const BLANKET_TOP_LEVEL_ZONES = new Set<string>([
   '.',
@@ -115,6 +121,138 @@ export function isBlanketTopLevelZone(raw: string): boolean {
   norm = norm.replace(/\/\*\*$/, '').replace(/\/\*$/, '');
   while (norm.length > 1 && norm.endsWith('/')) norm = norm.slice(0, -1);
   return norm.length === 0 || BLANKET_TOP_LEVEL_ZONES.has(norm);
+}
+
+/**
+ * Fail-closed exclusion guard checking `FBW_EXCLUDE_PATHS` and `~/.config/git-fly/exclude`.
+ * Lives in `tower.ts` so `git fly tower` commands avoid eagerly loading `map.ts`/`prover.ts`.
+ */
+export function checkExcludedRepoPath(repoRoot: string): {
+  readonly excluded: boolean;
+  readonly matchedRule: string | null;
+  readonly source: string | null;
+} {
+  const home = (process.env['HOME'] && process.env['HOME'].trim().length > 0 ? process.env['HOME'] : os.homedir()).replace(/\/+$/, '');
+  const absRepo = normalizePosix(path.resolve(repoRoot)).replace(/\/+$/, '');
+  const candidates = new Set<string>([absRepo]);
+  const addCandidate = (p: string): void => {
+    const norm = normalizePosix(path.resolve(p)).replace(/\/+$/, '');
+    if (norm) candidates.add(norm);
+    try {
+      const real = normalizePosix(fs.realpathSync(p)).replace(/\/+$/, '');
+      if (real) candidates.add(real);
+    } catch {
+      // Non-existent path is still checked via resolved path
+    }
+  };
+  addCandidate(absRepo);
+  if (fs.existsSync(absRepo)) {
+    addCandidate(resolveCanonicalRepoRoot(absRepo));
+  }
+
+  const expandPatterns = (raw: string): string[] => {
+    let p = raw.trim();
+    if (!p) return [];
+    if (p === '~') p = home;
+    else if (p.startsWith('~/')) p = `${home}/${p.slice(2)}`;
+    const norm = normalizePosix(p).replace(/\/+$/, '');
+    const out = new Set<string>([norm]);
+    const firstWild = norm.search(/[*?[]/);
+    if (firstWild === -1) {
+      try {
+        out.add(normalizePosix(fs.realpathSync(norm)).replace(/\/+$/, ''));
+      } catch {}
+    } else {
+      const slashBefore = norm.lastIndexOf('/', firstWild);
+      if (slashBefore > 0) {
+        const prefix = norm.slice(0, slashBefore);
+        const rest = norm.slice(slashBefore);
+        try {
+          const realPrefix = normalizePosix(fs.realpathSync(prefix)).replace(/\/+$/, '');
+          out.add(`${realPrefix}${rest}`);
+        } catch {}
+      }
+    }
+    return [...out];
+  };
+
+  const ruleMatches = (rawPat: string): boolean => {
+    for (const pat of expandPatterns(rawPat)) {
+      if (!pat) continue;
+      const hasWild = pat.includes('*') || pat.includes('?') || pat.includes('[');
+      for (const cand of candidates) {
+        if (cand === pat || cand.startsWith(`${pat}/`)) return true;
+        if (hasWild && (matchGlob(pat, cand) || matchGlob(`${pat}/**`, cand))) return true;
+      }
+    }
+    return false;
+  };
+
+  const envRaw = process.env['FBW_EXCLUDE_PATHS'] ?? '';
+  if (envRaw.trim().length > 0) {
+    for (const token of envRaw.split(/[\n:,]/)) {
+      if (token.trim() && ruleMatches(token)) {
+        return { excluded: true, matchedRule: token.trim(), source: 'FBW_EXCLUDE_PATHS' };
+      }
+    }
+  }
+
+  const excludeFile = path.join(home, '.config', 'git-fly', 'exclude');
+  if (fs.existsSync(excludeFile)) {
+    try {
+      const lines = fs.readFileSync(excludeFile, 'utf8').split(/\r?\n/);
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        if (ruleMatches(line)) {
+          return { excluded: true, matchedRule: line, source: excludeFile };
+        }
+      }
+    } catch {
+      // Ignore unreadable exclusion file
+    }
+  }
+
+  return { excluded: false, matchedRule: null, source: null };
+}
+
+/** Asymmetric coverage check: returns true iff active clearance zone `zoneRaw` covers target path `pathRaw`. */
+export function zoneCoversPath(zoneRaw: string, pathRaw: string): boolean {
+  const z = normalizeZoneToken(zoneRaw);
+  const p = normalizeZoneToken(pathRaw);
+  if (!z || !p) return false;
+  if (z === '__repo_all__' || z === '.' || z === '*' || z === '**') return true;
+  if (z === p) return true;
+  const zIsGlob = z.startsWith('__glob:') || hasGlobWildcard(z);
+  if (zIsGlob) {
+    const gz = z.startsWith('__glob:') ? z.slice(7) : z;
+    return matchGlob(gz, p);
+  }
+  return p.startsWith(`${z}/`);
+}
+
+function classifyChangedFilesLocal(
+  compiledMap: CompiledMap,
+  files: readonly string[]
+): { readonly zones: string[]; readonly uncharted: string[] } {
+  const zones = new Set<string>();
+  const uncharted: string[] = [];
+  for (const raw of files) {
+    const rel = normalizePosix(raw);
+    if (!rel) continue;
+    let hit = false;
+    for (const z of compiledMap.zones) {
+      if (z.globs.some((g) => matchGlob(g, rel))) {
+        zones.add(z.name);
+        hit = true;
+      }
+    }
+    if (!hit) uncharted.push(rel);
+  }
+  return {
+    zones: [...zones].sort(),
+    uncharted: [...new Set(uncharted)].sort(),
+  };
 }
 
 function emptyTowerState(repoRoot: string): TowerState {
@@ -761,7 +899,8 @@ export class ControlTower implements TowerController {
     const active: TowerClearance[] = [];
     const expired: TowerClearance[] = [];
     for (const c of state.clearances) {
-      if (c.expiresAtMs <= nowMs) expired.push(c);
+      const deadHolder = typeof c.ownerPid === 'number' && c.ownerPid > 0 && !isPidAlive(c.ownerPid);
+      if (c.expiresAtMs <= nowMs || deadHolder) expired.push(c);
       else active.push(c);
     }
     const rawWaiters = state.waiters ?? [];
@@ -911,10 +1050,27 @@ export class ControlTower implements TowerController {
       }
 
       // Check separation against every active flight (excluding same flightId re-request and explicitly replaced flights)
-      const replacedClearances = active.filter(
+      const replaceTargets = active.filter(
         (c) => c.flightId !== req.flightId && (replaceSet.has(c.flightId) || replaceSet.has(c.id))
       );
+      const reqOwner = req.owner?.trim() || null;
+      const unauthorizedReplace = replaceTargets.find(
+        (c) => c.owner && !req.forceReplace && reqOwner !== c.owner
+      );
+      if (unauthorizedReplace) {
+        throw new FbwError(
+          'E_TOWER_CONFLICT',
+          `Ownership mismatch: cannot --replace clearance "${unauthorizedReplace.flightId}" owned by "${unauthorizedReplace.owner}" (pass matching --owner or --force)`
+        );
+      }
       const sameExisting = active.find((c) => c.flightId === req.flightId) ?? null;
+      if (sameExisting && sameExisting.owner && !req.forceReplace && reqOwner !== sameExisting.owner) {
+        throw new FbwError(
+          'E_TOWER_CONFLICT',
+          `Ownership mismatch: flight "${sameExisting.flightId}" is owned by "${sameExisting.owner}" (pass matching --owner or --force)`
+        );
+      }
+      const replacedClearances = replaceTargets;
       const others = active.filter(
         (c) => c.flightId !== req.flightId && !replaceSet.has(c.flightId) && !replaceSet.has(c.id)
       );
@@ -977,6 +1133,9 @@ export class ControlTower implements TowerController {
       }
 
       const id = `clr-${crypto.randomBytes(6).toString('hex')}`;
+      const effectiveOwner = reqOwner ?? sameExisting?.owner ?? null;
+      const effectiveOwnerPid =
+        req.ownerPid !== undefined ? (req.ownerPid ?? null) : (sameExisting?.ownerPid ?? null);
       const clearance: TowerClearance = {
         id,
         flightId: req.flightId,
@@ -989,6 +1148,8 @@ export class ControlTower implements TowerController {
         acquiredAt: new Date(nowMs).toISOString(),
         initialAcquiredAtMs: sameExisting?.initialAcquiredAtMs ?? (sameExisting ? Date.parse(sameExisting.acquiredAt) || nowMs : nowMs),
         renewCount: sameExisting ? (sameExisting.renewCount ?? 0) + 1 : 0,
+        ...(effectiveOwner ? { owner: effectiveOwner } : {}),
+        ...(effectiveOwnerPid ? { ownerPid: effectiveOwnerPid } : {}),
         expiresAt: new Date(nowMs + ttlMs).toISOString(),
         expiresAtMs: nowMs + ttlMs,
         missionId: req.missionId ?? null,
@@ -1165,6 +1326,28 @@ export class ControlTower implements TowerController {
         };
       }
 
+      const reqOwner = options.owner?.trim() || null;
+      if (target.owner && !options.force && reqOwner !== target.owner) {
+        const nextState: TowerState =
+          pruned.length > 0
+            ? { ...state, updatedAt: new Date(nowMs).toISOString(), seq: state.seq + 1, clearances: active, waiters: activeWaiters }
+            : state;
+        return {
+          state: nextState,
+          result: {
+            expired: pruned,
+            result: {
+              ok: false,
+              clearance: target,
+              heldMs: 0,
+              waiters: [],
+              blockedByFairness: false,
+              reason: `Ownership mismatch: clearance "${target.flightId}" is owned by "${target.owner}" (pass matching --owner or --force)`,
+            },
+          },
+        };
+      }
+
       const initialMs = target.initialAcquiredAtMs ?? (Date.parse(target.acquiredAt) || nowMs);
       const heldMs = Math.max(0, nowMs - initialMs);
       const overlappingWaiters = activeWaiters.filter(
@@ -1273,16 +1456,192 @@ export class ControlTower implements TowerController {
     });
   }
 
+  handoffClearance(
+    fromFlightId: string,
+    toFlightId: string,
+    options: {
+      readonly owner?: string | null | undefined;
+      readonly toOwner?: string | null | undefined;
+      readonly toPid?: number | null | undefined;
+      readonly ttlMs?: number | undefined;
+      readonly force?: boolean | undefined;
+    } = {}
+  ): TowerHandoffResult {
+    if (!toFlightId || !SAFE_ID_RE.test(toFlightId)) {
+      throw new FbwError('E_TOWER_CONFLICT', `Invalid Tower handoff target flightId "${String(toFlightId)}"`);
+    }
+    const nowMs = Date.now();
+    const effectiveTtl = Math.max(1_000, Math.min(options.ttlMs ?? DEFAULT_LEASE_TTL_MS, 24 * 3_600_000));
+    const curOwner = options.owner?.trim() || null;
+    const { result, expired } = this.store.withTransaction<{
+      readonly result: TowerHandoffResult;
+      readonly expired: TowerClearance[];
+    }>((state) => {
+      const { active, expired: pruned, activeWaiters } = this.pruneExpired(state, nowMs);
+      const target = active.find((c) => c.flightId === fromFlightId || c.id === fromFlightId) ?? null;
+      if (!target) {
+        const nextState: TowerState =
+          pruned.length > 0
+            ? { ...state, updatedAt: new Date(nowMs).toISOString(), seq: state.seq + 1, clearances: active, waiters: activeWaiters }
+            : state;
+        return {
+          state: nextState,
+          result: {
+            expired: pruned,
+            result: { ok: false, fromFlightId, clearance: null, reason: `NO ACTIVE CLEARANCE FOR ${fromFlightId}` },
+          },
+        };
+      }
+      if (target.owner && !options.force && curOwner !== target.owner) {
+        return {
+          state,
+          result: {
+            expired: pruned,
+            result: {
+              ok: false,
+              fromFlightId: target.flightId,
+              clearance: target,
+              reason: `Ownership mismatch: clearance "${target.flightId}" is owned by "${target.owner}" (pass matching --owner or --force)`,
+            },
+          },
+        };
+      }
+      const collision = active.find((c) => c.id !== target.id && c.flightId === toFlightId);
+      if (collision) {
+        return {
+          state,
+          result: {
+            expired: pruned,
+            result: {
+              ok: false,
+              fromFlightId: target.flightId,
+              clearance: null,
+              reason: `Target flightId "${toFlightId}" already holds an active clearance (${collision.id})`,
+            },
+          },
+        };
+      }
+      const nextOwner = options.toOwner !== undefined ? (options.toOwner?.trim() || null) : (target.owner ?? null);
+      const nextPid = options.toPid !== undefined ? (options.toPid ?? null) : null;
+      const handed: TowerClearance = {
+        ...target,
+        flightId: toFlightId,
+        flightName: toFlightId,
+        ...(nextOwner ? { owner: nextOwner } : { owner: undefined }),
+        ...(nextPid ? { ownerPid: nextPid } : { ownerPid: undefined }),
+        expiresAtMs: nowMs + effectiveTtl,
+        expiresAt: new Date(nowMs + effectiveTtl).toISOString(),
+      };
+      const nextClearances = active.map((c) => (c.id === target.id ? handed : c));
+      return {
+        state: {
+          ...state,
+          updatedAt: new Date(nowMs).toISOString(),
+          seq: state.seq + 1,
+          clearances: nextClearances,
+          waiters: activeWaiters,
+        },
+        result: {
+          expired: pruned,
+          result: {
+            ok: true,
+            fromFlightId: target.flightId,
+            clearance: handed,
+            reason: `Handed off ${handed.id} from "${target.flightId}" to "${toFlightId}"`,
+          },
+        },
+      };
+    });
+    for (const ex of expired) {
+      this.store.appendLog({
+        type: 'CLEARANCE_EXPIRED',
+        flightId: ex.flightId,
+        data: { clearanceId: ex.id, zones: ex.zones, expiresAt: ex.expiresAt },
+      });
+    }
+    if (result.ok && result.clearance) {
+      this.store.appendLog({
+        type: 'CLEARANCE_GRANTED',
+        flightId: result.clearance.flightId,
+        data: {
+          decision: 'HANDOFF',
+          fromFlightId: result.fromFlightId,
+          clearanceId: result.clearance.id,
+          zones: result.clearance.zones,
+          owner: result.clearance.owner ?? null,
+          expiresAt: result.clearance.expiresAt,
+        },
+      });
+    }
+    return result;
+  }
+
+  /** Fast read-only pre-edit probe: checks if every path is covered by an active clearance (zero disk writes). */
+  checkPathsCleared(
+    pathsToCheck: readonly string[],
+    options: { readonly flightId?: string | null | undefined; readonly owner?: string | null | undefined } = {}
+  ): TowerPathCheckResult {
+    const nowMs = Date.now();
+    const state = this.store.readState();
+    const { active } = this.pruneExpired(state, nowMs);
+    const reqFlight = options.flightId?.trim() || null;
+    const reqOwner = options.owner?.trim() || null;
+    const canonicalRoot = resolveCanonicalRepoRoot(this.repoRoot);
+    const matching = active.filter((c) => {
+      if (reqFlight && c.flightId !== reqFlight && c.id !== reqFlight) return false;
+      if (reqOwner && (c.owner ?? null) !== reqOwner) return false;
+      return true;
+    });
+    const covered: string[] = [];
+    const uncovered: string[] = [];
+    for (const raw of pathsToCheck) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      let rel = trimmed;
+      if (path.isAbsolute(trimmed)) {
+        const computed = path.relative(canonicalRoot, path.resolve(trimmed));
+        if (!computed.startsWith('..') && !path.isAbsolute(computed)) rel = computed;
+      }
+      const norm = normalizeZoneToken(rel);
+      if (!norm) continue;
+      const isCov = matching.some((c) => c.zones.some((z) => zoneCoversPath(z, norm)));
+      if (isCov) covered.push(norm);
+      else uncovered.push(norm);
+    }
+    return {
+      ok: uncovered.length === 0 && covered.length > 0,
+      repoRoot: canonicalRoot,
+      covered: uniqueSorted(covered),
+      uncovered: uniqueSorted(uncovered),
+      matchingClearances: matching.map((c) => ({
+        id: c.id,
+        flightId: c.flightId,
+        owner: c.owner ?? null,
+        zones: c.zones,
+        expiresAt: c.expiresAt,
+      })),
+    };
+  }
+
   releaseClearance(
     flightId: string,
     outcome: FlightRunStatus | 'RELEASED',
     landedSha: string | null = null,
-    landedZones: readonly string[] = []
+    landedZones: readonly string[] = [],
+    options: TowerReleaseOptions = {}
   ): TowerClearance | null {
     const nowMs = Date.now();
+    const reqOwner = options.owner?.trim() || null;
     const { released, notam } = this.store.withTransaction((state) => {
-      const found = state.clearances.find((c) => c.flightId === flightId || c.id === flightId) ?? null;
-      const remaining = found ? state.clearances.filter((c) => c.id !== found.id) : state.clearances;
+      const { active, activeWaiters } = this.pruneExpired(state, nowMs);
+      const found = active.find((c) => c.flightId === flightId || c.id === flightId) ?? null;
+      if (found && found.owner && !options.force && reqOwner !== found.owner) {
+        throw new FbwError(
+          'E_TOWER_CONFLICT',
+          `Ownership mismatch: clearance "${found.flightId}" is owned by "${found.owner}" (pass matching --owner or --force)`
+        );
+      }
+      const remaining = found ? active.filter((c) => c.id !== found.id) : active;
       let createdNotam: TowerNotam | null = null;
       const nextNotams = [...state.notams];
       if (outcome === 'LANDED' && landedSha) {
@@ -1306,6 +1665,7 @@ export class ControlTower implements TowerController {
         seq: state.seq + 1,
         clearances: remaining,
         notams: nextNotams,
+        waiters: activeWaiters,
       };
       return { state: nextState, result: { released: found, notam: createdNotam } };
     });
@@ -1457,7 +1817,7 @@ export class ControlTower implements TowerController {
       return assessment;
     }
 
-    const classified = classifyFilesToZones(params.compiledMap, changedFiles);
+    const classified = classifyChangedFilesLocal(params.compiledMap, changedFiles);
     // Sensitive zones include flight's own zones, transitive UPSTREAM dependencies, AND transitive DOWNSTREAM dependents!
     const sensitiveZones = new Set<string>([...params.zones, ...params.upstreamZones]);
     for (const z of params.zones) {
@@ -1827,4 +2187,187 @@ export class HttpTowerClient {
   async postNotam(notam: Omit<TowerNotam, 'id' | 'ts'>): Promise<{ readonly ok: boolean; readonly notam: TowerNotam }> {
     return await this.requestJson('POST', '/notam', notam);
   }
+}
+
+// ============================================================================
+// Ad-Hoc Worktree Lane Registry & Cross-Repo Tower Fleet Scanner
+// ============================================================================
+
+export function validateLaneId(raw: string): string {
+  const id = raw.trim();
+  if (!id || id === '.' || id === '..' || !SAFE_LANE_ID_RE.test(id)) {
+    throw new FbwError(
+      'E_CLI',
+      `Invalid lane id "${raw}": must match [A-Za-z0-9._-]+ with no path separators`
+    );
+  }
+  return id;
+}
+
+export class WorktreeLaneRegistry {
+  readonly repoRoot: string;
+  readonly commonDir: string;
+  readonly registryPath: string;
+  readonly lockPath: string;
+  readonly lanesBaseDir: string;
+
+  constructor(repoRoot: string) {
+    this.repoRoot = resolveCanonicalRepoRoot(repoRoot);
+    this.commonDir = resolveGitCommonDir(this.repoRoot);
+    this.registryPath = path.join(this.commonDir, 'fbw-tower', 'lanes.json');
+    this.lockPath = path.join(this.commonDir, 'fbw-tower', 'lanes.lock');
+    this.lanesBaseDir = path.join(this.commonDir, 'fbw-lanes');
+  }
+
+  private readUnlocked(): WorktreeLaneRecord[] {
+    if (!fs.existsSync(this.registryPath)) return [];
+    try {
+      const parsed: unknown = JSON.parse(fs.readFileSync(this.registryPath, 'utf8'));
+      if (Array.isArray(parsed)) return parsed as WorktreeLaneRecord[];
+    } catch {}
+    return [];
+  }
+
+  private writeUnlocked(records: readonly WorktreeLaneRecord[]): void {
+    fs.mkdirSync(path.dirname(this.registryPath), { recursive: true });
+    const tmp = `${this.registryPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+    fs.writeFileSync(tmp, `${JSON.stringify(records, null, 2)}\n`, 'utf8');
+    fs.renameSync(tmp, this.registryPath);
+  }
+
+  list(): WorktreeLaneRecord[] {
+    const release = acquireExclusiveLock(this.lockPath);
+    try {
+      return this.readUnlocked();
+    } finally {
+      release();
+    }
+  }
+
+  get(id: string): WorktreeLaneRecord | null {
+    return this.list().find((l) => l.id === id) ?? null;
+  }
+
+  upsert(record: WorktreeLaneRecord): void {
+    const release = acquireExclusiveLock(this.lockPath);
+    try {
+      const existing = this.readUnlocked().filter((l) => l.id !== record.id);
+      this.writeUnlocked([...existing, record]);
+    } finally {
+      release();
+    }
+  }
+
+  remove(id: string): WorktreeLaneRecord | null {
+    const release = acquireExclusiveLock(this.lockPath);
+    try {
+      const all = this.readUnlocked();
+      const found = all.find((l) => l.id === id) ?? null;
+      if (!found) return null;
+      this.writeUnlocked(all.filter((l) => l.id !== id));
+      return found;
+    } finally {
+      release();
+    }
+  }
+}
+
+const FLEET_SKIP_DIRS = new Set<string>([
+  'node_modules',
+  '.git',
+  '.gemini',
+  'target',
+  'dist',
+  'build',
+  '.next',
+  '.venv',
+  'venv',
+  '__pycache__',
+]);
+
+/**
+ * Scan non-excluded Git repositories under `rootDir` (up to `maxDepth`) and summarize
+ * their Control Tower clearances, active waiters, NOTAMs, and sequence numbers.
+ */
+export function scanTowerFleet(
+  rootDir: string,
+  options: { readonly pruneExpired?: boolean | undefined; readonly maxDepth?: number | undefined } = {}
+): TowerFleetEntry[] {
+  const absRoot = path.resolve(rootDir);
+  if (!fs.existsSync(absRoot)) return [];
+  const maxDepth = Math.max(0, options.maxDepth ?? 2);
+  const repos: string[] = [];
+  const seen = new Set<string>();
+
+  const walk = (dir: string, depth: number): void => {
+    let realDir = dir;
+    try {
+      realDir = fs.realpathSync(dir);
+    } catch {
+      return;
+    }
+    if (seen.has(realDir)) return;
+    seen.add(realDir);
+
+    if (checkExcludedRepoPath(dir).excluded) return;
+
+    const dotGit = path.join(dir, '.git');
+    if (fs.existsSync(dotGit)) {
+      repos.push(path.resolve(dir));
+      return;
+    }
+    if (depth >= maxDepth) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      if (ent.name.startsWith('.') || FLEET_SKIP_DIRS.has(ent.name)) continue;
+      walk(path.join(dir, ent.name), depth + 1);
+    }
+  };
+
+  walk(absRoot, 0);
+  repos.sort();
+
+  const nowMs = Date.now();
+  const results: TowerFleetEntry[] = [];
+  for (const repo of repos) {
+    const store = new GitNativeTowerStore(repo);
+    const hasTowerState = fs.existsSync(store.statePath);
+    if (!hasTowerState) {
+      results.push({
+        repoRoot: resolveCanonicalRepoRoot(repo),
+        hasTowerState: false,
+        clearances: [],
+        waiters: [],
+        notams: [],
+        freezeCount: 0,
+        seq: 0,
+        updatedAt: null,
+      });
+      continue;
+    }
+    const state = options.pruneExpired ? new ControlTower(repo, store).getStatus() : store.readState();
+    const activeClearances = state.clearances.filter((c) => {
+      const dead = typeof c.ownerPid === 'number' && c.ownerPid > 0 && !isPidAlive(c.ownerPid);
+      return c.expiresAtMs > nowMs && !dead;
+    });
+    const activeWaiters = (state.waiters ?? []).filter((w) => w.expiresAtMs > nowMs && isPidAlive(w.pid));
+    const freezeCount = state.notams.filter((n) => n.kind === 'FREEZE').length;
+    results.push({
+      repoRoot: state.repoRoot,
+      hasTowerState: true,
+      clearances: activeClearances,
+      waiters: activeWaiters,
+      notams: state.notams,
+      freezeCount,
+      seq: state.seq,
+      updatedAt: state.updatedAt,
+    });
+  }
+  return results;
 }

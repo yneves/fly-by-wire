@@ -20,6 +20,7 @@ const CANONICAL_COMMANDS = [
   'compile',
   'run',
   'trace',
+  'lane',
   'tower',
   'airspace',
 ] as const;

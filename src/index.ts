@@ -21,11 +21,13 @@ export {
   checkExcludedRepoPath,
   FBW_NOTES_REF,
   formatFbwTrailers,
+  formatReceiptTrailers,
   getGitHooksStatus,
   installGitHooks,
   parseFbwTrailers,
   parsePrePushStdinCommits,
   readCommitProofNote,
+  readCommitReceiptNote,
   runPreCommitGuard,
   runPrePushGuard,
   syncGitAttributes,
@@ -34,6 +36,7 @@ export {
   verifyCommit,
   verifyCommitRange,
   writeCommitProofNote,
+  writeCommitReceiptNote,
 } from './git-native.ts';
 export {
   globsMayOverlap,
@@ -56,6 +59,7 @@ export {
 export { tokenize } from './lexer.ts';
 export { loadProgramFile, MAX_IMPORT_DEPTH } from './loader.ts';
 export {
+  applyMapSyncToFile,
   checkMap,
   classifyFilesToZones,
   computeMapHash,
@@ -88,9 +92,13 @@ export {
   HttpTowerClient,
   isBlanketTopLevelZone,
   resolveCanonicalRepoRoot,
+  scanTowerFleet,
   startTowerServer,
   validateGitRefName,
   validateGitRemoteName,
+  validateLaneId,
+  WorktreeLaneRegistry,
+  zoneCoversPath,
 } from './tower.ts';
 export { renderTrace } from './trace.ts';
 export { FBW_MINOR_VERSION, FBW_VERSION } from './types.ts';
