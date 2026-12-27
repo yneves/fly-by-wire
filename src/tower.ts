@@ -16,11 +16,13 @@ import type {
   TowerClearanceRequest,
   TowerController,
   TowerFleetEntry,
+  TowerHandoffOptions,
   TowerHandoffResult,
   TowerLogEvent,
   TowerNotam,
   TowerPathCheckResult,
   TowerReleaseOptions,
+  TowerRemoteResolution,
   TowerRenewOptions,
   TowerRenewResult,
   TowerServerHandle,
@@ -36,8 +38,116 @@ import type {
 const DEFAULT_LEASE_TTL_MS = 5 * 60_000;
 const DEFAULT_MAX_HOLD_WITH_WAITERS_MS = 10 * 60_000;
 const WAITER_TTL_MS = 15_000;
+const REMOTE_WAITER_TTL_MS = 45_000;
 const WAITER_REFRESH_MS = Math.floor(WAITER_TTL_MS / 3);
+const REMOTE_DEFAULT_POLL_MS = 2_000;
+const TOWER_REMOTE_CONFIG_KEY = 'fbw.towerRemote';
 const LOCK_STALE_MS = 30_000;
+
+/** Return the local host identifier (overrideable via `FBW_HOST_ID` for custom machine labels or tests). */
+export function getCurrentHostId(): string {
+  const fromEnv = process.env['FBW_HOST_ID']?.trim();
+  if (fromEnv) return fromEnv;
+  return os.hostname();
+}
+
+/**
+ * Determine whether a recorded PID is provably dead on the CURRENT host.
+ * Foreign-host PIDs (and legacy remote-store records without a host) are NEVER probed
+ * against the local OS process table, preventing cross-machine clearance reaping.
+ */
+function isDeadOnCurrentHost(
+  pid: number | null | undefined,
+  host: string | null | undefined,
+  isRemoteStore: boolean
+): boolean {
+  if (typeof pid !== 'number' || pid <= 0) return false;
+  const curHost = getCurrentHostId();
+  if (host) {
+    if (host !== curHost) return false;
+    return !isPidAlive(pid);
+  }
+  if (isRemoteStore) return false;
+  return !isPidAlive(pid);
+}
+
+function hasConfiguredGitRemote(repoRoot: string, remoteName: string): boolean {
+  try {
+    const out = execFileSync('git', ['config', '--get', `remote.${remoteName}.url`], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return out.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function readGitConfigKey(repoRoot: string, key: string, scope?: '--local' | '--global'): string | null {
+  try {
+    const args = scope ? ['config', scope, '--get', key] : ['config', '--get', key];
+    const out = execFileSync('git', args, {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return out.length > 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+function interpretTowerRemoteSetting(raw: string, repoRoot: string): string | null {
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || lower === 'local' || lower === 'none' || lower === 'off' || lower === 'false') {
+    return null;
+  }
+  if (lower === 'auto') {
+    return hasConfiguredGitRemote(repoRoot, 'origin') ? 'origin' : null;
+  }
+  return validateGitRemoteName(trimmed);
+}
+
+/**
+ * Resolve the effective Control Tower remote for a repository with deterministic precedence:
+ *   1. `--local` CLI override -> local Tower (`null`)
+ *   2. Explicit `--remote <name|auto|local>` CLI flag
+ *   3. `FBW_TOWER_REMOTE` environment variable
+ *   4. Repo-local `git config --local fbw.towerRemote`
+ *   5. Global / `includeIf` `git config fbw.towerRemote`
+ *   6. Default -> local Tower (`null`)
+ */
+export function resolveEffectiveTowerRemote(
+  repoRoot: string,
+  options: { readonly cliRemote?: string | null | undefined; readonly forceLocal?: boolean | undefined } = {}
+): TowerRemoteResolution {
+  const absRoot = path.resolve(repoRoot);
+  if (options.forceLocal) {
+    return { remote: null, configured: 'local', source: 'cli-local', mode: 'local' };
+  }
+  if (options.cliRemote !== undefined && options.cliRemote !== null && options.cliRemote.trim().length > 0) {
+    const r = interpretTowerRemoteSetting(options.cliRemote, absRoot);
+    return { remote: r, configured: options.cliRemote.trim(), source: 'cli', mode: r ? 'remote' : 'local' };
+  }
+  const envRaw = process.env['FBW_TOWER_REMOTE'];
+  if (envRaw !== undefined && envRaw.trim().length > 0) {
+    const r = interpretTowerRemoteSetting(envRaw, absRoot);
+    return { remote: r, configured: envRaw.trim(), source: 'env', mode: r ? 'remote' : 'local' };
+  }
+  const localCfg = readGitConfigKey(absRoot, TOWER_REMOTE_CONFIG_KEY, '--local');
+  if (localCfg !== null) {
+    const r = interpretTowerRemoteSetting(localCfg, absRoot);
+    return { remote: r, configured: localCfg, source: 'repo-config', mode: r ? 'remote' : 'local' };
+  }
+  const effectiveCfg = readGitConfigKey(absRoot, TOWER_REMOTE_CONFIG_KEY);
+  if (effectiveCfg !== null) {
+    const r = interpretTowerRemoteSetting(effectiveCfg, absRoot);
+    return { remote: r, configured: effectiveCfg, source: 'global-config', mode: r ? 'remote' : 'local' };
+  }
+  return { remote: null, configured: null, source: 'default-local', mode: 'local' };
+}
 const DEAD_PID_STALE_MS = 500;
 const LOCK_HEARTBEAT_MS = 5_000;
 const MAX_NOTAMS = 200;
@@ -627,28 +737,7 @@ export class GitRemoteCasTowerStore implements TowerStore {
   }
 
   private fetchRemoteOid(): string {
-    // Check whether remote has this exact ref via ls-remote first so missing ref is cleanly ""
-    let lsOut = '';
-    try {
-      lsOut = execFileSync('git', ['ls-remote', '--refs', this.remote, this.ref], {
-        cwd: this.repoRoot,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-      }).trim();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new FbwError('E_TOWER_CONFLICT', `Cannot reach Git remote "${this.remote}" for CAS Tower: ${msg}`);
-    }
-    if (!lsOut) return '';
-    let oid = '';
-    for (const line of lsOut.split(/\r?\n/)) {
-      const parts = line.trim().split(/\s+/);
-      if (parts[1] === this.ref && parts[0]) {
-        oid = parts[0];
-        break;
-      }
-    }
-    if (!/^[0-9a-f]{40,64}$/i.test(oid)) return '';
+    // Single network round-trip: fetch remote ref directly; treat missing ref cleanly as ""
     try {
       execFileSync('git', ['fetch', '--no-tags', '--quiet', this.remote, `+${this.ref}:${this.localTrackingRef}`], {
         cwd: this.repoRoot,
@@ -657,8 +746,21 @@ export class GitRemoteCasTowerStore implements TowerStore {
       });
       return git(['rev-parse', '--verify', this.localTrackingRef], this.repoRoot);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new FbwError('E_TOWER_CONFLICT', `Failed fetching remote CAS Tower ref ${this.remote}:${this.ref}: ${msg}`);
+      const e = err as { stderr?: Buffer | string; message?: string };
+      const stderr = String(e.stderr ?? e.message ?? '').trim();
+      if (/couldn't find remote ref|no matching remote head|remote ref does not exist/i.test(stderr)) {
+        try {
+          execFileSync('git', ['update-ref', '-d', this.localTrackingRef], {
+            cwd: this.repoRoot,
+            stdio: ['ignore', 'ignore', 'ignore'],
+          });
+        } catch {}
+        return '';
+      }
+      throw new FbwError(
+        'E_TOWER_CONFLICT',
+        `Cannot reach Git remote "${this.remote}" for CAS Tower (pass --local to work offline): ${stderr}`
+      );
     }
   }
 
@@ -732,16 +834,17 @@ export class GitRemoteCasTowerStore implements TowerStore {
   withTransaction<T>(fn: (state: TowerState) => { readonly state: TowerState; readonly result: T }): T {
     let lastError = 'CAS retry budget exhausted';
     for (let attempt = 1; attempt <= this.maxRetries; attempt += 1) {
+      // Fetch, parse, and domain callback fail fast (never retry unreachable remotes or ownership errors!)
+      const expectedOid = this.fetchRemoteOid();
+      const current = this.readStateFromCommit(expectedOid);
+      const { state: next, result } = fn(current);
+      // Fast path: read-only transaction (e.g., getStatus with 0 expired clearances) needs zero push!
+      if (next === current) {
+        return result;
+      }
+      const serialized = `${JSON.stringify(next, null, 2)}\n`;
+      const newCommitSha = this.buildStateCommit(expectedOid, serialized, next.seq);
       try {
-        const expectedOid = this.fetchRemoteOid();
-        const current = this.readStateFromCommit(expectedOid);
-        const { state: next, result } = fn(current);
-        // Fast path: read-only transaction (e.g., getStatus with 0 expired clearances) needs zero push!
-        if (next === current) {
-          return result;
-        }
-        const serialized = `${JSON.stringify(next, null, 2)}\n`;
-        const newCommitSha = this.buildStateCommit(expectedOid, serialized, next.seq);
         execFileSync(
           'git',
           [
@@ -765,8 +868,16 @@ export class GitRemoteCasTowerStore implements TowerStore {
         } catch {}
         return result;
       } catch (err) {
-        if (err instanceof FbwError && err.code !== 'E_TOWER_CONFLICT') throw err;
-        lastError = err instanceof Error ? err.message : String(err);
+        const e = err as { stderr?: Buffer | string; message?: string };
+        lastError = String(e.stderr ?? e.message ?? '').trim();
+        // Only retry on CAS lease race / non-fast-forward rejection; fail fast on auth/network errors
+        const isCasRace = /stale info|rejected|non-fast-forward|fetch first|failed to push some refs/i.test(lastError);
+        if (!isCasRace) {
+          throw new FbwError(
+            'E_TOWER_CONFLICT',
+            `Cannot push to Git remote "${this.remote}" for CAS Tower (pass --local to work offline): ${lastError}`
+          );
+        }
         if (attempt < this.maxRetries) {
           sleepSync(20 * attempt + Math.floor(Math.random() * 25));
         }
@@ -896,10 +1007,11 @@ export class ControlTower implements TowerController {
     readonly activeWaiters: TowerWaiter[];
     readonly waitersPruned: number;
   } {
+    const isRemote = this.store.kind === 'git-remote-cas';
     const active: TowerClearance[] = [];
     const expired: TowerClearance[] = [];
     for (const c of state.clearances) {
-      const deadHolder = typeof c.ownerPid === 'number' && c.ownerPid > 0 && !isPidAlive(c.ownerPid);
+      const deadHolder = isDeadOnCurrentHost(c.ownerPid, c.ownerHost, isRemote);
       if (c.expiresAtMs <= nowMs || deadHolder) expired.push(c);
       else active.push(c);
     }
@@ -907,7 +1019,7 @@ export class ControlTower implements TowerController {
     const activeWaiters: TowerWaiter[] = [];
     let waitersPruned = 0;
     for (const w of rawWaiters) {
-      if (w.expiresAtMs <= nowMs || !isPidAlive(w.pid)) {
+      if (w.expiresAtMs <= nowMs || isDeadOnCurrentHost(w.pid, w.host, isRemote)) {
         waitersPruned += 1;
       } else {
         activeWaiters.push(w);
@@ -1136,6 +1248,8 @@ export class ControlTower implements TowerController {
       const effectiveOwner = reqOwner ?? sameExisting?.owner ?? null;
       const effectiveOwnerPid =
         req.ownerPid !== undefined ? (req.ownerPid ?? null) : (sameExisting?.ownerPid ?? null);
+      const effectiveOwnerHost =
+        req.ownerHost?.trim() || (req.ownerPid !== undefined ? getCurrentHostId() : (sameExisting?.ownerHost ?? getCurrentHostId()));
       const clearance: TowerClearance = {
         id,
         flightId: req.flightId,
@@ -1150,6 +1264,7 @@ export class ControlTower implements TowerController {
         renewCount: sameExisting ? (sameExisting.renewCount ?? 0) + 1 : 0,
         ...(effectiveOwner ? { owner: effectiveOwner } : {}),
         ...(effectiveOwnerPid ? { ownerPid: effectiveOwnerPid } : {}),
+        ownerHost: effectiveOwnerHost,
         expiresAt: new Date(nowMs + ttlMs).toISOString(),
         expiresAtMs: nowMs + ttlMs,
         missionId: req.missionId ?? null,
@@ -1210,14 +1325,16 @@ export class ControlTower implements TowerController {
   private upsertWaiter(waiterId: string, flightId: string, zones: readonly string[], sinceMs: number): void {
     const nowMs = Date.now();
     const normZones = uniqueSorted(zones.map(normalizeZoneToken));
+    const waiterTtl = this.store.kind === 'git-remote-cas' ? REMOTE_WAITER_TTL_MS : WAITER_TTL_MS;
     const entry: TowerWaiter = {
       id: waiterId,
       flightId,
       zones: normZones.length > 0 ? normZones : ['__repo_all__'],
       pid: process.pid,
+      host: getCurrentHostId(),
       since: new Date(sinceMs).toISOString(),
       sinceMs,
-      expiresAtMs: nowMs + WAITER_TTL_MS,
+      expiresAtMs: nowMs + waiterTtl,
     };
     try {
       this.store.withTransaction((state) => {
@@ -1252,7 +1369,8 @@ export class ControlTower implements TowerController {
 
   async waitForClearance(req: TowerClearanceRequest, options: TowerWaitOptions = {}): Promise<TowerClearanceDecision> {
     const timeoutMs = Math.max(0, options.timeoutMs ?? 180_000);
-    const pollMs = Math.max(25, Math.min(options.pollMs ?? 400, 10_000));
+    const defaultPoll = this.store.kind === 'git-remote-cas' ? REMOTE_DEFAULT_POLL_MS : 400;
+    const pollMs = Math.max(25, Math.min(options.pollMs ?? defaultPoll, 10_000));
     const startedAt = Date.now();
     const deadline = startedAt + timeoutMs;
     const waiterId = `wtr-${crypto.randomBytes(5).toString('hex')}`;
@@ -1459,13 +1577,7 @@ export class ControlTower implements TowerController {
   handoffClearance(
     fromFlightId: string,
     toFlightId: string,
-    options: {
-      readonly owner?: string | null | undefined;
-      readonly toOwner?: string | null | undefined;
-      readonly toPid?: number | null | undefined;
-      readonly ttlMs?: number | undefined;
-      readonly force?: boolean | undefined;
-    } = {}
+    options: TowerHandoffOptions = {}
   ): TowerHandoffResult {
     if (!toFlightId || !SAFE_ID_RE.test(toFlightId)) {
       throw new FbwError('E_TOWER_CONFLICT', `Invalid Tower handoff target flightId "${String(toFlightId)}"`);
@@ -1529,6 +1641,7 @@ export class ControlTower implements TowerController {
         flightName: toFlightId,
         ...(nextOwner ? { owner: nextOwner } : { owner: undefined }),
         ...(nextPid ? { ownerPid: nextPid } : { ownerPid: undefined }),
+        ownerHost: options.ownerHost?.trim() || getCurrentHostId(),
         expiresAtMs: nowMs + effectiveTtl,
         expiresAt: new Date(nowMs + effectiveTtl).toISOString(),
       };
@@ -1617,6 +1730,7 @@ export class ControlTower implements TowerController {
         id: c.id,
         flightId: c.flightId,
         owner: c.owner ?? null,
+        ownerHost: c.ownerHost ?? null,
         zones: c.zones,
         expiresAt: c.expiresAt,
       })),
@@ -2291,7 +2405,12 @@ const FLEET_SKIP_DIRS = new Set<string>([
  */
 export function scanTowerFleet(
   rootDir: string,
-  options: { readonly pruneExpired?: boolean | undefined; readonly maxDepth?: number | undefined } = {}
+  options: {
+    readonly pruneExpired?: boolean | undefined;
+    readonly maxDepth?: number | undefined;
+    readonly remote?: string | null | undefined;
+    readonly forceLocal?: boolean | undefined;
+  } = {}
 ): TowerFleetEntry[] {
   const absRoot = path.resolve(rootDir);
   if (!fs.existsSync(absRoot)) return [];
@@ -2336,12 +2455,62 @@ export function scanTowerFleet(
   const nowMs = Date.now();
   const results: TowerFleetEntry[] = [];
   for (const repo of repos) {
+    const resolved = resolveEffectiveTowerRemote(repo, {
+      cliRemote: options.remote,
+      forceLocal: options.forceLocal,
+    });
+    if (resolved.remote) {
+      const remoteStore = new GitRemoteCasTowerStore(repo, { remote: resolved.remote });
+      try {
+        const state = options.pruneExpired ? new ControlTower(repo, remoteStore).getStatus() : remoteStore.readState();
+        const activeClearances = state.clearances.filter(
+          (c) => c.expiresAtMs > nowMs && !isDeadOnCurrentHost(c.ownerPid, c.ownerHost, true)
+        );
+        const activeWaiters = (state.waiters ?? []).filter(
+          (w) => w.expiresAtMs > nowMs && !isDeadOnCurrentHost(w.pid, w.host, true)
+        );
+        const freezeCount = state.notams.filter((n) => n.kind === 'FREEZE').length;
+        const hasState = state.seq > 0 || activeClearances.length > 0 || state.notams.length > 0 || activeWaiters.length > 0;
+        results.push({
+          repoRoot: resolveCanonicalRepoRoot(repo),
+          hasTowerState: hasState,
+          towerMode: 'remote',
+          remote: resolved.remote,
+          remoteError: null,
+          clearances: activeClearances,
+          waiters: activeWaiters,
+          notams: state.notams,
+          freezeCount,
+          seq: state.seq,
+          updatedAt: hasState ? state.updatedAt : null,
+        });
+      } catch (err) {
+        results.push({
+          repoRoot: resolveCanonicalRepoRoot(repo),
+          hasTowerState: false,
+          towerMode: 'remote',
+          remote: resolved.remote,
+          remoteError: err instanceof Error ? err.message : String(err),
+          clearances: [],
+          waiters: [],
+          notams: [],
+          freezeCount: 0,
+          seq: 0,
+          updatedAt: null,
+        });
+      }
+      continue;
+    }
+
     const store = new GitNativeTowerStore(repo);
     const hasTowerState = fs.existsSync(store.statePath);
     if (!hasTowerState) {
       results.push({
         repoRoot: resolveCanonicalRepoRoot(repo),
         hasTowerState: false,
+        towerMode: 'local',
+        remote: null,
+        remoteError: null,
         clearances: [],
         waiters: [],
         notams: [],
@@ -2352,15 +2521,19 @@ export function scanTowerFleet(
       continue;
     }
     const state = options.pruneExpired ? new ControlTower(repo, store).getStatus() : store.readState();
-    const activeClearances = state.clearances.filter((c) => {
-      const dead = typeof c.ownerPid === 'number' && c.ownerPid > 0 && !isPidAlive(c.ownerPid);
-      return c.expiresAtMs > nowMs && !dead;
-    });
-    const activeWaiters = (state.waiters ?? []).filter((w) => w.expiresAtMs > nowMs && isPidAlive(w.pid));
+    const activeClearances = state.clearances.filter(
+      (c) => c.expiresAtMs > nowMs && !isDeadOnCurrentHost(c.ownerPid, c.ownerHost, false)
+    );
+    const activeWaiters = (state.waiters ?? []).filter(
+      (w) => w.expiresAtMs > nowMs && !isDeadOnCurrentHost(w.pid, w.host, false)
+    );
     const freezeCount = state.notams.filter((n) => n.kind === 'FREEZE').length;
     results.push({
       repoRoot: state.repoRoot,
       hasTowerState: true,
+      towerMode: 'local',
+      remote: null,
+      remoteError: null,
       clearances: activeClearances,
       waiters: activeWaiters,
       notams: state.notams,

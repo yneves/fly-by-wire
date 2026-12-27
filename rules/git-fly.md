@@ -18,7 +18,7 @@ In every non-excluded Git repo, use `git fly` (`@yneves/fbw`) so concurrent sess
 ## Self-Coordinating Workflow (Zero Manual Lock Stalls)
 
 1. **Verify binary (fail closed):** Run `git fly --version`. If missing, STOP and tell the user to run `./scripts/install-git-fly.sh --agy`.
-2. **Claim narrow paths, never blanket folders:** Pass exact file paths or leaf dirs to `--zones` (e.g. `src/tower.ts,src/cli.ts`, NOT `src,docs,tests`). Use `git fly tower check <f1,f2>` for pre-edit checks and `git fly tower fleet --root <dir>` for multi-repo status.
+2. **Claim narrow paths, never blanket folders:** Pass exact files or leaf dirs to `--zones` (e.g. `src/tower.ts,src/cli.ts`, NOT `src,docs`). Use `tower check <f1,f2>`, `tower fleet --root <dir>`, and `tower remote auto --global` (`--local` offline) for multi-machine sync.
 3. **Wait & yield fairly — never starve peers:** `tower clear` waits automatically (`--wait --wait-timeout 180000`). If `tower renew` reports `[WAITERS]`, release promptly. **Never hold a parent clearance across subagents or run renew loops**—release first (or `git fly tower handoff <id> --to <child>`), and isolate mutating subagents via `git fly lane open` / separate git worktrees. Escalate only on `FREEZE` NOTAM or wait timeout.
 4. **Isolate parallel work & prove `.fbw` flights:** Parallel mutating subagents **MUST** claim disjoint paths in separate git worktrees (`git fly lane open|land|clean`). For `.fbw` flights with `fbw/repo.map.fbw`, run `git fly prove <flight.fbw> --envelope fbw/repo.envelope.fbw --map fbw/repo.map.fbw --repo . --strict-map`, execute via `git fly <flight.fbw> --tower --strict-map --require-proof --apply --lease-ttl 300000`, and check `git fly verify HEAD`.
 5. **Land atomically (`tower land` / `lane land`):** Never run `git add -A` in a dirty tree; use argv-safe landing (auto-releases, auto-aborts rebase conflicts, optional `--verify-cmd`/`--audit-hash` receipts):
@@ -28,7 +28,7 @@ In every non-excluded Git repo, use `git fly` (`@yneves/fbw`) so concurrent sess
 
 ## Hard Prohibitions
 
-- Never edit non-excluded Git repos without `git fly tower clear` / `lane open` / `tower run` / `tower land` (or `git fly run --tower`).
+- Never edit non-excluded Git repos without `tower clear` / `lane open` / `tower run` / `tower land` (or `git fly run --tower`).
 - Never claim blanket top-level dirs, hold clearances across subagents/builds, or run renew loops while waiters queue.
 - Never release another active session's clearance without user instruction, or run `--no-verify` / `--force` push on protected branches.
 - Never mutate `fbw-lock` or `envelope.lock` paths silently; escalate lock changes to the user.

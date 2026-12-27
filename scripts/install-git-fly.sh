@@ -18,6 +18,7 @@ INSTALL_CLAUDE=0
 INSTALL_CODEX=0
 REPO_RULES_TARGET=""
 INIT_TARGET=""
+TOWER_REMOTE=""
 UNINSTALL=0
 FORCE=0
 
@@ -38,6 +39,7 @@ Options:
   --all-rules           Install global rules for Antigravity, Claude Code, and Codex
   --repo-rules <repo>   Install shared rule into <repo>/.agents/rules/git-fly.md
   --init <repo>         Bootstrap <repo> with `git fly init --hooks --gitattributes`
+  --remote <origin|auto> Configure global `fbw.towerRemote` for multi-machine Tower sync
   --force               Overwrite existing unmanaged shims or rule files
   --uninstall           Remove installed shims and managed rule blocks/files
   -h, --help            Show this help message
@@ -92,6 +94,11 @@ while [[ $# -gt 0 ]]; do
     --init)
       [[ $# -ge 2 ]] || { echo "Error: --init requires a repo path" >&2; exit 2; }
       INIT_TARGET="$2"
+      shift 2
+      ;;
+    --remote)
+      [[ $# -ge 2 ]] || { echo "Error: --remote requires a remote name or 'auto'/'off'" >&2; exit 2; }
+      TOWER_REMOTE="$2"
       shift 2
       ;;
     --force)
@@ -325,6 +332,10 @@ fi
 if [[ -n "${INIT_TARGET}" ]]; then
   echo "Bootstrapping repository: ${INIT_TARGET}"
   PATH="${BIN_DIR}:${PATH}" git fly init --repo "${INIT_TARGET}" --hooks --gitattributes
+fi
+
+if [[ -n "${TOWER_REMOTE}" ]]; then
+  HOME="${TARGET_HOME}" PATH="${BIN_DIR}:${PATH}" git fly tower remote "${TOWER_REMOTE}" --global
 fi
 
 VERSION_OUT="$(PATH="${BIN_DIR}:${PATH}" git fly --version)"

@@ -47,7 +47,7 @@ interface CliOptions {
   wait: boolean;
   noWait: boolean;
   waitTimeoutMs: number;
-  pollMs: number;
+  pollMs: number | undefined;
   replace: string[];
   limit: number;
   flightFilter: string | null;
@@ -82,6 +82,9 @@ interface CliOptions {
   hooks: boolean;
   gitAttributes: boolean;
   remote: string | null;
+  forceLocal: boolean;
+  globalScope: boolean;
+  fetchNotes: boolean;
   towerRemote: string | null;
   allowOverride: boolean;
   noGitNotes: boolean;
@@ -139,7 +142,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     wait: false,
     noWait: false,
     waitTimeoutMs: 180_000,
-    pollMs: 400,
+    pollMs: undefined,
     replace: [],
     limit: 20,
     flightFilter: null,
@@ -174,6 +177,9 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     hooks: false,
     gitAttributes: false,
     remote: null,
+    forceLocal: false,
+    globalScope: false,
+    fetchNotes: false,
     towerRemote: null,
     allowOverride: false,
     noGitNotes: false,
@@ -376,6 +382,12 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     } else if (a === '--remote') {
       opts.remote = requireValue(a, i);
       i += 1;
+    } else if (a === '--local') {
+      opts.forceLocal = true;
+    } else if (a === '--global') {
+      opts.globalScope = true;
+    } else if (a === '--fetch-notes') {
+      opts.fetchNotes = true;
     } else if (a === '--tower-remote') {
       opts.towerRemote = requireValue(a, i);
       opts.tower = true;
@@ -758,7 +770,7 @@ Usage:
 Setup & Git Hooks:
   ${progName} init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir fbw] [--hooks] [--gitattributes] [--force] [--json]
   ${progName} hooks     install|status|uninstall|pre-commit|pre-push [--repo <dir>] [--out-dir fbw] [--gitattributes] [--remote origin] [--require-proof] [--strict-loc] [--force] [--json]
-  ${progName} verify    [rev-range] [--repo <dir>] [--envelope <env.fbw>] [--map <map.fbw>] [--out-dir fbw] [--require-proof] [--allow-override] [--json]
+  ${progName} verify    [rev-range] [--repo <dir>] [--remote <origin>] [--fetch-notes] [--envelope <env.fbw>] [--map <map.fbw>] [--out-dir fbw] [--require-proof] [--allow-override] [--json]
 
 Airspace Grounding & Formal Prover:
   ${progName} map-check <map.fbw> [--repo <dir>] [--strict] [--json]
@@ -770,8 +782,8 @@ Airspace Grounding & Formal Prover:
 Execution, Worktree Lanes, Control Tower & Multi-Repo Federation:
   ${progName} run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--tower] [--tower-remote origin] [--max-go-arounds <n>] [--lease-ttl <ms>] [--no-git-notes] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
   ${progName} trace     <flight-log.ndjson>
-  ${progName} lane      open|list|land|clean [id] [--zones z1,z2] [--base HEAD] [--message <msg>] [--verify-cmd <cmd>] [--audit-hash <h>] [--receipt] [--push] [--no-rebase] [--allow-large] [--keep-worktree] [--owner <tok>] [--pid <n>] [--bind-pid] [--lease-ttl <ms>] [--force] [--repo <dir>] [--json]
-  ${progName} tower     status|clear|renew|handoff|check|run|land|log|fleet|notam|release|serve [arg] [--repo <dir>] [--remote <origin>] [--root <dir>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--upstream u1,u2] [--replace id1,id2] [--owner <tok>] [--to <id>] [--to-owner <tok>] [--pid <n>] [--bind-pid] [--lease-ttl <ms>] [--max-hold <ms>] [--wait] [--no-wait] [--wait-timeout <ms>] [--poll-ms <ms>] [--message <msg>] [--verify-cmd <cmd>] [--audit-hash <h>] [--receipt] [--push] [--no-rebase] [--allow-large] [--limit <n>] [--flight <id>] [--prune-expired] [--all] [--max-depth <n>] [--strict] [--force] [--kind ADVISORY] [--json] [-- <cmd...>]
+  ${progName} lane      open|list|land|clean [id] [--zones z1,z2] [--base HEAD] [--message <msg>] [--verify-cmd <cmd>] [--audit-hash <h>] [--receipt] [--push] [--no-rebase] [--allow-large] [--keep-worktree] [--owner <tok>] [--pid <n>] [--bind-pid] [--lease-ttl <ms>] [--remote <origin>] [--local] [--force] [--repo <dir>] [--json]
+  ${progName} tower     status|clear|renew|handoff|check|run|land|log|fleet|remote|notam|release|serve [arg] [--repo <dir>] [--remote <origin>] [--local] [--global] [--root <dir>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--upstream u1,u2] [--replace id1,id2] [--owner <tok>] [--to <id>] [--to-owner <tok>] [--pid <n>] [--bind-pid] [--lease-ttl <ms>] [--max-hold <ms>] [--wait] [--no-wait] [--wait-timeout <ms>] [--poll-ms <ms>] [--message <msg>] [--verify-cmd <cmd>] [--audit-hash <h>] [--receipt] [--push] [--no-rebase] [--allow-large] [--limit <n>] [--flight <id>] [--prune-expired] [--all] [--max-depth <n>] [--strict] [--force] [--kind ADVISORY] [--json] [-- <cmd...>]
   ${progName} airspace  check|prove|compile|run <airspace.fbw|ir.json> [--root <dir>] [--out <file>] [--tla <dir>] [--smt <file.smt2>] [--adapter shell|dry-run] [--apply] [--no-soak] [--strict-map] [--require-proof] [--log <dir>] [--json]`);
 }
 
@@ -856,8 +868,24 @@ export async function main(
     }
 
     if (cmd === 'verify') {
-      const { verifyCommitRange } = await import('./git-native.ts');
+      const { fetchNotesFromRemote, verifyCommitRange } = await import('./git-native.ts');
       const range = positional[0] ?? 'HEAD';
+      if (opts.remote || opts.fetchNotes) {
+        const { resolveEffectiveTowerRemote } = await import('./tower.ts');
+        let resolved = resolveEffectiveTowerRemote(opts.repo, {
+          cliRemote: opts.remote,
+          forceLocal: opts.forceLocal,
+        });
+        if (!resolved.remote && opts.fetchNotes && !opts.forceLocal) {
+          resolved = resolveEffectiveTowerRemote(opts.repo, { cliRemote: 'auto' });
+        }
+        if (resolved.remote) {
+          const noteRes = fetchNotesFromRemote(opts.repo, resolved.remote);
+          if (!noteRes.ok && !opts.json) {
+            console.error(`[git-fly verify] WARN: failed fetching refs/notes/fbw from ${resolved.remote}: ${noteRes.error ?? 'unknown error'}`);
+          }
+        }
+      }
       const policy = await loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDir);
       const res = verifyCommitRange(opts.repo, range, {
         locks: policy.locks,
@@ -948,8 +976,11 @@ export async function main(
             stdinText = undefined;
           }
         }
+        const { resolveEffectiveTowerRemote } = await import('./tower.ts');
+        const effectiveRemote =
+          resolveEffectiveTowerRemote(opts.repo, { cliRemote: opts.remote, forceLocal: opts.forceLocal }).remote ?? undefined;
         const res = runPrePushGuard(opts.repo, {
-          remote: opts.remote ?? undefined,
+          remote: effectiveRemote,
           locks: policy.locks,
           measureLoc: policy.measureLoc,
           compiledMap: policy.compiledMap,
@@ -977,6 +1008,33 @@ export async function main(
 
     const effectiveOwner = opts.owner ?? (process.env['FBW_SESSION_ID']?.trim() || null);
     const effectivePid = opts.pid ?? (opts.bindPid ? process.pid : undefined);
+    const resolvePushRemote = (repoDir: string, towerRemote: string | null): string | null => {
+      if (towerRemote) return towerRemote;
+      try {
+        const br = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+          cwd: repoDir,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+        if (br && br !== 'HEAD') {
+          const brRemote = execFileSync('git', ['config', '--get', `branch.${br}.remote`], {
+            cwd: repoDir,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+          }).trim();
+          if (brRemote) return brRemote;
+        }
+      } catch {}
+      try {
+        const originUrl = execFileSync('git', ['config', '--get', 'remote.origin.url'], {
+          cwd: repoDir,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+        if (originUrl) return 'origin';
+      } catch {}
+      return null;
+    };
 
     if (cmd === 'lane') {
       const {
@@ -984,13 +1042,18 @@ export async function main(
         GitRemoteCasTowerStore,
         isBlanketTopLevelZone,
         resolveCanonicalRepoRoot,
+        resolveEffectiveTowerRemote,
         validateLaneId,
         WorktreeLaneRegistry,
       } = await import('./tower.ts');
       const sub = firstTarget ?? 'list';
       const canonicalRepo = resolveCanonicalRepoRoot(opts.repo);
-      const tower = opts.remote
-        ? new ControlTower(canonicalRepo, new GitRemoteCasTowerStore(canonicalRepo, { remote: opts.remote }))
+      const resolvedTowerRemote = resolveEffectiveTowerRemote(canonicalRepo, {
+        cliRemote: opts.remote,
+        forceLocal: opts.forceLocal,
+      });
+      const tower = resolvedTowerRemote.remote
+        ? new ControlTower(canonicalRepo, new GitRemoteCasTowerStore(canonicalRepo, { remote: resolvedTowerRemote.remote }))
         : new ControlTower(canonicalRepo);
       const registry = new WorktreeLaneRegistry(canonicalRepo);
 
@@ -1314,13 +1377,25 @@ export async function main(
                 landedAt: new Date().toISOString(),
               });
             }
+            let notesSynced = false;
             if (opts.push) {
               const pushRes = runGitIn(canonicalRepo, ['push'], !opts.json, extraEnv);
               if (!pushRes.ok) {
                 return { ok: false as const, step: 'git push', aborted: false, error: pushRes.stderr || pushRes.stdout };
               }
+              if (finalSha && wantReceipt && !opts.noGitNotes) {
+                const pushRemote = resolvePushRemote(canonicalRepo, resolvedTowerRemote.remote);
+                if (pushRemote) {
+                  const { syncNotesWithRemote } = await import('./git-native.ts');
+                  const syncRes = syncNotesWithRemote(canonicalRepo, pushRemote);
+                  notesSynced = syncRes.ok && syncRes.pushed;
+                  if (!syncRes.ok && !opts.json) {
+                    console.error(`[git-fly lane land] WARN: failed syncing refs/notes/fbw to ${pushRemote}: ${syncRes.error ?? 'unknown error'}`);
+                  }
+                }
+              }
             }
-            return { ok: true as const, sha: finalSha };
+            return { ok: true as const, sha: finalSha, notesSynced };
           });
 
           if (!landResult.ok) {
@@ -1340,14 +1415,22 @@ export async function main(
           if (opts.json) {
             console.log(
               JSON.stringify(
-                { ok: true, lane: laneId, sha: landedSha, zones, receipt: wantReceipt && !opts.noGitNotes, pushed: opts.push },
+                {
+                  ok: true,
+                  lane: laneId,
+                  sha: landedSha,
+                  zones,
+                  receipt: wantReceipt && !opts.noGitNotes,
+                  notesSynced: landResult.notesSynced,
+                  pushed: opts.push,
+                },
                 null,
                 2
               )
             );
           } else {
             console.log(
-              `[LANE LANDED] id=${laneId}  sha=${landedSha?.slice(0, 8) ?? 'unknown'}  zones=[${zones.join(', ')}]${opts.push ? '  pushed=true' : ''}`
+              `[LANE LANDED] id=${laneId}  sha=${landedSha?.slice(0, 8) ?? 'unknown'}  zones=[${zones.join(', ')}]${opts.push ? '  pushed=true' : ''}${landResult.notesSynced ? '  notes=synced' : ''}`
             );
           }
           return 0;
@@ -1366,43 +1449,109 @@ export async function main(
     }
 
     if (cmd === 'tower') {
-      const { ControlTower, GitRemoteCasTowerStore, isBlanketTopLevelZone, scanTowerFleet, startTowerServer } = await import(
-        './tower.ts'
-      );
+      const {
+        ControlTower,
+        getCurrentHostId,
+        GitRemoteCasTowerStore,
+        isBlanketTopLevelZone,
+        resolveEffectiveTowerRemote,
+        scanTowerFleet,
+        startTowerServer,
+        validateGitRemoteName,
+      } = await import('./tower.ts');
       const sub = firstTarget ?? 'status';
+      const localHost = getCurrentHostId();
+
+      if (sub === 'remote') {
+        const arg = positional[1]?.trim() ?? '';
+        const scopeFlag = opts.globalScope ? '--global' : '--local';
+        if (arg) {
+          const lower = arg.toLowerCase();
+          if (lower === 'off' || lower === 'none' || lower === 'local' || lower === 'false') {
+            if (opts.globalScope) {
+              try {
+                execFileSync('git', ['config', '--global', '--unset-all', 'fbw.towerRemote'], {
+                  cwd: process.cwd(),
+                  stdio: ['ignore', 'pipe', 'pipe'],
+                });
+              } catch {
+                // Already unset (exit code 5) is idempotent
+              }
+            } else {
+              // Persist an explicit repo-local `off` override so it shadows any global `fbw.towerRemote`
+              execFileSync('git', ['config', '--local', 'fbw.towerRemote', 'off'], {
+                cwd: opts.repo,
+                stdio: ['ignore', 'pipe', 'pipe'],
+              });
+            }
+          } else {
+            const val = lower === 'auto' ? 'auto' : validateGitRemoteName(arg);
+            execFileSync('git', ['config', scopeFlag, 'fbw.towerRemote', val], {
+              cwd: opts.globalScope ? process.cwd() : opts.repo,
+              stdio: ['ignore', 'pipe', 'pipe'],
+            });
+          }
+        }
+        const resolved = resolveEffectiveTowerRemote(opts.repo, {
+          cliRemote: opts.remote,
+          forceLocal: opts.forceLocal,
+        });
+        if (opts.json) {
+          console.log(JSON.stringify({ ok: true, scope: opts.globalScope ? 'global' : 'local', ...resolved }, null, 2));
+        } else {
+          console.log(
+            `TOWER REMOTE  mode=${resolved.mode}  remote=${resolved.remote ?? 'none'}  configured=${resolved.configured ?? 'none'}  source=${resolved.source}`
+          );
+        }
+        return 0;
+      }
+
       if (sub === 'fleet') {
         const rootDir = opts.root ?? opts.repo;
         const entries = scanTowerFleet(rootDir, {
           pruneExpired: opts.pruneExpired,
           maxDepth: opts.maxDepth,
+          remote: opts.remote,
+          forceLocal: opts.forceLocal,
         });
-        const shown = opts.all ? entries : entries.filter((e) => e.hasTowerState || e.clearances.length > 0 || e.waiters.length > 0);
+        const shown = opts.all
+          ? entries
+          : entries.filter((e) => e.hasTowerState || e.clearances.length > 0 || e.waiters.length > 0 || Boolean(e.remoteError));
         if (opts.json) {
           console.log(JSON.stringify({ root: path.resolve(rootDir), totalRepos: entries.length, repos: shown }, null, 2));
         } else {
           console.log(`TOWER FLEET  root=${path.resolve(rootDir)}  scanned=${entries.length}  shown=${shown.length}`);
           for (const e of shown) {
             const flag = e.freezeCount > 0 ? `  FREEZE=${e.freezeCount}` : '';
+            const modeTag = e.towerMode === 'remote' && e.remote ? `  remote=${e.remote}` : '';
+            const errTag = e.remoteError ? `  ERR=${e.remoteError}` : '';
             console.log(
-              `  ${e.repoRoot}  clearances=${e.clearances.length}  waiters=${e.waiters.length}  notams=${e.notams.length}${flag}  seq=${e.seq}`
+              `  ${e.repoRoot}  clearances=${e.clearances.length}  waiters=${e.waiters.length}  notams=${e.notams.length}${modeTag}${flag}  seq=${e.seq}${errTag}`
             );
             for (const c of e.clearances) {
-              console.log(`    [CLEARED] ${c.id}  flight=${c.flightId}${c.owner ? `  owner=${c.owner}` : ''}  zones=[${c.zones.join(', ')}]  expires=${c.expiresAt}`);
+              const hostTag = c.ownerHost && c.ownerHost !== localHost ? `@${c.ownerHost}` : '';
+              console.log(`    [CLEARED] ${c.id}  flight=${c.flightId}${hostTag}${c.owner ? `  owner=${c.owner}` : ''}  zones=[${c.zones.join(', ')}]  expires=${c.expiresAt}`);
             }
             for (const w of e.waiters) {
-              console.log(`    [WAITING] ${w.id}  flight=${w.flightId}  zones=[${w.zones.join(', ')}]  pid=${w.pid}`);
+              const hostTag = w.host && w.host !== localHost ? `@${w.host}` : '';
+              console.log(`    [WAITING] ${w.id}  flight=${w.flightId}${hostTag}  zones=[${w.zones.join(', ')}]  pid=${w.pid}`);
             }
           }
         }
         return 0;
       }
 
-      const tower = opts.remote
-        ? new ControlTower(opts.repo, new GitRemoteCasTowerStore(opts.repo, { remote: opts.remote }))
+      const resolvedTowerRemote = resolveEffectiveTowerRemote(opts.repo, {
+        cliRemote: opts.remote,
+        forceLocal: opts.forceLocal,
+      });
+      const tower = resolvedTowerRemote.remote
+        ? new ControlTower(opts.repo, new GitRemoteCasTowerStore(opts.repo, { remote: resolvedTowerRemote.remote }))
         : new ControlTower(opts.repo);
       const formatBlockerSummary = (
         blockers: ReadonlyArray<{
           readonly flightId: string;
+          readonly ownerHost?: string | null | undefined;
           readonly expiresAt: string;
           readonly acquiredAt: string;
           readonly initialAcquiredAtMs?: number | undefined;
@@ -1414,7 +1563,8 @@ export async function main(
             const startMs = b.initialAcquiredAtMs ?? (Date.parse(b.acquiredAt) || now);
             const heldSec = Math.max(0, Math.round((now - startMs) / 1000));
             const expShort = b.expiresAt.length >= 19 ? `${b.expiresAt.slice(11, 19)}Z` : b.expiresAt;
-            return `${b.flightId}(expires=${expShort}, held=${heldSec}s)`;
+            const hostTag = b.ownerHost && b.ownerHost !== localHost ? `@${b.ownerHost}` : '';
+            return `${b.flightId}${hostTag}(expires=${expShort}, held=${heldSec}s)`;
           })
           .join(', ');
       };
@@ -1459,8 +1609,9 @@ export async function main(
           console.log(JSON.stringify(state, null, 2));
         } else {
           const waiterPart = activeWaiters.length > 0 ? `  waiters=${activeWaiters.length}` : '';
+          const modePart = resolvedTowerRemote.remote ? `  remote=${resolvedTowerRemote.remote}` : '';
           console.log(
-            `TOWER STATUS  repo=${state.repoRoot}  clearances=${state.clearances.length}  notams=${state.notams.length}${waiterPart}  seq=${state.seq}`
+            `TOWER STATUS  repo=${state.repoRoot}${modePart}  clearances=${state.clearances.length}  notams=${state.notams.length}${waiterPart}  seq=${state.seq}`
           );
           const now = Date.now();
           for (const c of state.clearances) {
@@ -1468,12 +1619,14 @@ export async function main(
             const heldSec = Math.max(0, Math.round((now - startMs) / 1000));
             const renews = c.renewCount ?? 0;
             const ownerPart = c.owner ? `  owner=${c.owner}` : '';
+            const hostTag = c.ownerHost && c.ownerHost !== localHost ? `@${c.ownerHost}` : '';
             const meta = renews > 0 ? `  held=${heldSec}s  renews=${renews}` : `  held=${heldSec}s`;
-            console.log(`  [CLEARED] ${c.id}  flight=${c.flightId}${ownerPart}  zones=[${c.zones.join(', ')}]  expires=${c.expiresAt}${meta}`);
+            console.log(`  [CLEARED] ${c.id}  flight=${c.flightId}${hostTag}${ownerPart}  zones=[${c.zones.join(', ')}]  expires=${c.expiresAt}${meta}`);
           }
           for (const w of activeWaiters) {
             const waitSec = Math.max(0, Math.round((now - w.sinceMs) / 1000));
-            console.log(`  [WAITING] ${w.id}  flight=${w.flightId}  zones=[${w.zones.join(', ')}]  pid=${w.pid}  waiting=${waitSec}s`);
+            const hostTag = w.host && w.host !== localHost ? `@${w.host}` : '';
+            console.log(`  [WAITING] ${w.id}  flight=${w.flightId}${hostTag}  zones=[${w.zones.join(', ')}]  pid=${w.pid}  waiting=${waitSec}s`);
           }
           for (const n of state.notams.slice(-5)) {
             console.log(`  [NOTAM ${n.kind}] ${n.id}  zones=[${n.zones.join(', ')}]  ${n.summary}`);
@@ -1927,6 +2080,7 @@ export async function main(
               landedAt: new Date().toISOString(),
             });
           }
+          let notesSynced = false;
           if (opts.push) {
             const pushRes = runGitStep(['push'], !opts.json);
             if (!pushRes.ok) {
@@ -1934,17 +2088,38 @@ export async function main(
               else if (pushRes.stderr) console.error(pushRes.stderr.trim());
               return 1;
             }
+            if (landedSha && wantReceipt && !opts.noGitNotes) {
+              const pushRemote = resolvePushRemote(opts.repo, resolvedTowerRemote.remote);
+              if (pushRemote) {
+                const { syncNotesWithRemote } = await import('./git-native.ts');
+                const syncRes = syncNotesWithRemote(opts.repo, pushRemote);
+                notesSynced = syncRes.ok && syncRes.pushed;
+                if (!syncRes.ok && !opts.json) {
+                  console.error(`[git-fly tower land] WARN: failed syncing refs/notes/fbw to ${pushRemote}: ${syncRes.error ?? 'unknown error'}`);
+                }
+              }
+            }
           }
           if (opts.json) {
             console.log(
               JSON.stringify(
-                { ok: true, flightId, sha: landedSha, zones: opts.zones, receipt: wantReceipt && !opts.noGitNotes, pushed: opts.push },
+                {
+                  ok: true,
+                  flightId,
+                  sha: landedSha,
+                  zones: opts.zones,
+                  receipt: wantReceipt && !opts.noGitNotes,
+                  notesSynced,
+                  pushed: opts.push,
+                },
                 null,
                 2
               )
             );
           } else {
-            console.log(`[LANDED] flight=${flightId}  sha=${landedSha?.slice(0, 8) ?? 'unknown'}  zones=[${opts.zones.join(', ')}]${opts.push ? '  pushed=true' : ''}`);
+            console.log(
+              `[LANDED] flight=${flightId}  sha=${landedSha?.slice(0, 8) ?? 'unknown'}  zones=[${opts.zones.join(', ')}]${opts.push ? '  pushed=true' : ''}${notesSynced ? '  notes=synced' : ''}`
+            );
           }
           return 0;
         } finally {
@@ -2005,7 +2180,7 @@ export async function main(
       }
       throw new FbwError(
         'E_CLI',
-        `Unknown tower subcommand "${sub}" (expected status, clear, renew, handoff, check, run, land, log, fleet, notam, release, serve)`
+        `Unknown tower subcommand "${sub}" (expected status, clear, renew, handoff, check, run, land, log, fleet, remote, notam, release, serve)`
       );
     }
 
@@ -2354,8 +2529,18 @@ export async function main(
     }
 
     if (cmd === 'run') {
-      const [{ runFlight }, { renderTrace }] = await Promise.all([import('./runtime.ts'), import('./trace.ts')]);
+      const [{ runFlight }, { renderTrace }, { resolveEffectiveTowerRemote }] = await Promise.all([
+        import('./runtime.ts'),
+        import('./trace.ts'),
+        import('./tower.ts'),
+      ]);
       const { ir, compiledMap } = await loadFlightOrIr(firstTarget, opts);
+      const effectiveTowerRemote = opts.tower
+        ? resolveEffectiveTowerRemote(opts.repo, {
+            cliRemote: opts.towerRemote ?? opts.remote,
+            forceLocal: opts.forceLocal,
+          }).remote
+        : null;
       const result = await runFlight(ir, {
         repoRoot: opts.repo,
         compiledMap,
@@ -2367,7 +2552,7 @@ export async function main(
         applyToRepo: opts.applyToRepo,
         enforceStale: opts.enforceStale,
         tower: opts.tower ? 'local' : null,
-        towerRemote: opts.towerRemote,
+        towerRemote: effectiveTowerRemote,
         gitNotes: !opts.noGitNotes,
         maxGoArounds: opts.maxGoArounds,
         leaseTtlMs: opts.leaseTtlMs,

@@ -1375,6 +1375,7 @@ export interface TowerClearance {
   readonly renewCount?: number | undefined;
   readonly owner?: string | null | undefined;
   readonly ownerPid?: number | null | undefined;
+  readonly ownerHost?: string | null | undefined;
   readonly expiresAt: string;
   readonly expiresAtMs: number;
   readonly missionId: string | null;
@@ -1395,12 +1396,31 @@ export interface WorktreeLaneRecord {
 export interface TowerFleetEntry {
   readonly repoRoot: string;
   readonly hasTowerState: boolean;
+  readonly towerMode?: 'local' | 'remote' | undefined;
+  readonly remote?: string | null | undefined;
+  readonly remoteError?: string | null | undefined;
   readonly clearances: TowerClearance[];
   readonly waiters: TowerWaiter[];
   readonly notams: TowerNotam[];
   readonly freezeCount: number;
   readonly seq: number;
   readonly updatedAt: string | null;
+}
+
+export interface TowerRemoteResolution {
+  readonly remote: string | null;
+  readonly configured: string | null;
+  readonly source: 'cli-local' | 'cli' | 'env' | 'repo-config' | 'global-config' | 'default-local';
+  readonly mode: 'local' | 'remote';
+}
+
+export interface NotesSyncResult {
+  readonly ok: boolean;
+  readonly remote: string;
+  readonly fetched: boolean;
+  readonly merged: boolean;
+  readonly pushed: boolean;
+  readonly error?: string | undefined;
 }
 
 export interface TowerPathCheckResult {
@@ -1412,9 +1432,19 @@ export interface TowerPathCheckResult {
     readonly id: string;
     readonly flightId: string;
     readonly owner: string | null;
+    readonly ownerHost?: string | null | undefined;
     readonly zones: string[];
     readonly expiresAt: string;
   }>;
+}
+
+export interface TowerHandoffOptions {
+  readonly owner?: string | null | undefined;
+  readonly toOwner?: string | null | undefined;
+  readonly toPid?: number | null | undefined;
+  readonly ownerHost?: string | null | undefined;
+  readonly ttlMs?: number | undefined;
+  readonly force?: boolean | undefined;
 }
 
 export interface TowerHandoffResult {
@@ -1429,6 +1459,7 @@ export interface TowerWaiter {
   readonly flightId: string;
   readonly zones: string[];
   readonly pid: number;
+  readonly host?: string | null | undefined;
   readonly since: string;
   readonly sinceMs: number;
   readonly expiresAtMs: number;
@@ -1496,6 +1527,7 @@ export interface TowerClearanceRequest {
   readonly replaceFlightIds?: readonly string[] | undefined;
   readonly owner?: string | null | undefined;
   readonly ownerPid?: number | null | undefined;
+  readonly ownerHost?: string | null | undefined;
   readonly forceReplace?: boolean | undefined;
 }
 

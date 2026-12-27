@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ControlTower, FBW_VERSION, GitNativeTowerStore, isBlanketTopLevelZone } from '../src/index.ts';
+import { ControlTower, FBW_VERSION, GitNativeTowerStore, GitRemoteCasTowerStore, isBlanketTopLevelZone } from '../src/index.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const RULE_PATH = path.join(REPO_ROOT, 'rules', 'git-fly.md');
@@ -1319,5 +1319,415 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
         expect(mods, `Command "${cliArgs.join(' ')}" eagerly loaded ${forbidden}`).not.toContain(forbidden);
       }
     }
+  });
+
+  it('coordinates end-to-end across two machines (Studio <-> MBP) over a shared remote: host-scoped PID safety, tower remote auto/local precedence, concurrent refs/notes/fbw merge, and remote fleet', () => {
+    const cliBin = path.join(REPO_ROOT, 'bin', 'git-fly.ts');
+    const root = makeTempDir('git-fly-multi-host-');
+    const bareRemote = path.join(root, 'origin.git');
+    const studioRepo = path.join(root, 'studio-clone');
+    const mbpRepo = path.join(root, 'mbp-clone');
+    const localOnlyRepo = path.join(root, 'scratch-local');
+
+    execFileSync('git', ['init', '--bare', '-b', 'main', bareRemote], { stdio: 'pipe' });
+    execFileSync('git', ['clone', bareRemote, studioRepo], { stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'studio@example.com'], { cwd: studioRepo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Studio'], { cwd: studioRepo, stdio: 'pipe' });
+    fs.mkdirSync(path.join(studioRepo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(studioRepo, 'src', 'a.ts'), 'export const a = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(studioRepo, 'src', 'b.ts'), 'export const b = 1;\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: studioRepo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: studioRepo, stdio: 'pipe' });
+    execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: studioRepo, stdio: 'pipe' });
+
+    execFileSync('git', ['clone', bareRemote, mbpRepo], { stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'mbp@example.com'], { cwd: mbpRepo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'MBP'], { cwd: mbpRepo, stdio: 'pipe' });
+
+    fs.mkdirSync(localOnlyRepo, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: localOnlyRepo, stdio: 'pipe' });
+
+    const studioEnv = { ...process.env, FBW_HOST_ID: 'host-studio' };
+    const mbpEnv = { ...process.env, FBW_HOST_ID: 'host-mbp' };
+
+    // 1. Configure `git fly tower remote origin` on Studio and `auto` on MBP; verify precedence & local-only fallback
+    const studioCfg = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'remote', 'origin', '--repo', studioRepo, '--json'], {
+        encoding: 'utf8',
+        env: studioEnv,
+      })
+    ) as { ok: boolean; mode: string; remote: string | null; source: string };
+    expect(studioCfg).toMatchObject({ ok: true, mode: 'remote', remote: 'origin', source: 'repo-config' });
+
+    const mbpCfg = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'remote', 'auto', '--repo', mbpRepo, '--json'], {
+        encoding: 'utf8',
+        env: mbpEnv,
+      })
+    ) as { ok: boolean; mode: string; remote: string | null; source: string };
+    expect(mbpCfg).toMatchObject({ ok: true, mode: 'remote', remote: 'origin', source: 'repo-config' });
+
+    // Local-only repo without `origin` resolves `auto` -> local cleanly
+    const scratchAuto = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'remote', '--repo', localOnlyRepo, '--json'], {
+        encoding: 'utf8',
+        env: { ...mbpEnv, FBW_TOWER_REMOTE: 'auto' },
+      })
+    ) as { mode: string; remote: string | null; source: string };
+    expect(scratchAuto).toMatchObject({ mode: 'local', remote: null, source: 'env' });
+
+    // `--local` overrides repo-config remote for offline work
+    const localOverride = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'remote', '--local', '--repo', studioRepo, '--json'], {
+        encoding: 'utf8',
+        env: studioEnv,
+      })
+    ) as { mode: string; remote: string | null; source: string };
+    expect(localOverride).toMatchObject({ mode: 'local', remote: null, source: 'cli-local' });
+
+    // 2. Cross-host PID safety: Studio claims src/a.ts with a PID that does NOT exist on MBP (`99999998`, host=host-studio)
+    // MBP MUST NOT reap Studio's clearance, MUST get HOLD on src/a.ts, and MUST get CLEARED on disjoint src/b.ts!
+    const studioClr = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'tower', 'clear', 'studio-edit', '--zones', 'src/a.ts', '--pid', '99999998', '--owner', 'sess-studio', '--lease-ttl', '60000', '--repo', studioRepo, '--json'],
+        { encoding: 'utf8', env: studioEnv }
+      )
+    ) as { decision: string; clearance: { ownerHost: string; ownerPid: number } };
+    expect(studioClr.decision).toBe('CLEARED');
+    expect(studioClr.clearance.ownerHost).toBe('host-studio');
+    expect(studioClr.clearance.ownerPid).toBe(99999998);
+
+    // MBP reads remote Tower (auto-resolved via repo config, zero `--remote` flag needed!) -> Studio's clearance stays ALIVE!
+    const mbpStatus = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'status', '--repo', mbpRepo, '--json'], {
+        encoding: 'utf8',
+        env: mbpEnv,
+      })
+    ) as { clearances: Array<{ flightId: string; ownerHost: string }> };
+    expect(mbpStatus.clearances).toHaveLength(1);
+    expect(mbpStatus.clearances[0]?.flightId).toBe('studio-edit');
+    expect(mbpStatus.clearances[0]?.ownerHost).toBe('host-studio');
+
+    // MBP overlapping claim on src/a.ts MUST HOLD (no-wait) and mention @host-studio in text output!
+    const mbpHold = spawnSync(
+      process.execPath,
+      [cliBin, 'tower', 'clear', 'mbp-overlap', '--zones', 'src/a.ts', '--no-wait', '--repo', mbpRepo],
+      { encoding: 'utf8', env: mbpEnv }
+    );
+    expect(mbpHold.status).toBe(1);
+    expect(mbpHold.stderr).toContain('studio-edit@host-studio');
+
+    // MBP disjoint claim on src/b.ts MUST succeed in parallel!
+    const mbpClr = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'tower', 'clear', 'mbp-edit', '--zones', 'src/b.ts', '--owner', 'sess-mbp', '--lease-ttl', '60000', '--repo', mbpRepo, '--json'],
+        { encoding: 'utf8', env: mbpEnv }
+      )
+    ) as { decision: string; clearance: { ownerHost: string } };
+    expect(mbpClr.decision).toBe('CLEARED');
+    expect(mbpClr.clearance.ownerHost).toBe('host-mbp');
+
+    // Same-host dead PID IS reaped: when Studio itself checks status, its own dead PID `99999998` IS reaped while MBP's live clearance stays!
+    const studioStatusAfter = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'status', '--repo', studioRepo, '--json'], {
+        encoding: 'utf8',
+        env: studioEnv,
+      })
+    ) as { clearances: Array<{ flightId: string; ownerHost: string }> };
+    expect(studioStatusAfter.clearances).toHaveLength(1);
+    expect(studioStatusAfter.clearances[0]?.flightId).toBe('mbp-edit');
+    expect(studioStatusAfter.clearances[0]?.ownerHost).toBe('host-mbp');
+
+    // 3. Remote-aware `tower fleet` shows MBP's remote clearance from Studio's scan (and `--local` stays local)
+    const fleetRemote = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'fleet', '--root', root, '--json'], {
+        encoding: 'utf8',
+        env: studioEnv,
+      })
+    ) as { repos: Array<{ repoRoot: string; towerMode: string; remote: string | null; clearances: Array<{ flightId: string }> }> };
+    const studioEntry = fleetRemote.repos.find((r) => r.repoRoot.endsWith('studio-clone'));
+    expect(studioEntry?.towerMode).toBe('remote');
+    expect(studioEntry?.remote).toBe('origin');
+    expect(studioEntry?.clearances.map((c) => c.flightId)).toContain('mbp-edit');
+
+    const fleetLocal = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'fleet', '--root', root, '--local', '--all', '--json'], {
+        encoding: 'utf8',
+        env: studioEnv,
+      })
+    ) as { repos: Array<{ towerMode: string; remote: string | null }> };
+    expect(fleetLocal.repos.every((r) => r.towerMode === 'local' && r.remote === null)).toBe(true);
+
+    // 4. End-to-end concurrent landing + `refs/notes/fbw` auto-sync + cross-host `git fly verify HEAD --remote origin`
+    // Studio lands src/a.ts via `tower land --push --receipt`
+    fs.writeFileSync(path.join(studioRepo, 'src', 'a.ts'), 'export const a = 2;\n', 'utf8');
+    const studioLand = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          cliBin,
+          'tower',
+          'land',
+          'studio-land-1',
+          '--zones',
+          'src/a.ts',
+          '--message',
+          'feat(a): update from studio',
+          '--receipt',
+          '--audit-hash',
+          'aaaa1111bbbb',
+          '--push',
+          '--repo',
+          studioRepo,
+          '--json',
+        ],
+        { encoding: 'utf8', env: studioEnv }
+      )
+    ) as { ok: boolean; pushed: boolean; notesSynced: boolean; sha: string };
+    expect(studioLand.ok).toBe(true);
+    expect(studioLand.pushed).toBe(true);
+    expect(studioLand.notesSynced).toBe(true);
+
+    // Release MBP's earlier `mbp-edit` clearance before opening a lane on src/b.ts
+    execFileSync(process.execPath, [cliBin, 'tower', 'release', 'mbp-edit', '--owner', 'sess-mbp', '--repo', mbpRepo], {
+      encoding: 'utf8',
+      env: mbpEnv,
+    });
+
+    // MBP opens a lane on src/b.ts, edits in isolated worktree, and lands via `lane land --push --receipt`
+    // (automatically rebases onto Studio's pushed commit, merges & pushes `refs/notes/fbw` without non-FF conflict!)
+    const mbpLaneOpen = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'lane', 'open', 'mbp-lane-b', '--zones', 'src/b.ts', '--owner', 'sess-mbp', '--repo', mbpRepo, '--json'],
+        { encoding: 'utf8', env: mbpEnv }
+      )
+    ) as { ok: boolean; lane: { worktreePath: string } };
+    expect(mbpLaneOpen.ok).toBe(true);
+    fs.writeFileSync(path.join(mbpLaneOpen.lane.worktreePath, 'src', 'b.ts'), 'export const b = 2;\n', 'utf8');
+    const mbpLaneLand = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          cliBin,
+          'lane',
+          'land',
+          'mbp-lane-b',
+          '--message',
+          'feat(b): update from mbp lane',
+          '--receipt',
+          '--audit-hash',
+          'cccc2222dddd',
+          '--owner',
+          'sess-mbp',
+          '--push',
+          '--repo',
+          mbpRepo,
+          '--json',
+        ],
+        { encoding: 'utf8', env: mbpEnv }
+      )
+    ) as { ok: boolean; pushed: boolean; notesSynced: boolean };
+    expect(mbpLaneLand.ok).toBe(true);
+    expect(mbpLaneLand.pushed).toBe(true);
+    expect(mbpLaneLand.notesSynced).toBe(true);
+
+    // Studio pulls MBP's commit and verifies BOTH commits' receipts via `git fly verify HEAD~1..HEAD --remote origin`!
+    execFileSync('git', ['pull', '--rebase'], { cwd: studioRepo, stdio: 'pipe' });
+    const verifiedBoth = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'verify', 'HEAD~2..HEAD', '--remote', 'origin', '--repo', studioRepo, '--json'],
+        { encoding: 'utf8', env: studioEnv }
+      )
+    ) as { ok: boolean; commitsChecked: number; results: Array<{ ok: boolean; hasNote: boolean; receipt?: { auditHash: string } }> };
+    expect(verifiedBoth.ok).toBe(true);
+    expect(verifiedBoth.commitsChecked).toBe(2);
+    expect(verifiedBoth.results.every((r) => r.ok && r.hasNote)).toBe(true);
+    expect(verifiedBoth.results.map((r) => r.receipt?.auditHash).sort()).toEqual(['aaaa1111bbbb', 'cccc2222dddd']);
+
+    // 5. Foreign-host waiter with nonexistent local PID is NOT reaped when peer checks status
+    const mbpRemoteTower = new ControlTower(mbpRepo, new GitRemoteCasTowerStore(mbpRepo, { remote: 'origin' }));
+    mbpRemoteTower.store.withTransaction((st) => ({
+      state: {
+        ...st,
+        seq: st.seq + 1,
+        waiters: [
+          {
+            id: 'wtr-foreign-1',
+            flightId: 'mbp-waiting',
+            zones: ['src/a.ts'],
+            pid: 99999997,
+            host: 'host-mbp',
+            since: new Date().toISOString(),
+            sinceMs: Date.now(),
+            expiresAtMs: Date.now() + 30_000,
+          },
+        ],
+      },
+      result: undefined,
+    }));
+    const studioReadsWaiter = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'status', '--repo', studioRepo, '--json'], {
+        encoding: 'utf8',
+        env: studioEnv,
+      })
+    ) as { waiters: Array<{ id: string; host: string }> };
+    expect(studioReadsWaiter.waiters).toHaveLength(1);
+    expect(studioReadsWaiter.waiters[0]?.id).toBe('wtr-foreign-1');
+    expect(studioReadsWaiter.waiters[0]?.host).toBe('host-mbp');
+
+    // G5: Text `tower status` renders `@host-mbp` for foreign-host waiter
+    const studioStatusText = execFileSync(process.execPath, [cliBin, 'tower', 'status', '--repo', studioRepo], {
+      encoding: 'utf8',
+      env: studioEnv,
+    });
+    expect(studioStatusText).toContain('mbp-waiting@host-mbp');
+
+    // G7a: Same-host dead-PID waiter IS reaped when MBP checks status!
+    const mbpReapsOwnWaiter = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'status', '--repo', mbpRepo, '--json'], {
+        encoding: 'utf8',
+        env: mbpEnv,
+      })
+    ) as { waiters: Array<{ id: string }> };
+    expect(mbpReapsOwnWaiter.waiters).toHaveLength(0);
+
+    // G7b: Legacy remote clearance/waiter lacking `ownerHost`/`host` is NEVER reaped via local PID check
+    mbpRemoteTower.store.withTransaction((st) => ({
+      state: {
+        ...st,
+        seq: st.seq + 1,
+        clearances: [
+          {
+            id: 'clr-legacy-remote',
+            flightId: 'legacy-remote-flight',
+            flightName: 'legacy-remote-flight',
+            irHash: '0'.repeat(64),
+            mapHash: null,
+            baseSha: 'HEAD',
+            zones: ['src/legacy.ts'],
+            upstreamZones: [],
+            acquiredAt: new Date().toISOString(),
+            ownerPid: 99999996,
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            expiresAtMs: Date.now() + 60_000,
+            missionId: null,
+          },
+        ],
+        waiters: [
+          {
+            id: 'wtr-legacy-remote',
+            flightId: 'legacy-remote-waiter',
+            zones: ['src/legacy.ts'],
+            pid: 99999995,
+            since: new Date().toISOString(),
+            sinceMs: Date.now(),
+            expiresAtMs: Date.now() + 30_000,
+          },
+        ],
+      },
+      result: undefined,
+    }));
+    const legacyPreserved = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'status', '--repo', studioRepo, '--json'], {
+        encoding: 'utf8',
+        env: studioEnv,
+      })
+    ) as { clearances: Array<{ flightId: string }>; waiters: Array<{ id: string }> };
+    expect(legacyPreserved.clearances.map((c) => c.flightId)).toContain('legacy-remote-flight');
+    expect(legacyPreserved.waiters.map((w) => w.id)).toContain('wtr-legacy-remote');
+
+    // G7c + G6: `git fly verify --fetch-notes` honors configured non-`origin` remote (no `--remote` flag!)
+    execFileSync('git', ['remote', 'rename', 'origin', 'upstream'], { cwd: mbpRepo, stdio: 'pipe' });
+    execFileSync(process.execPath, [cliBin, 'tower', 'remote', 'upstream', '--repo', mbpRepo], {
+      encoding: 'utf8',
+      env: mbpEnv,
+    });
+    // Wipe local refs/notes/fbw on MBP to prove `--fetch-notes` fetches from configured `upstream`
+    try {
+      execFileSync('git', ['update-ref', '-d', 'refs/notes/fbw'], { cwd: mbpRepo, stdio: 'pipe' });
+    } catch {}
+    const verifyFetchNotes = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'verify', 'HEAD', '--fetch-notes', '--repo', mbpRepo, '--json'], {
+        encoding: 'utf8',
+        env: mbpEnv,
+      })
+    ) as { ok: boolean; results: Array<{ ok: boolean; hasNote: boolean; receipt?: { auditHash: string } }> };
+    expect(verifyFetchNotes.ok).toBe(true);
+    expect(verifyFetchNotes.results[0]?.hasNote).toBe(true);
+    expect(verifyFetchNotes.results[0]?.receipt?.auditHash).toBe('cccc2222dddd');
+
+    // G7d + G3: Unreachable remote fails fast on attempt 1 with actionable `pass --local to work offline` guidance
+    execFileSync('git', ['remote', 'add', 'dead', path.join(root, 'does-not-exist.git')], { cwd: studioRepo, stdio: 'pipe' });
+    const unreachableRun = spawnSync(
+      process.execPath,
+      [cliBin, 'tower', 'status', '--remote', 'dead', '--repo', studioRepo],
+      { encoding: 'utf8', env: studioEnv, timeout: 5000 }
+    );
+    expect(unreachableRun.status).toBe(1);
+    expect(unreachableRun.stderr).toContain('pass --local to work offline');
+    expect(unreachableRun.stderr).not.toContain('after 8 attempts');
+
+    // G7e + G1 + G7f: `install-git-fly.sh --remote auto` sets global `fbw.towerRemote=auto` under isolated `--home`,
+    // AND repo-local `tower remote off` cleanly shadows that global setting!
+    const fakeHome = makeTempDir('git-fly-remote-home-');
+    execFileSync(INSTALLER_PATH, ['--home', fakeHome, '--agy', '--remote', 'auto'], {
+      encoding: 'utf8',
+      env: { ...process.env, HOME: fakeHome },
+    });
+    const globalAutoRead = execFileSync('git', ['config', '--global', '--get', 'fbw.towerRemote'], {
+      encoding: 'utf8',
+      env: { ...process.env, HOME: fakeHome },
+    }).trim();
+    expect(globalAutoRead).toBe('auto');
+
+    // In a fresh clone under fakeHome, global `auto` resolves to `origin`, then `tower remote off` shadows it to `local`!
+    const shadowRepo = path.join(root, 'shadow-clone');
+    execFileSync('git', ['clone', bareRemote, shadowRepo], { stdio: 'pipe' });
+    const beforeOff = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'remote', '--repo', shadowRepo, '--json'], {
+        encoding: 'utf8',
+        env: { ...studioEnv, HOME: fakeHome },
+      })
+    ) as { mode: string; remote: string | null; source: string };
+    expect(beforeOff).toMatchObject({ mode: 'remote', remote: 'origin', source: 'global-config' });
+
+    const afterOff = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'remote', 'off', '--repo', shadowRepo, '--json'], {
+        encoding: 'utf8',
+        env: { ...studioEnv, HOME: fakeHome },
+      })
+    ) as { ok: boolean; mode: string; remote: string | null; source: string };
+    expect(afterOff).toMatchObject({ ok: true, mode: 'local', remote: null, source: 'repo-config' });
+
+    // G2: `hooks pre-push --remote origin --local` honors `--local` override without hitting dead/remote Tower
+    const prePushLocal = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'hooks', 'pre-push', '--remote', 'dead', '--local', '--repo', studioRepo, '--json'],
+        { encoding: 'utf8', env: studioEnv }
+      )
+    ) as { ok: boolean };
+    expect(prePushLocal.ok).toBe(true);
+
+    // G4: `handoffClearance` accepts `ownerHost` in `TowerHandoffOptions`
+    const localTower = new ControlTower(localOnlyRepo);
+    localTower.requestClearance({
+      flightId: 'h-parent',
+      flightName: 'h-parent',
+      irHash: '0'.repeat(64),
+      mapHash: null,
+      baseSha: 'HEAD',
+      zones: ['src/x.ts'],
+      upstreamZones: [],
+      owner: 'p1',
+    });
+    const handed = localTower.handoffClearance('h-parent', 'h-child', { owner: 'p1', ownerHost: 'custom-host-z' });
+    expect(handed.ok).toBe(true);
+    expect(handed.clearance?.ownerHost).toBe('custom-host-z');
+    localTower.releaseClearance('h-child', 'RELEASED', null, [], { force: true });
   });
 });

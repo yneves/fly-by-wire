@@ -28,6 +28,7 @@ import type {
   GitProofNotePayload,
   GitProofTrailerRecord,
   GitReceiptNotePayload,
+  NotesSyncResult,
   VerifyRangeResult,
 } from './types.ts';
 
@@ -287,6 +288,139 @@ export function parseFbwTrailers(
     else if (key === 'fbw-audit-hash') out.auditHash = val;
   }
   return out;
+}
+
+/**
+ * Fetch remote `refs/notes/fbw` and union-merge it into local `refs/notes/fbw` using `cat_sort_uniq`.
+ * Safe when the remote ref does not exist yet (no-op) and serialized locally via `notes.lock`.
+ */
+export function fetchNotesFromRemote(repoRoot: string, remote: string): NotesSyncResult {
+  const absRoot = path.resolve(repoRoot);
+  const safeRemote = validateGitRemoteName(remote);
+  const notesLockPath = path.join(resolveGitCommonDir(absRoot), 'fbw-tower', 'notes.lock');
+  const release = acquireExclusiveLock(notesLockPath, 15_000);
+  const tmpRef = `refs/fbw/remote-notes/${Date.now()}-${process.pid}`;
+  const gitEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: process.env['GIT_AUTHOR_NAME'] ?? 'git-fly',
+    GIT_AUTHOR_EMAIL: process.env['GIT_AUTHOR_EMAIL'] ?? 'git-fly@fly-by-wire.local',
+    GIT_COMMITTER_NAME: process.env['GIT_COMMITTER_NAME'] ?? 'git-fly',
+    GIT_COMMITTER_EMAIL: process.env['GIT_COMMITTER_EMAIL'] ?? 'git-fly@fly-by-wire.local',
+  };
+  try {
+    try {
+      execFileSync('git', ['fetch', '--no-tags', '--quiet', safeRemote, `+${FBW_NOTES_REF}:${tmpRef}`], {
+        cwd: absRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: gitEnv,
+      });
+    } catch (err) {
+      const e = err as { stderr?: Buffer | string; message?: string };
+      const stderr = String(e.stderr ?? e.message ?? '').trim();
+      if (/couldn't find remote ref|no matching remote head|remote ref does not exist/i.test(stderr)) {
+        return { ok: true, remote: safeRemote, fetched: false, merged: false, pushed: false };
+      }
+      return { ok: false, remote: safeRemote, fetched: false, merged: false, pushed: false, error: stderr };
+    }
+
+    let remoteOid = '';
+    try {
+      remoteOid = git(['rev-parse', '--verify', tmpRef], absRoot);
+    } catch {
+      return { ok: true, remote: safeRemote, fetched: false, merged: false, pushed: false };
+    }
+
+    let localOid = '';
+    try {
+      localOid = git(['rev-parse', '--verify', FBW_NOTES_REF], absRoot);
+    } catch {
+      localOid = '';
+    }
+
+    let merged = false;
+    if (!localOid) {
+      git(['update-ref', FBW_NOTES_REF, remoteOid], absRoot);
+    } else if (localOid !== remoteOid) {
+      execFileSync('git', ['notes', `--ref=${FBW_NOTES_REF}`, 'merge', '-s', 'cat_sort_uniq', tmpRef], {
+        cwd: absRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: gitEnv,
+      });
+      merged = true;
+    }
+
+    return { ok: true, remote: safeRemote, fetched: true, merged, pushed: false };
+  } catch (err) {
+    const e = err as { stderr?: Buffer | string; message?: string };
+    return {
+      ok: false,
+      remote: safeRemote,
+      fetched: false,
+      merged: false,
+      pushed: false,
+      error: String(e.stderr ?? e.message ?? '').trim(),
+    };
+  } finally {
+    try {
+      execFileSync('git', ['update-ref', '-d', tmpRef], { cwd: absRoot, stdio: ['ignore', 'ignore', 'ignore'] });
+    } catch {}
+    release();
+  }
+}
+
+/**
+ * Synchronize local `refs/notes/fbw` with a remote repository:
+ * fetches + union-merges remote notes first, then pushes `refs/notes/fbw` (retrying on concurrent push races).
+ */
+export function syncNotesWithRemote(repoRoot: string, remote: string, maxRetries = 3): NotesSyncResult {
+  const absRoot = path.resolve(repoRoot);
+  const safeRemote = validateGitRemoteName(remote);
+  let lastError = '';
+  let everFetched = false;
+  let everMerged = false;
+
+  for (let attempt = 1; attempt <= Math.max(1, maxRetries); attempt += 1) {
+    const fetchRes = fetchNotesFromRemote(absRoot, safeRemote);
+    if (!fetchRes.ok) {
+      return fetchRes;
+    }
+    if (fetchRes.fetched) everFetched = true;
+    if (fetchRes.merged) everMerged = true;
+
+    let hasLocalNotes = false;
+    try {
+      git(['rev-parse', '--verify', FBW_NOTES_REF], absRoot);
+      hasLocalNotes = true;
+    } catch {
+      hasLocalNotes = false;
+    }
+    if (!hasLocalNotes) {
+      return { ok: true, remote: safeRemote, fetched: everFetched, merged: everMerged, pushed: false };
+    }
+
+    try {
+      execFileSync('git', ['push', '--no-verify', '--quiet', safeRemote, `${FBW_NOTES_REF}:${FBW_NOTES_REF}`], {
+        cwd: absRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { ok: true, remote: safeRemote, fetched: everFetched, merged: everMerged, pushed: true };
+    } catch (err) {
+      const e = err as { stderr?: Buffer | string; message?: string };
+      lastError = String(e.stderr ?? e.message ?? '').trim();
+    }
+  }
+
+  return {
+    ok: false,
+    remote: safeRemote,
+    fetched: everFetched,
+    merged: everMerged,
+    pushed: false,
+    error: lastError || `Failed pushing ${FBW_NOTES_REF} to ${safeRemote}`,
+  };
 }
 
 /** Attach a lightweight `fbw-receipt/v1` JSON note onto `refs/notes/fbw` for zero-DSL `tower land` / `lane land` commits. */
