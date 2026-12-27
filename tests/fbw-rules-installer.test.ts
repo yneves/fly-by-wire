@@ -56,6 +56,11 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(text).toContain('--wait');
     expect(text).toContain('git fly prove');
     expect(text).toContain('git fly verify');
+    expect(text).toContain('git fly attest');
+    expect(text).toContain('--attest --sign');
+    expect(text).toContain('.fbw/gates.json');
+    expect(text).toContain('.fbw/allowed_signers');
+    expect(text).toContain('--require-signed');
     expect(text).toContain('--lease-ttl');
     expect(text).not.toContain('/Users/');
     expect(text).not.toMatch(/\bmcp\b|claude-plugin|lock-guard\.sh|PreToolUse/i);
