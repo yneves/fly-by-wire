@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { ControlTower, FBW_MINOR_VERSION, FBW_VERSION } from '../src/index.ts';
+import { ControlTower, FBW_MINOR_VERSION, FBW_VERSION, getCurrentHostId } from '../src/index.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const GIT_FLY_BIN = path.join(REPO_ROOT, 'bin', 'git-fly.ts');
@@ -286,6 +286,163 @@ mission ship_demo over demo_air {
       expect(okPayload.slotOrder).toEqual(['core', 'app']);
     } finally {
       fs.rmSync(airRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces pre-publish OPSEC, privacy, and professionalism gate across all tracked files and Tower Git refs', () => {
+    // 1. Dynamically resolve local runtime identifiers (never hardcoded in tracked code)
+    const runtimeUser = os.userInfo().username;
+    const rawHost = os.hostname();
+    const shortHost = rawHost.replace(/\.local$/i, '');
+    let gitEmail = '';
+    try {
+      gitEmail = execFileSync('git', ['config', '--get', 'user.email'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim();
+    } catch {}
+
+    const trackedFiles = execFileSync('git', ['ls-files'], { cwd: REPO_ROOT, encoding: 'utf8' })
+      .split(/\r?\n/)
+      .filter((rel) => rel.length > 0 && rel !== 'pnpm-lock.yaml');
+
+    const ALLOWED_EMAIL_DOMAINS = new Set(['example.com', 'fly-by-wire.local', 'fbw.local']);
+    const informalTermRe = new RegExp(`\\b${['dog', 'food'].join('')}\\w*\\b`, 'i');
+    const disclosureRe = new RegExp(
+      `\\b(?:${['api', 'token'].join('_')}|${['private', 'ipv4'].join('_')}|${['secret', 'key'].join('_')}|${['cs', 'rf'].join('')}|${['p', 'ii'].join('')}|email)\\s*:\\s*\\d+`,
+      'i'
+    );
+    const structuralRules: readonly RegExp[] = [
+      /\/(?:Users|home)\/[A-Za-z0-9._-]+\//,
+      /[A-Z]:\\Users\\[A-Za-z0-9._-]+\\/,
+      /\/Applications\/[^\s'"`]+\.app\//,
+      /~\/code\//,
+      /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})\b/,
+      /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,})\b/,
+      /-----BEGIN (?:RSA|OPENSSH|EC|PGP) PRIVATE KEY-----/,
+      disclosureRe,
+      informalTermRe,
+    ];
+    const emailRe = /\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g;
+
+    const violations: string[] = [];
+    for (const rel of trackedFiles) {
+      const abs = path.join(REPO_ROOT, rel);
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+      const content = fs.readFileSync(abs, 'utf8');
+
+      for (const pat of structuralRules) {
+        if (pat.test(content)) {
+          violations.push(rel);
+          break;
+        }
+      }
+
+      const contentLower = content.toLowerCase();
+      if (gitEmail && contentLower.includes(gitEmail.toLowerCase())) {
+        violations.push(rel);
+      }
+
+      if (runtimeUser.length >= 3) {
+        const userHomeRe = new RegExp(`(?:/Users/|/home/|C:\\\\\\\\Users\\\\\\\\)${runtimeUser.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+        if (userHomeRe.test(content)) violations.push(rel);
+      }
+
+      if (shortHost.length >= 5 && !/^(localhost|runner|github|ubuntu|macos)/i.test(shortHost)) {
+        if (contentLower.includes(rawHost.toLowerCase()) || contentLower.includes(shortHost.toLowerCase())) {
+          violations.push(rel);
+        }
+      }
+
+      for (const match of content.matchAll(emailRe)) {
+        const domain = (match[1] ?? '').toLowerCase();
+        if (!ALLOWED_EMAIL_DOMAINS.has(domain)) {
+          violations.push(rel);
+          break;
+        }
+      }
+    }
+
+    // Binary compliance assertion (zero sensitive-category disclosures)
+    expect([...new Set(violations)]).toEqual([]);
+
+    // 2. Runtime host ID hides raw machine hostname and Tower Git ref never stores absolute local paths
+    const prevHostId = process.env['FBW_HOST_ID'];
+    delete process.env['FBW_HOST_ID'];
+    try {
+      const derivedHost = getCurrentHostId();
+      expect(derivedHost).toMatch(/^host-[0-9a-f]{12}$/);
+      if (shortHost.length >= 4) {
+        expect(derivedHost.toLowerCase()).not.toContain(shortHost.toLowerCase());
+      }
+    } finally {
+      if (prevHostId !== undefined) process.env['FBW_HOST_ID'] = prevHostId;
+    }
+
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'fbw-opsec-tower-'));
+    try {
+      execFileSync('git', ['init', '-b', 'main'], { cwd: tmpRepo, stdio: 'pipe' });
+      execFileSync('git', ['config', 'user.email', 'fbw@example.com'], { cwd: tmpRepo, stdio: 'pipe' });
+      execFileSync('git', ['config', 'user.name', 'FBW'], { cwd: tmpRepo, stdio: 'pipe' });
+      fs.writeFileSync(path.join(tmpRepo, 'README.md'), 'ok\n', 'utf8');
+      execFileSync('git', ['add', '.'], { cwd: tmpRepo, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: tmpRepo, stdio: 'pipe' });
+
+      const tower = new ControlTower(tmpRepo);
+      const clr = tower.requestClearance({
+        flightId: 'opsec-check',
+        flightName: 'opsec_check',
+        irHash: '0'.repeat(64),
+        mapHash: null,
+        zones: ['README.md'],
+        upstreamZones: [],
+        baseSha: 'HEAD',
+      });
+      expect(clr.decision).toBe('CLEARED');
+      const refPayload = execFileSync('git', ['show', 'refs/fbw/tower'], { cwd: tmpRepo, encoding: 'utf8' });
+      const parsedRef = JSON.parse(refPayload) as { repoRoot: string };
+      expect(parsedRef.repoRoot).toBe('.');
+      expect(refPayload).not.toContain(tmpRepo);
+      expect(refPayload.toLowerCase()).not.toContain(rawHost.toLowerCase());
+      if (shortHost.length >= 5 && !/^(localhost|runner|github|ubuntu|macos)/i.test(shortHost)) {
+        expect(refPayload.toLowerCase()).not.toContain(shortHost.toLowerCase());
+      }
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+
+    // 3. Live repository refs/fbw/tower (when present) must also be sanitized (zero hostnames or local paths)
+    let liveTowerOid = '';
+    try {
+      liveTowerOid = execFileSync('git', ['rev-parse', '--verify', 'refs/fbw/tower'], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+    } catch {}
+    if (liveTowerOid) {
+      let liveTowerPayload = '';
+      try {
+        liveTowerPayload = execFileSync('git', ['show', `${liveTowerOid}:tower-state.json`], {
+          cwd: REPO_ROOT,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+      } catch {
+        liveTowerPayload = execFileSync('git', ['show', liveTowerOid], {
+          cwd: REPO_ROOT,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+      }
+      const liveParsed = JSON.parse(liveTowerPayload) as { repoRoot: string };
+      expect(liveParsed.repoRoot).toBe('.');
+      expect(liveTowerPayload).not.toMatch(/\/(?:Users|home)\/[A-Za-z0-9._-]+\//);
+      expect(liveTowerPayload).not.toMatch(/[A-Z]:\\Users\\[A-Za-z0-9._-]+\\/);
+      if (shortHost.length >= 5 && !/^(localhost|runner|github|ubuntu|macos)/i.test(shortHost)) {
+        expect(liveTowerPayload.toLowerCase()).not.toContain(rawHost.toLowerCase());
+        expect(liveTowerPayload.toLowerCase()).not.toContain(shortHost.toLowerCase());
+      }
+      if (gitEmail) {
+        expect(liveTowerPayload.toLowerCase()).not.toContain(gitEmail.toLowerCase());
+      }
     }
   });
 });

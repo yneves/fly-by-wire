@@ -70,7 +70,7 @@ Git is already the shared protocol every developer, agent, and CI pipeline speak
 
 ---
 
-## Verify This Repo (Dogfood Quickstart)
+## Verify This Repo (Self-Hosted Quickstart)
 
 Run these commands inside this repository to see every gate execute against `@yneves/fbw` itself:
 
@@ -121,7 +121,7 @@ use "./lib/procedures.fbw" as proc
 
 map fbw_from_template from charts.layered_compiler(...)
 
-flight reuse_dogfood in standard_repo {
+flight reuse_self_test in standard_repo {
   destination compiler_reuse_verified on fbw_from_template { ... }
   # ...lanes...
   sequence from proc.contract_fanout(

@@ -2,5 +2,6 @@ node_modules
 .fbw
 dist
 coverage
+demo/
 .DS_Store
 *.local

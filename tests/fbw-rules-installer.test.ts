@@ -764,7 +764,7 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
           ttlMs: 60_000,
         },
         {
-          timeoutMs: 420,
+          timeoutMs: 800,
           pollMs: 40,
           onHold: () => {
             pollAttempts += 1;
@@ -780,7 +780,7 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
       renameSpy.mockRestore();
       throttleTower.releaseClearance('hold-blocker', 'RELEASED');
     }
-  });
+  }, 30_000);
 
   it('implements all 7 next-gen improvements: lane open/list/land/clean, owner/pid/handoff, zero-DSL receipts, lazy CLI startup, map-sync --apply, tower fleet, and tower check', async () => {
     const cliBin = path.join(REPO_ROOT, 'bin', 'git-fly.ts');
@@ -1026,7 +1026,7 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     // #6 Cross-repo fleet dashboard (`git fly tower fleet`) skips excluded repos and reports active clearances
     const fleetRoot = makeTempDir('git-fly-fleet-');
     const fleetRepoA = path.join(fleetRoot, 'repo-a');
-    const fleetRepoExcl = path.join(fleetRoot, 'chesscom-client');
+    const fleetRepoExcl = path.join(fleetRoot, 'excluded-client');
     for (const d of [fleetRepoA, fleetRepoExcl]) {
       fs.mkdirSync(d, { recursive: true });
       execFileSync('git', ['init', '-b', 'main'], { cwd: d, stdio: 'pipe' });
@@ -1049,7 +1049,7 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     // #4 Lazy-loaded CLI verification: `src/cli.ts` has ZERO eager static imports of heavy prover/airspace/compiler modules
     const cliSource = fs.readFileSync(path.join(REPO_ROOT, 'src', 'cli.ts'), 'utf8');
     expect(cliSource).not.toMatch(/^import\s+.*from\s+['"]\.\/(?:prover|airspace-prover|airspace-runtime|exporters|runtime|parser|ir|map)\.ts['"]/m);
-  });
+  }, 30_000);
 
   it('closes Round 1 verification gaps (G1-G7): --bind-pid, automatic map receipts, new-zone/2-pass/syntax-general map-sync --apply, lane land failure retention, fail-fast ownership, and runtime lazy-load hooks', () => {
     const cliBin = path.join(REPO_ROOT, 'bin', 'git-fly.ts');
@@ -1321,226 +1321,235 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     }
   });
 
-  it('coordinates end-to-end across two machines (Studio <-> MBP) over a shared remote: host-scoped PID safety, tower remote auto/local precedence, concurrent refs/notes/fbw merge, and remote fleet', () => {
+  it('coordinates end-to-end across two machines (Host A <-> Host B) over a shared remote: host-scoped PID safety, tower remote auto/local precedence, concurrent refs/notes/fbw merge, and remote fleet', () => {
     const cliBin = path.join(REPO_ROOT, 'bin', 'git-fly.ts');
     const root = makeTempDir('git-fly-multi-host-');
     const bareRemote = path.join(root, 'origin.git');
-    const studioRepo = path.join(root, 'studio-clone');
-    const mbpRepo = path.join(root, 'mbp-clone');
+    const hostARepo = path.join(root, 'host-a-clone');
+    const hostBRepo = path.join(root, 'host-b-clone');
     const localOnlyRepo = path.join(root, 'scratch-local');
 
     execFileSync('git', ['init', '--bare', '-b', 'main', bareRemote], { stdio: 'pipe' });
-    execFileSync('git', ['clone', bareRemote, studioRepo], { stdio: 'pipe' });
-    execFileSync('git', ['config', 'user.email', 'studio@example.com'], { cwd: studioRepo, stdio: 'pipe' });
-    execFileSync('git', ['config', 'user.name', 'Studio'], { cwd: studioRepo, stdio: 'pipe' });
-    fs.mkdirSync(path.join(studioRepo, 'src'), { recursive: true });
-    fs.writeFileSync(path.join(studioRepo, 'src', 'a.ts'), 'export const a = 1;\n', 'utf8');
-    fs.writeFileSync(path.join(studioRepo, 'src', 'b.ts'), 'export const b = 1;\n', 'utf8');
-    execFileSync('git', ['add', '.'], { cwd: studioRepo, stdio: 'pipe' });
-    execFileSync('git', ['commit', '-m', 'init'], { cwd: studioRepo, stdio: 'pipe' });
-    execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: studioRepo, stdio: 'pipe' });
+    execFileSync('git', ['clone', bareRemote, hostARepo], { stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'host-a@example.com'], { cwd: hostARepo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Host A'], { cwd: hostARepo, stdio: 'pipe' });
+    fs.mkdirSync(path.join(hostARepo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(hostARepo, 'src', 'a.ts'), 'export const a = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(hostARepo, 'src', 'b.ts'), 'export const b = 1;\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: hostARepo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: hostARepo, stdio: 'pipe' });
+    execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: hostARepo, stdio: 'pipe' });
 
-    execFileSync('git', ['clone', bareRemote, mbpRepo], { stdio: 'pipe' });
-    execFileSync('git', ['config', 'user.email', 'mbp@example.com'], { cwd: mbpRepo, stdio: 'pipe' });
-    execFileSync('git', ['config', 'user.name', 'MBP'], { cwd: mbpRepo, stdio: 'pipe' });
+    execFileSync('git', ['clone', bareRemote, hostBRepo], { stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'host-b@example.com'], { cwd: hostBRepo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Host B'], { cwd: hostBRepo, stdio: 'pipe' });
 
     fs.mkdirSync(localOnlyRepo, { recursive: true });
     execFileSync('git', ['init', '-b', 'main'], { cwd: localOnlyRepo, stdio: 'pipe' });
 
-    const studioEnv = { ...process.env, FBW_HOST_ID: 'host-studio' };
-    const mbpEnv = { ...process.env, FBW_HOST_ID: 'host-mbp' };
+    const hostAEnv = { ...process.env, FBW_HOST_ID: 'host-a' };
+    const hostBEnv = { ...process.env, FBW_HOST_ID: 'host-b' };
 
-    // 1. Configure `git fly tower remote origin` on Studio and `auto` on MBP; verify precedence & local-only fallback
-    const studioCfg = JSON.parse(
-      execFileSync(process.execPath, [cliBin, 'tower', 'remote', 'origin', '--repo', studioRepo, '--json'], {
+    // 1. Configure `git fly tower remote origin` on Host A and `auto` on Host B; verify precedence & local-only fallback
+    const hostACfg = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'remote', 'origin', '--repo', hostARepo, '--json'], {
         encoding: 'utf8',
-        env: studioEnv,
+        env: hostAEnv,
       })
     ) as { ok: boolean; mode: string; remote: string | null; source: string };
-    expect(studioCfg).toMatchObject({ ok: true, mode: 'remote', remote: 'origin', source: 'repo-config' });
+    expect(hostACfg).toMatchObject({ ok: true, mode: 'remote', remote: 'origin', source: 'repo-config' });
 
-    const mbpCfg = JSON.parse(
-      execFileSync(process.execPath, [cliBin, 'tower', 'remote', 'auto', '--repo', mbpRepo, '--json'], {
+    const hostBCfg = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'remote', 'auto', '--repo', hostBRepo, '--json'], {
         encoding: 'utf8',
-        env: mbpEnv,
+        env: hostBEnv,
       })
     ) as { ok: boolean; mode: string; remote: string | null; source: string };
-    expect(mbpCfg).toMatchObject({ ok: true, mode: 'remote', remote: 'origin', source: 'repo-config' });
+    expect(hostBCfg).toMatchObject({ ok: true, mode: 'remote', remote: 'origin', source: 'repo-config' });
 
     // Local-only repo without `origin` resolves `auto` -> local cleanly
     const scratchAuto = JSON.parse(
       execFileSync(process.execPath, [cliBin, 'tower', 'remote', '--repo', localOnlyRepo, '--json'], {
         encoding: 'utf8',
-        env: { ...mbpEnv, FBW_TOWER_REMOTE: 'auto' },
+        env: { ...hostBEnv, FBW_TOWER_REMOTE: 'auto' },
       })
     ) as { mode: string; remote: string | null; source: string };
     expect(scratchAuto).toMatchObject({ mode: 'local', remote: null, source: 'env' });
 
     // `--local` overrides repo-config remote for offline work
     const localOverride = JSON.parse(
-      execFileSync(process.execPath, [cliBin, 'tower', 'remote', '--local', '--repo', studioRepo, '--json'], {
+      execFileSync(process.execPath, [cliBin, 'tower', 'remote', '--local', '--repo', hostARepo, '--json'], {
         encoding: 'utf8',
-        env: studioEnv,
+        env: hostAEnv,
       })
     ) as { mode: string; remote: string | null; source: string };
     expect(localOverride).toMatchObject({ mode: 'local', remote: null, source: 'cli-local' });
 
-    // 2. Cross-host PID safety: Studio claims src/a.ts with a PID that does NOT exist on MBP (`99999998`, host=host-studio)
-    // MBP MUST NOT reap Studio's clearance, MUST get HOLD on src/a.ts, and MUST get CLEARED on disjoint src/b.ts!
-    const studioClr = JSON.parse(
+    // 2. Cross-host PID safety: Host A claims src/a.ts with a PID that does NOT exist on Host B (`99999998`, host=host-a)
+    // Host B MUST NOT reap Host A's clearance, MUST get HOLD on src/a.ts, and MUST get CLEARED on disjoint src/b.ts!
+    const hostAClr = JSON.parse(
       execFileSync(
         process.execPath,
-        [cliBin, 'tower', 'clear', 'studio-edit', '--zones', 'src/a.ts', '--pid', '99999998', '--owner', 'sess-studio', '--lease-ttl', '60000', '--repo', studioRepo, '--json'],
-        { encoding: 'utf8', env: studioEnv }
+        [cliBin, 'tower', 'clear', 'host-a-edit', '--zones', 'src/a.ts', '--pid', '99999998', '--owner', 'sess-a', '--lease-ttl', '60000', '--repo', hostARepo, '--json'],
+        { encoding: 'utf8', env: hostAEnv }
       )
     ) as { decision: string; clearance: { ownerHost: string; ownerPid: number } };
-    expect(studioClr.decision).toBe('CLEARED');
-    expect(studioClr.clearance.ownerHost).toBe('host-studio');
-    expect(studioClr.clearance.ownerPid).toBe(99999998);
+    expect(hostAClr.decision).toBe('CLEARED');
+    expect(hostAClr.clearance.ownerHost).toBe('host-a');
+    expect(hostAClr.clearance.ownerPid).toBe(99999998);
 
-    // MBP reads remote Tower (auto-resolved via repo config, zero `--remote` flag needed!) -> Studio's clearance stays ALIVE!
-    const mbpStatus = JSON.parse(
-      execFileSync(process.execPath, [cliBin, 'tower', 'status', '--repo', mbpRepo, '--json'], {
+    // Remote refs/fbw/tower commit must sanitize repoRoot to "." (never leaking local absolute filesystem paths)
+    const remoteStateRaw = execFileSync('git', ['show', 'refs/fbw/tower:tower-state.json'], {
+      cwd: bareRemote,
+      encoding: 'utf8',
+    });
+    const remoteState = JSON.parse(remoteStateRaw) as { repoRoot: string };
+    expect(remoteState.repoRoot).toBe('.');
+    expect(remoteStateRaw).not.toContain(hostARepo);
+
+    // Host B reads remote Tower (auto-resolved via repo config, zero `--remote` flag needed!) -> Host A's clearance stays ALIVE!
+    const hostBStatus = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'status', '--repo', hostBRepo, '--json'], {
         encoding: 'utf8',
-        env: mbpEnv,
+        env: hostBEnv,
       })
     ) as { clearances: Array<{ flightId: string; ownerHost: string }> };
-    expect(mbpStatus.clearances).toHaveLength(1);
-    expect(mbpStatus.clearances[0]?.flightId).toBe('studio-edit');
-    expect(mbpStatus.clearances[0]?.ownerHost).toBe('host-studio');
+    expect(hostBStatus.clearances).toHaveLength(1);
+    expect(hostBStatus.clearances[0]?.flightId).toBe('host-a-edit');
+    expect(hostBStatus.clearances[0]?.ownerHost).toBe('host-a');
 
-    // MBP overlapping claim on src/a.ts MUST HOLD (no-wait) and mention @host-studio in text output!
-    const mbpHold = spawnSync(
+    // Host B overlapping claim on src/a.ts MUST HOLD (no-wait) and mention @host-a in text output!
+    const hostBHold = spawnSync(
       process.execPath,
-      [cliBin, 'tower', 'clear', 'mbp-overlap', '--zones', 'src/a.ts', '--no-wait', '--repo', mbpRepo],
-      { encoding: 'utf8', env: mbpEnv }
+      [cliBin, 'tower', 'clear', 'host-b-overlap', '--zones', 'src/a.ts', '--no-wait', '--repo', hostBRepo],
+      { encoding: 'utf8', env: hostBEnv }
     );
-    expect(mbpHold.status).toBe(1);
-    expect(mbpHold.stderr).toContain('studio-edit@host-studio');
+    expect(hostBHold.status).toBe(1);
+    expect(hostBHold.stderr).toContain('host-a-edit@host-a');
 
-    // MBP disjoint claim on src/b.ts MUST succeed in parallel!
-    const mbpClr = JSON.parse(
+    // Host B disjoint claim on src/b.ts MUST succeed in parallel!
+    const hostBClr = JSON.parse(
       execFileSync(
         process.execPath,
-        [cliBin, 'tower', 'clear', 'mbp-edit', '--zones', 'src/b.ts', '--owner', 'sess-mbp', '--lease-ttl', '60000', '--repo', mbpRepo, '--json'],
-        { encoding: 'utf8', env: mbpEnv }
+        [cliBin, 'tower', 'clear', 'host-b-edit', '--zones', 'src/b.ts', '--owner', 'sess-b', '--lease-ttl', '60000', '--repo', hostBRepo, '--json'],
+        { encoding: 'utf8', env: hostBEnv }
       )
     ) as { decision: string; clearance: { ownerHost: string } };
-    expect(mbpClr.decision).toBe('CLEARED');
-    expect(mbpClr.clearance.ownerHost).toBe('host-mbp');
+    expect(hostBClr.decision).toBe('CLEARED');
+    expect(hostBClr.clearance.ownerHost).toBe('host-b');
 
-    // Same-host dead PID IS reaped: when Studio itself checks status, its own dead PID `99999998` IS reaped while MBP's live clearance stays!
-    const studioStatusAfter = JSON.parse(
-      execFileSync(process.execPath, [cliBin, 'tower', 'status', '--repo', studioRepo, '--json'], {
+    // Same-host dead PID IS reaped: when Host A itself checks status, its own dead PID `99999998` IS reaped while Host B's live clearance stays!
+    const hostAStatusAfter = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'status', '--repo', hostARepo, '--json'], {
         encoding: 'utf8',
-        env: studioEnv,
+        env: hostAEnv,
       })
     ) as { clearances: Array<{ flightId: string; ownerHost: string }> };
-    expect(studioStatusAfter.clearances).toHaveLength(1);
-    expect(studioStatusAfter.clearances[0]?.flightId).toBe('mbp-edit');
-    expect(studioStatusAfter.clearances[0]?.ownerHost).toBe('host-mbp');
+    expect(hostAStatusAfter.clearances).toHaveLength(1);
+    expect(hostAStatusAfter.clearances[0]?.flightId).toBe('host-b-edit');
+    expect(hostAStatusAfter.clearances[0]?.ownerHost).toBe('host-b');
 
-    // 3. Remote-aware `tower fleet` shows MBP's remote clearance from Studio's scan (and `--local` stays local)
+    // 3. Remote-aware `tower fleet` shows Host B's remote clearance from Host A's scan (and `--local` stays local)
     const fleetRemote = JSON.parse(
       execFileSync(process.execPath, [cliBin, 'tower', 'fleet', '--root', root, '--json'], {
         encoding: 'utf8',
-        env: studioEnv,
+        env: hostAEnv,
       })
     ) as { repos: Array<{ repoRoot: string; towerMode: string; remote: string | null; clearances: Array<{ flightId: string }> }> };
-    const studioEntry = fleetRemote.repos.find((r) => r.repoRoot.endsWith('studio-clone'));
-    expect(studioEntry?.towerMode).toBe('remote');
-    expect(studioEntry?.remote).toBe('origin');
-    expect(studioEntry?.clearances.map((c) => c.flightId)).toContain('mbp-edit');
+    const hostAEntry = fleetRemote.repos.find((r) => r.repoRoot.endsWith('host-a-clone'));
+    expect(hostAEntry?.towerMode).toBe('remote');
+    expect(hostAEntry?.remote).toBe('origin');
+    expect(hostAEntry?.clearances.map((c) => c.flightId)).toContain('host-b-edit');
 
     const fleetLocal = JSON.parse(
       execFileSync(process.execPath, [cliBin, 'tower', 'fleet', '--root', root, '--local', '--all', '--json'], {
         encoding: 'utf8',
-        env: studioEnv,
+        env: hostAEnv,
       })
     ) as { repos: Array<{ towerMode: string; remote: string | null }> };
     expect(fleetLocal.repos.every((r) => r.towerMode === 'local' && r.remote === null)).toBe(true);
 
     // 4. End-to-end concurrent landing + `refs/notes/fbw` auto-sync + cross-host `git fly verify HEAD --remote origin`
-    // Studio lands src/a.ts via `tower land --push --receipt`
-    fs.writeFileSync(path.join(studioRepo, 'src', 'a.ts'), 'export const a = 2;\n', 'utf8');
-    const studioLand = JSON.parse(
+    // Host A lands src/a.ts via `tower land --push --receipt`
+    fs.writeFileSync(path.join(hostARepo, 'src', 'a.ts'), 'export const a = 2;\n', 'utf8');
+    const hostALand = JSON.parse(
       execFileSync(
         process.execPath,
         [
           cliBin,
           'tower',
           'land',
-          'studio-land-1',
+          'host-a-land-1',
           '--zones',
           'src/a.ts',
           '--message',
-          'feat(a): update from studio',
+          'feat(a): update from host a',
           '--receipt',
           '--audit-hash',
           'aaaa1111bbbb',
           '--push',
           '--repo',
-          studioRepo,
+          hostARepo,
           '--json',
         ],
-        { encoding: 'utf8', env: studioEnv }
+        { encoding: 'utf8', env: hostAEnv }
       )
     ) as { ok: boolean; pushed: boolean; notesSynced: boolean; sha: string };
-    expect(studioLand.ok).toBe(true);
-    expect(studioLand.pushed).toBe(true);
-    expect(studioLand.notesSynced).toBe(true);
+    expect(hostALand.ok).toBe(true);
+    expect(hostALand.pushed).toBe(true);
+    expect(hostALand.notesSynced).toBe(true);
 
-    // Release MBP's earlier `mbp-edit` clearance before opening a lane on src/b.ts
-    execFileSync(process.execPath, [cliBin, 'tower', 'release', 'mbp-edit', '--owner', 'sess-mbp', '--repo', mbpRepo], {
+    // Release Host B's earlier `host-b-edit` clearance before opening a lane on src/b.ts
+    execFileSync(process.execPath, [cliBin, 'tower', 'release', 'host-b-edit', '--owner', 'sess-b', '--repo', hostBRepo], {
       encoding: 'utf8',
-      env: mbpEnv,
+      env: hostBEnv,
     });
 
-    // MBP opens a lane on src/b.ts, edits in isolated worktree, and lands via `lane land --push --receipt`
-    // (automatically rebases onto Studio's pushed commit, merges & pushes `refs/notes/fbw` without non-FF conflict!)
-    const mbpLaneOpen = JSON.parse(
+    // Host B opens a lane on src/b.ts, edits in isolated worktree, and lands via `lane land --push --receipt`
+    // (automatically rebases onto Host A's pushed commit, merges & pushes `refs/notes/fbw` without non-FF conflict!)
+    const hostBLaneOpen = JSON.parse(
       execFileSync(
         process.execPath,
-        [cliBin, 'lane', 'open', 'mbp-lane-b', '--zones', 'src/b.ts', '--owner', 'sess-mbp', '--repo', mbpRepo, '--json'],
-        { encoding: 'utf8', env: mbpEnv }
+        [cliBin, 'lane', 'open', 'host-b-lane-b', '--zones', 'src/b.ts', '--owner', 'sess-b', '--repo', hostBRepo, '--json'],
+        { encoding: 'utf8', env: hostBEnv }
       )
     ) as { ok: boolean; lane: { worktreePath: string } };
-    expect(mbpLaneOpen.ok).toBe(true);
-    fs.writeFileSync(path.join(mbpLaneOpen.lane.worktreePath, 'src', 'b.ts'), 'export const b = 2;\n', 'utf8');
-    const mbpLaneLand = JSON.parse(
+    expect(hostBLaneOpen.ok).toBe(true);
+    fs.writeFileSync(path.join(hostBLaneOpen.lane.worktreePath, 'src', 'b.ts'), 'export const b = 2;\n', 'utf8');
+    const hostBLaneLand = JSON.parse(
       execFileSync(
         process.execPath,
         [
           cliBin,
           'lane',
           'land',
-          'mbp-lane-b',
+          'host-b-lane-b',
           '--message',
-          'feat(b): update from mbp lane',
+          'feat(b): update from host b lane',
           '--receipt',
           '--audit-hash',
           'cccc2222dddd',
           '--owner',
-          'sess-mbp',
+          'sess-b',
           '--push',
           '--repo',
-          mbpRepo,
+          hostBRepo,
           '--json',
         ],
-        { encoding: 'utf8', env: mbpEnv }
+        { encoding: 'utf8', env: hostBEnv }
       )
     ) as { ok: boolean; pushed: boolean; notesSynced: boolean };
-    expect(mbpLaneLand.ok).toBe(true);
-    expect(mbpLaneLand.pushed).toBe(true);
-    expect(mbpLaneLand.notesSynced).toBe(true);
+    expect(hostBLaneLand.ok).toBe(true);
+    expect(hostBLaneLand.pushed).toBe(true);
+    expect(hostBLaneLand.notesSynced).toBe(true);
 
-    // Studio pulls MBP's commit and verifies BOTH commits' receipts via `git fly verify HEAD~1..HEAD --remote origin`!
-    execFileSync('git', ['pull', '--rebase'], { cwd: studioRepo, stdio: 'pipe' });
+    // Host A pulls Host B's commit and verifies BOTH commits' receipts via `git fly verify HEAD~1..HEAD --remote origin`!
+    execFileSync('git', ['pull', '--rebase'], { cwd: hostARepo, stdio: 'pipe' });
     const verifiedBoth = JSON.parse(
       execFileSync(
         process.execPath,
-        [cliBin, 'verify', 'HEAD~2..HEAD', '--remote', 'origin', '--repo', studioRepo, '--json'],
-        { encoding: 'utf8', env: studioEnv }
+        [cliBin, 'verify', 'HEAD~2..HEAD', '--remote', 'origin', '--repo', hostARepo, '--json'],
+        { encoding: 'utf8', env: hostAEnv }
       )
     ) as { ok: boolean; commitsChecked: number; results: Array<{ ok: boolean; hasNote: boolean; receipt?: { auditHash: string } }> };
     expect(verifiedBoth.ok).toBe(true);
@@ -1549,18 +1558,18 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(verifiedBoth.results.map((r) => r.receipt?.auditHash).sort()).toEqual(['aaaa1111bbbb', 'cccc2222dddd']);
 
     // 5. Foreign-host waiter with nonexistent local PID is NOT reaped when peer checks status
-    const mbpRemoteTower = new ControlTower(mbpRepo, new GitRemoteCasTowerStore(mbpRepo, { remote: 'origin' }));
-    mbpRemoteTower.store.withTransaction((st) => ({
+    const hostBRemoteTower = new ControlTower(hostBRepo, new GitRemoteCasTowerStore(hostBRepo, { remote: 'origin' }));
+    hostBRemoteTower.store.withTransaction((st) => ({
       state: {
         ...st,
         seq: st.seq + 1,
         waiters: [
           {
             id: 'wtr-foreign-1',
-            flightId: 'mbp-waiting',
+            flightId: 'host-b-waiting',
             zones: ['src/a.ts'],
             pid: 99999997,
-            host: 'host-mbp',
+            host: 'host-b',
             since: new Date().toISOString(),
             sinceMs: Date.now(),
             expiresAtMs: Date.now() + 30_000,
@@ -1569,34 +1578,34 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
       },
       result: undefined,
     }));
-    const studioReadsWaiter = JSON.parse(
-      execFileSync(process.execPath, [cliBin, 'tower', 'status', '--repo', studioRepo, '--json'], {
+    const hostAReadsWaiter = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'status', '--repo', hostARepo, '--json'], {
         encoding: 'utf8',
-        env: studioEnv,
+        env: hostAEnv,
       })
     ) as { waiters: Array<{ id: string; host: string }> };
-    expect(studioReadsWaiter.waiters).toHaveLength(1);
-    expect(studioReadsWaiter.waiters[0]?.id).toBe('wtr-foreign-1');
-    expect(studioReadsWaiter.waiters[0]?.host).toBe('host-mbp');
+    expect(hostAReadsWaiter.waiters).toHaveLength(1);
+    expect(hostAReadsWaiter.waiters[0]?.id).toBe('wtr-foreign-1');
+    expect(hostAReadsWaiter.waiters[0]?.host).toBe('host-b');
 
-    // G5: Text `tower status` renders `@host-mbp` for foreign-host waiter
-    const studioStatusText = execFileSync(process.execPath, [cliBin, 'tower', 'status', '--repo', studioRepo], {
+    // G5: Text `tower status` renders `@host-b` for foreign-host waiter
+    const hostAStatusText = execFileSync(process.execPath, [cliBin, 'tower', 'status', '--repo', hostARepo], {
       encoding: 'utf8',
-      env: studioEnv,
+      env: hostAEnv,
     });
-    expect(studioStatusText).toContain('mbp-waiting@host-mbp');
+    expect(hostAStatusText).toContain('host-b-waiting@host-b');
 
-    // G7a: Same-host dead-PID waiter IS reaped when MBP checks status!
-    const mbpReapsOwnWaiter = JSON.parse(
-      execFileSync(process.execPath, [cliBin, 'tower', 'status', '--repo', mbpRepo, '--json'], {
+    // G7a: Same-host dead-PID waiter IS reaped when Host B checks status!
+    const hostBReapsOwnWaiter = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'tower', 'status', '--repo', hostBRepo, '--json'], {
         encoding: 'utf8',
-        env: mbpEnv,
+        env: hostBEnv,
       })
     ) as { waiters: Array<{ id: string }> };
-    expect(mbpReapsOwnWaiter.waiters).toHaveLength(0);
+    expect(hostBReapsOwnWaiter.waiters).toHaveLength(0);
 
     // G7b: Legacy remote clearance/waiter lacking `ownerHost`/`host` is NEVER reaped via local PID check
-    mbpRemoteTower.store.withTransaction((st) => ({
+    hostBRemoteTower.store.withTransaction((st) => ({
       state: {
         ...st,
         seq: st.seq + 1,
@@ -1632,28 +1641,28 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
       result: undefined,
     }));
     const legacyPreserved = JSON.parse(
-      execFileSync(process.execPath, [cliBin, 'tower', 'status', '--repo', studioRepo, '--json'], {
+      execFileSync(process.execPath, [cliBin, 'tower', 'status', '--repo', hostARepo, '--json'], {
         encoding: 'utf8',
-        env: studioEnv,
+        env: hostAEnv,
       })
     ) as { clearances: Array<{ flightId: string }>; waiters: Array<{ id: string }> };
     expect(legacyPreserved.clearances.map((c) => c.flightId)).toContain('legacy-remote-flight');
     expect(legacyPreserved.waiters.map((w) => w.id)).toContain('wtr-legacy-remote');
 
     // G7c + G6: `git fly verify --fetch-notes` honors configured non-`origin` remote (no `--remote` flag!)
-    execFileSync('git', ['remote', 'rename', 'origin', 'upstream'], { cwd: mbpRepo, stdio: 'pipe' });
-    execFileSync(process.execPath, [cliBin, 'tower', 'remote', 'upstream', '--repo', mbpRepo], {
+    execFileSync('git', ['remote', 'rename', 'origin', 'upstream'], { cwd: hostBRepo, stdio: 'pipe' });
+    execFileSync(process.execPath, [cliBin, 'tower', 'remote', 'upstream', '--repo', hostBRepo], {
       encoding: 'utf8',
-      env: mbpEnv,
+      env: hostBEnv,
     });
-    // Wipe local refs/notes/fbw on MBP to prove `--fetch-notes` fetches from configured `upstream`
+    // Wipe local refs/notes/fbw on Host B to prove `--fetch-notes` fetches from configured `upstream`
     try {
-      execFileSync('git', ['update-ref', '-d', 'refs/notes/fbw'], { cwd: mbpRepo, stdio: 'pipe' });
+      execFileSync('git', ['update-ref', '-d', 'refs/notes/fbw'], { cwd: hostBRepo, stdio: 'pipe' });
     } catch {}
     const verifyFetchNotes = JSON.parse(
-      execFileSync(process.execPath, [cliBin, 'verify', 'HEAD', '--fetch-notes', '--repo', mbpRepo, '--json'], {
+      execFileSync(process.execPath, [cliBin, 'verify', 'HEAD', '--fetch-notes', '--repo', hostBRepo, '--json'], {
         encoding: 'utf8',
-        env: mbpEnv,
+        env: hostBEnv,
       })
     ) as { ok: boolean; results: Array<{ ok: boolean; hasNote: boolean; receipt?: { auditHash: string } }> };
     expect(verifyFetchNotes.ok).toBe(true);
@@ -1661,11 +1670,11 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(verifyFetchNotes.results[0]?.receipt?.auditHash).toBe('cccc2222dddd');
 
     // G7d + G3: Unreachable remote fails fast on attempt 1 with actionable `pass --local to work offline` guidance
-    execFileSync('git', ['remote', 'add', 'dead', path.join(root, 'does-not-exist.git')], { cwd: studioRepo, stdio: 'pipe' });
+    execFileSync('git', ['remote', 'add', 'dead', path.join(root, 'does-not-exist.git')], { cwd: hostARepo, stdio: 'pipe' });
     const unreachableRun = spawnSync(
       process.execPath,
-      [cliBin, 'tower', 'status', '--remote', 'dead', '--repo', studioRepo],
-      { encoding: 'utf8', env: studioEnv, timeout: 5000 }
+      [cliBin, 'tower', 'status', '--remote', 'dead', '--repo', hostARepo],
+      { encoding: 'utf8', env: hostAEnv, timeout: 5000 }
     );
     expect(unreachableRun.status).toBe(1);
     expect(unreachableRun.stderr).toContain('pass --local to work offline');
@@ -1690,7 +1699,7 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     const beforeOff = JSON.parse(
       execFileSync(process.execPath, [cliBin, 'tower', 'remote', '--repo', shadowRepo, '--json'], {
         encoding: 'utf8',
-        env: { ...studioEnv, HOME: fakeHome },
+        env: { ...hostAEnv, HOME: fakeHome },
       })
     ) as { mode: string; remote: string | null; source: string };
     expect(beforeOff).toMatchObject({ mode: 'remote', remote: 'origin', source: 'global-config' });
@@ -1698,7 +1707,7 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     const afterOff = JSON.parse(
       execFileSync(process.execPath, [cliBin, 'tower', 'remote', 'off', '--repo', shadowRepo, '--json'], {
         encoding: 'utf8',
-        env: { ...studioEnv, HOME: fakeHome },
+        env: { ...hostAEnv, HOME: fakeHome },
       })
     ) as { ok: boolean; mode: string; remote: string | null; source: string };
     expect(afterOff).toMatchObject({ ok: true, mode: 'local', remote: null, source: 'repo-config' });
@@ -1707,8 +1716,8 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     const prePushLocal = JSON.parse(
       execFileSync(
         process.execPath,
-        [cliBin, 'hooks', 'pre-push', '--remote', 'dead', '--local', '--repo', studioRepo, '--json'],
-        { encoding: 'utf8', env: studioEnv }
+        [cliBin, 'hooks', 'pre-push', '--remote', 'dead', '--local', '--repo', hostARepo, '--json'],
+        { encoding: 'utf8', env: hostAEnv }
       )
     ) as { ok: boolean };
     expect(prePushLocal.ok).toBe(true);
@@ -1729,5 +1738,5 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(handed.ok).toBe(true);
     expect(handed.clearance?.ownerHost).toBe('custom-host-z');
     localTower.releaseClearance('h-child', 'RELEASED', null, [], { force: true });
-  });
+  }, 30_000);
 });

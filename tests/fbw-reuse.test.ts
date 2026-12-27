@@ -33,7 +33,7 @@ function writeFiles(root: string, files: Record<string, string>): void {
 }
 
 describe('Fly-by-Wire v1.2 Language Reuse Suite (use, map_template, procedure, auto_waves)', () => {
-  it('1. dogfoods examples/reuse-flight.fbw end-to-end: map_template + use + procedure + auto_waves + T0-T6 + TLA+/SMT2 + dry-run', async () => {
+  it('1. verifies examples/reuse-flight.fbw end-to-end: map_template + use + procedure + auto_waves + T0-T6 + TLA+/SMT2 + dry-run', async () => {
     const flightPath = path.join(REPO_ROOT, 'examples/reuse-flight.fbw');
     const ir = compileFlightFile(flightPath, {
       repoRoot: REPO_ROOT,
@@ -72,7 +72,7 @@ describe('Fly-by-Wire v1.2 Language Reuse Suite (use, map_template, procedure, a
     const proof = proveFlight(ir, ir.map ?? null, { repoRoot: REPO_ROOT, strictMap: true });
     expect(proof.status).toBe('PROVEN');
     const tla = exportTlaPlus(ir, ir.map ?? null, proof, { repoRoot: REPO_ROOT, strictMap: true });
-    expect(tla.tla).toContain('MODULE reuse_dogfood_FlightProof');
+    expect(tla.tla).toContain('MODULE reuse_self_test_FlightProof');
     expect(tla.cfg).toContain('INVARIANT InvAirspaceSafety');
     const smt = exportSmtLib2(ir, ir.map ?? null, proof, { repoRoot: REPO_ROOT, strictMap: true });
     expect(smt).toContain('(set-logic QF_LIA)');
@@ -199,9 +199,9 @@ flight aliased_diamond in base_env {
         'notes.txt': 'hello\n',
         'cyc-a.fbw': 'use "./cyc-b.fbw"\n',
         'cyc-b.fbw': 'use "./cyc-a.fbw"\n',
-        'sym-entry.fbw': 'use "./evil-link.fbw"\n',
+        'sym-entry.fbw': 'use "./escape-link.fbw"\n',
       });
-      fs.symlinkSync(path.join(outside, 'secret.fbw'), path.join(tmp, 'evil-link.fbw'));
+      fs.symlinkSync(path.join(outside, 'secret.fbw'), path.join(tmp, 'escape-link.fbw'));
 
       expect(() => loadProgramFile(path.join(tmp, 'a.fbw'), { repoRoot: tmp })).toThrow(/E_LOCK_VIOLATION/);
       expect(() => loadProgramFile(path.join(tmp, 'abs.fbw'), { repoRoot: tmp })).toThrow(/E_LOCK_VIOLATION/);
@@ -385,7 +385,7 @@ flight f {
       { cwd: REPO_ROOT, encoding: 'utf8' }
     );
     expect(proveOut).toContain('PROOF PROVEN');
-    expect(proveOut).toContain('flight=reuse_dogfood');
+    expect(proveOut).toContain('flight=reuse_self_test');
     expect(proveOut).toContain('T0_MAP_GROUNDING');
     expect(proveOut).toContain('T5_AIRSPACE_AND_DEPENDENCY_SAFETY');
   });

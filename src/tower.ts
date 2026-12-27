@@ -44,11 +44,17 @@ const REMOTE_DEFAULT_POLL_MS = 2_000;
 const TOWER_REMOTE_CONFIG_KEY = 'fbw.towerRemote';
 const LOCK_STALE_MS = 30_000;
 
-/** Return the local host identifier (overrideable via `FBW_HOST_ID` for custom machine labels or tests). */
+/**
+ * Return a stable, privacy-preserving host identifier.
+ * Honors explicit `FBW_HOST_ID` overrides; otherwise derives a deterministic
+ * SHA-256 fingerprint from `os.hostname()` so local machine names never leak
+ * into `refs/fbw/tower` state or remote Git repositories.
+ */
 export function getCurrentHostId(): string {
   const fromEnv = process.env['FBW_HOST_ID']?.trim();
   if (fromEnv) return fromEnv;
-  return os.hostname();
+  const digest = crypto.createHash('sha256').update(os.hostname()).digest('hex').slice(0, 12);
+  return `host-${digest}`;
 }
 
 /**
@@ -504,6 +510,11 @@ async function acquireExclusiveLockAsync(lockPath: string, timeoutMs = 30_000): 
   }
 }
 
+function serializeTowerStateForGitRef(state: TowerState): string {
+  const sanitized: TowerState = { ...state, repoRoot: '.' };
+  return `${JSON.stringify(sanitized, null, 2)}\n`;
+}
+
 function mirrorTowerStateToGitRef(repoRoot: string, jsonPayload: string): void {
   try {
     const absRoot = path.resolve(repoRoot);
@@ -620,7 +631,7 @@ export class GitNativeTowerStore implements TowerStore {
       const tmpPath = `${this.statePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
       fs.writeFileSync(tmpPath, serialized, 'utf8');
       fs.renameSync(tmpPath, this.statePath);
-      mirrorTowerStateToGitRef(this.repoRoot, serialized);
+      mirrorTowerStateToGitRef(this.repoRoot, serializeTowerStateForGitRef(next));
       return result;
     } finally {
       release();
@@ -790,7 +801,10 @@ export class GitRemoteCasTowerStore implements TowerStore {
     ) {
       throw new FbwError('E_TOWER_CONFLICT', `Corrupt remote Tower state at ${this.remote}:${this.ref} (${oid.slice(0, 12)})`);
     }
-    return parsed as unknown as TowerState;
+    return {
+      ...(parsed as unknown as TowerState),
+      repoRoot: resolveCanonicalRepoRoot(this.repoRoot),
+    };
   }
 
   private buildStateCommit(parentOid: string, serializedJson: string, seq: number): string {
@@ -842,7 +856,7 @@ export class GitRemoteCasTowerStore implements TowerStore {
       if (next === current) {
         return result;
       }
-      const serialized = `${JSON.stringify(next, null, 2)}\n`;
+      const serialized = serializeTowerStateForGitRef(next);
       const newCommitSha = this.buildStateCommit(expectedOid, serialized, next.seq);
       try {
         execFileSync(

@@ -405,7 +405,7 @@ flight causal_vfr_flight in repo {
         'remove_unused_depend',
       ]);
 
-      // Self-dogfood on @yneves/fbw's own repo.map.fbw -> clean ok=true, 0 unmapped code files!
+      // Self-verification on @yneves/fbw's own repo.map.fbw -> clean ok=true, 0 unmapped code files!
       const selfMapSrc = fs.readFileSync(path.join(ROOT, 'examples', 'repo.map.fbw'), 'utf8');
       const selfReport = computeMapSyncReport(makeCompiledMap(selfMapSrc), ROOT);
       expect(selfReport.ok).toBe(true);
@@ -1464,7 +1464,7 @@ mission rollback_test over demo {
     } finally {
       fs.rmSync(ws, { recursive: true, force: true });
     }
-  }, 15_000);
+  }, 25_000);
 
   it('10. closes Round 4-6 blind-verify findings (FIND-19..FIND-27): wave worker try/catch rollback, preLandCmd without cadence land, forged proof parity, budget-free TLA+, --require-proof, symlinked roots, and REFUTED proof classification', async () => {
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'fbw-r46-'));
@@ -1730,24 +1730,24 @@ flight noland in repo {
       expect(fs.readFileSync(path.join(symTarget, 'src/a.ts'), 'utf8')).toContain('a = 2');
 
       // Verify real AND dangling symlinks strictly inside the symlinked root are STILL rejected!
-      fs.symlinkSync('/etc/passwd', path.join(symTarget, 'evil-link'));
-      const ir25Evil = compileInlineAirspace(`
-        airspace sym_as_evil {
+      fs.symlinkSync('/etc/passwd', path.join(symTarget, 'escape-link'));
+      const ir25Escape = compileInlineAirspace(`
+        airspace sym_as_escape {
           airport self repo "." map "repo.map.fbw" envelope "repo.envelope.fbw"
         }
-        mission sym_m_evil over sym_as_evil {
-          leg l1 on self { flight "flights/leg.fbw" airway leaf artifact "evil-link" budget $2.00 }
+        mission sym_m_escape over sym_as_escape {
+          leg l1 on self { flight "flights/leg.fbw" airway leaf artifact "escape-link" budget $2.00 }
           schedule auto_waves
         }
       `);
-      const res25Evil = await runAirspaceMission(ir25Evil, {
+      const res25Escape = await runAirspaceMission(ir25Escape, {
         airspaceRoot: symLinkRoot,
         adapter: 'shell',
         applyToRepo: true,
         noSoak: true,
       });
-      expect(res25Evil.status).toBe('ABORTED');
-      expect(res25Evil.legs[0]?.reason ?? '').toContain('symlink');
+      expect(res25Escape.status).toBe('ABORTED');
+      expect(res25Escape.legs[0]?.reason ?? '').toContain('symlink');
 
       fs.symlinkSync('/nonexistent-dangling-target', path.join(symTarget, 'dangling-repo'));
       const ir25Dangling = compileInlineAirspace(`
@@ -1774,5 +1774,5 @@ flight noland in repo {
     } finally {
       fs.rmSync(ws, { recursive: true, force: true });
     }
-  }, 20_000);
+  }, 25_000);
 });

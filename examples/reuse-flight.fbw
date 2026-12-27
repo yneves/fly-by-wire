@@ -1,4 +1,4 @@
-# Fly-by-Wire v1.2 Reuse Dogfood Flight:
+# Fly-by-Wire v1.2 Self-Hosted Reuse Flight:
 # Composes shared gates (`use`), a parameterized airspace chart (`map_template`),
 # a published flight `procedure`, and deterministic Kahn `auto_waves()` synthesis
 # directly against @yneves/fbw's live codebase.
@@ -16,12 +16,12 @@ map fbw_from_template from charts.layered_compiler(
   spec_paths:       ["tests/*.test.ts", "SPEC.md"]
 )
 
-flight reuse_dogfood in standard_repo {
+flight reuse_self_test in standard_repo {
   destination compiler_reuse_verified on fbw_from_template {
     reach    [foundation, frontend, formal, ir, runtime]
     preserve [specs]
     require  beacons [unit_suite, mut_guard, cold_audit]
-    intent   "Dogfood v1.2 reuse: freeze foundation contract, then auto-schedule frontend||formal -> ir -> runtime waves"
+    intent   "Verify v1.2 reuse: freeze foundation contract, then auto-schedule frontend||formal -> ir -> runtime waves"
     exclude  ["website changes", "external dependencies"]
   }
 

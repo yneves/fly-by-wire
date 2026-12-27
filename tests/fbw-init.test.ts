@@ -149,7 +149,12 @@ describe('git fly init — repo bootstrap & agent presets', () => {
       const script = fs.readFileSync(path.join(repo, 'fbw/adapters/cold-audit.sh'), 'utf8');
       expect(script, `coldAgent=${coldPreset} must not emit placeholder`).not.toContain('placeholder');
       expect(script).toContain('COLD_AUDIT_PASS');
+      expect(script).not.toMatch(/\/Applications\/[^\s'"]+\.app\//);
       if (coldPreset === 'codex') expect(script).toContain('exec "$PROMPT"');
+      const runLaneScript = fs.readFileSync(path.join(repo, 'fbw/adapters/run-lane.sh'), 'utf8');
+      expect(runLaneScript).not.toMatch(/\/Applications\/[^\s'"]+\.app\//);
+      const presetsRaw = fs.readFileSync(path.join(repo, 'fbw/adapters/presets.json'), 'utf8');
+      expect(presetsRaw).not.toMatch(/\/Applications\/[^\s'"]+\.app\//);
     }
 
     const repo = makeTempGitRepo('fbw-traversal-');

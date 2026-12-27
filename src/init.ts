@@ -218,15 +218,22 @@ TASK:
 
   if (preset === 'agy') {
     return `${header}
-AGY="\${FBW_AGY_BIN:-/Applications/Gemini.app/Contents/Helpers/agy}"
-if [ ! -x "\$AGY" ]; then AGY="\$(command -v agy || true)"; fi
-if [ -z "\$AGY" ]; then echo "[fbw] agy CLI not found (set FBW_AGY_BIN)" >&2; exit 1; fi
-exec "\$AGY" -p "\$FULL_PROMPT" \\
-  --model "\${FBW_AGY_MODEL:-gemini-helium-medium}" \\
-  --dangerously-skip-permissions \\
-  --disable-slash-commands \\
-  --output-format text \\
-  --print-timeout "\${FBW_TIMEOUT_SEC:-105}s"
+AGY="\${FBW_AGY_BIN:-agy}"
+if ! command -v "\$AGY" >/dev/null 2>&1; then echo "[fbw] agy CLI not found (install agy on PATH or set FBW_AGY_BIN)" >&2; exit 1; fi
+if [ -n "\${FBW_AGY_MODEL:-}" ]; then
+  exec "\$AGY" -p "\$FULL_PROMPT" \\
+    --model "\$FBW_AGY_MODEL" \\
+    --dangerously-skip-permissions \\
+    --disable-slash-commands \\
+    --output-format text \\
+    --print-timeout "\${FBW_TIMEOUT_SEC:-105}s"
+else
+  exec "\$AGY" -p "\$FULL_PROMPT" \\
+    --dangerously-skip-permissions \\
+    --disable-slash-commands \\
+    --output-format text \\
+    --print-timeout "\${FBW_TIMEOUT_SEC:-105}s"
+fi
 `;
   }
 
@@ -324,12 +331,20 @@ Reply with EXACTLY one line:
 
   if (coldPreset === 'claude') {
     return `${base}
-if command -v claude >/dev/null 2>&1; then
-  OUT="\$(claude -p "\$PROMPT" --output-format text)"
-elif [ -x "/Applications/Gemini.app/Contents/Helpers/agy" ]; then
-  OUT="\$(/Applications/Gemini.app/Contents/Helpers/agy -p "\$PROMPT" --model "\${FBW_COLD_MODEL:-claude-sonnet-5-5-low}" --disable-slash-commands --output-format text --print-timeout 60s)"
+CLAUDE="\${FBW_CLAUDE_BIN:-claude}"
+if command -v "\$CLAUDE" >/dev/null 2>&1; then
+  OUT="\$("\$CLAUDE" -p "\$PROMPT" --output-format text)"
 else
-  echo "[fbw] Neither claude CLI nor agy found for cold audit" >&2; exit 1
+  AGY="\${FBW_AGY_BIN:-agy}"
+  if command -v "\$AGY" >/dev/null 2>&1; then
+    if [ -n "\${FBW_COLD_MODEL:-}" ]; then
+      OUT="\$("\$AGY" -p "\$PROMPT" --model "\$FBW_COLD_MODEL" --disable-slash-commands --output-format text --print-timeout 60s)"
+    else
+      OUT="\$("\$AGY" -p "\$PROMPT" --disable-slash-commands --output-format text --print-timeout 60s)"
+    fi
+  else
+    echo "[fbw] Neither claude CLI nor agy found for cold audit" >&2; exit 1
+  fi
 fi
 echo "\$OUT"
 echo "\$OUT" | grep -q "COLD_AUDIT_PASS"
@@ -338,10 +353,13 @@ echo "\$OUT" | grep -q "COLD_AUDIT_PASS"
 
   if (coldPreset === 'agy') {
     return `${base}
-AGY="\${FBW_AGY_BIN:-/Applications/Gemini.app/Contents/Helpers/agy}"
-if [ ! -x "\$AGY" ]; then AGY="\$(command -v agy || true)"; fi
-if [ -z "\$AGY" ]; then echo "[fbw] agy CLI not found for cold audit" >&2; exit 1; fi
-OUT="\$("\$AGY" -p "\$PROMPT" --model "\${FBW_COLD_MODEL:-gemini-helium-medium}" --disable-slash-commands --output-format text --print-timeout 60s)"
+AGY="\${FBW_AGY_BIN:-agy}"
+if ! command -v "\$AGY" >/dev/null 2>&1; then echo "[fbw] agy CLI not found for cold audit (set FBW_AGY_BIN)" >&2; exit 1; fi
+if [ -n "\${FBW_COLD_MODEL:-}" ]; then
+  OUT="\$("\$AGY" -p "\$PROMPT" --model "\$FBW_COLD_MODEL" --disable-slash-commands --output-format text --print-timeout 60s)"
+else
+  OUT="\$("\$AGY" -p "\$PROMPT" --disable-slash-commands --output-format text --print-timeout 60s)"
+fi
 echo "\$OUT"
 echo "\$OUT" | grep -q "COLD_AUDIT_PASS"
 `;
@@ -632,8 +650,7 @@ flight starter_flight in repo {
       activeCold: coldAgent,
       presets: {
         agy: {
-          cli: '/Applications/Gemini.app/Contents/Helpers/agy',
-          defaultModel: 'gemini-helium-medium',
+          cli: 'agy',
           envVars: ['FBW_AGY_BIN', 'FBW_AGY_MODEL'],
         },
         claude: {

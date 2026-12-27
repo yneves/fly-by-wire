@@ -413,7 +413,7 @@ describe('Conductor runtime host (real git worktrees)', () => {
             frame { intent "x" exclude ["y"] disprove "z" }
             lane flaky {
               owns ["src/x.txt"]
-              cmd "if [ \\"$FBW_ATTEMPT\\" -lt 3 ]; then echo 'boom at 2026-12-23T12:00:00Z pid=99' >&2; exit 1; fi; echo ok > src/x.txt"
+              cmd "if [ \\"$FBW_ATTEMPT\\" -lt 3 ]; then echo 'fault at 2026-12-23T12:00:00Z pid=99' >&2; exit 1; fi; echo ok > src/x.txt"
             }
             vote verify { channel det "grep -q ok src/x.txt" channel mut "test -f src/x.txt" }
             sequence {
@@ -1698,7 +1698,7 @@ describe('Fly-by-Wire map grounding, formal prover, and TLA+/SMT-LIB2 exporters'
   });
 
   it('grounds map zones and detects real undeclared cross-zone JS/TS imports on disk (E_MAP_DRIFT)', () => {
-    // 1. Live repo dogfood map passes strict grounding with 0 undeclared edges and 0 empty zones
+    // 1. Live repo self-hosted map passes strict grounding with 0 undeclared edges and 0 empty zones
     const repoMapPath = path.join(EXAMPLES_DIR, 'repo.map.fbw');
     const liveMap = checkMap(parseMap(fs.readFileSync(repoMapPath, 'utf8'), repoMapPath));
     expect(liveMap.ok).toBe(true);
