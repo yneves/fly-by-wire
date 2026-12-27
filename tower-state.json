@@ -1,9 +1,37 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T17:23:51.092Z",
-  "seq": 3,
-  "clearances": [],
+  "updatedAt": "2026-12-27T18:36:30.693Z",
+  "seq": 4,
+  "clearances": [
+    {
+      "id": "clr-ceb19864f1ba",
+      "flightId": "attest-tiers-impl",
+      "flightName": "attest-tiers-impl",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "README.md",
+        "SPEC.md",
+        "rules/git-fly.md",
+        "src/cli.ts",
+        "src/git-native.ts",
+        "src/index.ts",
+        "src/types.ts",
+        "tests/fbw-cohesion.test.ts",
+        "tests/fbw-rules-installer.test.ts"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T18:36:30.693Z",
+      "initialAcquiredAtMs": 1798396590693,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-27T18:41:30.693Z",
+      "expiresAtMs": 1798396890693,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-468355ddd5",
