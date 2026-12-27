@@ -1,0 +1,23 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-remote-local-fluid",
+  "clearanceId": "clr-05e3f2d0816e",
+  "zones": [
+    "src/types.ts",
+    "src/tower.ts",
+    "src/git-native.ts",
+    "src/cli.ts",
+    "src/index.ts",
+    "scripts/install-git-fly.sh",
+    "rules/git-fly.md",
+    "README.md",
+    "SPEC.md",
+    "tests/fbw-rules-installer.test.ts"
+  ],
+  "mapHash": null,
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": "5516a4e05753e143d995",
+  "owner": null,
+  "landedAt": "2026-12-27T03:41:07.368Z"
+}
