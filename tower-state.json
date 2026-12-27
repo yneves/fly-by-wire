@@ -1,9 +1,31 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T18:55:27.651Z",
-  "seq": 15,
-  "clearances": [],
+  "updatedAt": "2026-12-27T18:56:14.709Z",
+  "seq": 16,
+  "clearances": [
+    {
+      "id": "clr-2e9ec63dc394",
+      "flightId": "land-rules-attest-switch",
+      "flightName": "land-rules-attest-switch",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "rules/git-fly.md",
+        "tests/fbw-rules-installer.test.ts"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-27T18:56:14.709Z",
+      "initialAcquiredAtMs": 1798397774709,
+      "renewCount": 0,
+      "ownerPid": 11161,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-27T19:01:14.709Z",
+      "expiresAtMs": 1798398074709,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-468355ddd5",
