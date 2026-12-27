@@ -1,16 +1,16 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T17:23:38.571Z",
-  "seq": 2,
-  "clearances": [
+  "updatedAt": "2026-12-27T17:23:51.092Z",
+  "seq": 3,
+  "clearances": [],
+  "notams": [
     {
-      "id": "clr-fc42a2f20e19",
+      "id": "ntm-468355ddd5",
+      "ts": "2026-12-27T17:23:51.092Z",
+      "kind": "LANDED",
       "flightId": "land-opsec-cleanup",
-      "flightName": "land-opsec-cleanup",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
+      "headSha": "855ea56f627b75aad364969395ce16223d049bad",
       "zones": [
         ".github/workflows/ci.yml",
         ".gitignore",
@@ -25,17 +25,8 @@
         "tests/fbw-rules-installer.test.ts",
         "tests/fbw-v2-atc.test.ts"
       ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T17:23:38.571Z",
-      "initialAcquiredAtMs": 1798392218571,
-      "renewCount": 0,
-      "ownerPid": 58589,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T17:28:38.571Z",
-      "expiresAtMs": 1798392518571,
-      "missionId": null
+      "summary": "Flight land-opsec-cleanup landed 855ea56f touching zones [.github/workflows/ci.yml, .gitignore, README.md, examples/reuse-flight.fbw, src/init.ts, src/tower.ts, tests/fbw-cohesion.test.ts, tests/fbw-init.test.ts, tests/fbw-lang.test.ts, tests/fbw-reuse.test.ts, tests/fbw-rules-installer.test.ts, tests/fbw-v2-atc.test.ts]"
     }
   ],
-  "notams": [],
   "waiters": []
 }
