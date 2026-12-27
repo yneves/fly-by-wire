@@ -66,6 +66,7 @@ describe('Cross-artifact cohesion gate (v2.3 git-fly-first SSOT, subtraction led
     expect(spec).not.toContain('Specification v2.1');
     expect(spec).not.toContain('Specification v2.2');
     expect(spec).not.toContain('Specification v2.3');
+    expect(spec).not.toContain('Specification v2.4');
   });
 
   it('enforces subtraction ledger: IDE plugins & MCP server are completely removed across disk, CLI, package, CI, and docs', () => {

@@ -1,4 +1,4 @@
-# Fly-by-Wire Progression Language (`*.fbw`) — Specification v2.4
+# Fly-by-Wire Progression Language (`*.fbw`) — Specification v2.5
 
 **Audience:** Implementers, language tool authors, and repository operators using `git fly` (`@yneves/fbw`, alias `fbw`).
 

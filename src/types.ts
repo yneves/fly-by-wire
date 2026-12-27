@@ -1783,8 +1783,8 @@ export interface AirspaceRunResult {
 // Fly-by-Wire Canonical Release Metadata, Repo Bootstrap (`git fly init`) & Presets
 // ============================================================================
 
-export const FBW_VERSION = '2.4.0';
-export const FBW_MINOR_VERSION = 'v2.4';
+export const FBW_VERSION = '2.5.0';
+export const FBW_MINOR_VERSION = 'v2.5';
 
 export type AgentPresetName = 'agy' | 'claude' | 'grok' | 'codex' | 'shell';
 
