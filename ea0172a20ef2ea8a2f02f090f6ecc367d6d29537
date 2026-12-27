@@ -1,0 +1,17 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-rules-attest-switch",
+  "clearanceId": "clr-2e9ec63dc394",
+  "commitSha": "ea0172a20ef2ea8a2f02f090f6ecc367d6d29537",
+  "treeSha": "e2b694d54a0fa9b7e77a11e38c3690835e76ad1d",
+  "zones": [
+    "rules/git-fly.md",
+    "tests/fbw-rules-installer.test.ts"
+  ],
+  "mapHash": null,
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-27T18:56:21.138Z"
+}
