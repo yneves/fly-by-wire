@@ -1,38 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-27T18:51:23.406Z",
-  "seq": 12,
-  "clearances": [
-    {
-      "id": "clr-6c93d8ba9372",
-      "flightId": "land-attest-tiers",
-      "flightName": "land-attest-tiers",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "README.md",
-        "SPEC.md",
-        "rules/git-fly.md",
-        "src/cli.ts",
-        "src/git-native.ts",
-        "src/index.ts",
-        "src/types.ts",
-        "tests/fbw-cohesion.test.ts",
-        "tests/fbw-rules-installer.test.ts"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-27T18:51:23.406Z",
-      "initialAcquiredAtMs": 1798397483406,
-      "renewCount": 0,
-      "ownerPid": 40169,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-27T18:56:23.406Z",
-      "expiresAtMs": 1798397783406,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-27T18:51:38.785Z",
+  "seq": 13,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-468355ddd5",
@@ -55,6 +26,25 @@
         "tests/fbw-v2-atc.test.ts"
       ],
       "summary": "Flight land-opsec-cleanup landed 855ea56f touching zones [.github/workflows/ci.yml, .gitignore, README.md, examples/reuse-flight.fbw, src/init.ts, src/tower.ts, tests/fbw-cohesion.test.ts, tests/fbw-init.test.ts, tests/fbw-lang.test.ts, tests/fbw-reuse.test.ts, tests/fbw-rules-installer.test.ts, tests/fbw-v2-atc.test.ts]"
+    },
+    {
+      "id": "ntm-7598b3fd63",
+      "ts": "2026-12-27T18:51:38.785Z",
+      "kind": "LANDED",
+      "flightId": "land-attest-tiers",
+      "headSha": "792c060bd73629b419338744db925d3fb435aef0",
+      "zones": [
+        "README.md",
+        "SPEC.md",
+        "rules/git-fly.md",
+        "src/cli.ts",
+        "src/git-native.ts",
+        "src/index.ts",
+        "src/types.ts",
+        "tests/fbw-cohesion.test.ts",
+        "tests/fbw-rules-installer.test.ts"
+      ],
+      "summary": "Flight land-attest-tiers landed 792c060b touching zones [README.md, SPEC.md, rules/git-fly.md, src/cli.ts, src/git-native.ts, src/index.ts, src/types.ts, tests/fbw-cohesion.test.ts, tests/fbw-rules-installer.test.ts]"
     }
   ],
   "waiters": []
