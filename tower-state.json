@@ -1,37 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T00:51:47.430Z",
-  "seq": 26,
-  "clearances": [
-    {
-      "id": "clr-afd9e3a61b39",
-      "flightId": "land-retro2-fixes-1-5",
-      "flightName": "land-retro2-fixes-1-5",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "README.md",
-        "SPEC.md",
-        "src/cli.ts",
-        "src/init.ts",
-        "src/tower.ts",
-        "src/types.ts",
-        "tests/fbw-init.test.ts",
-        "tests/fbw-rules-installer.test.ts"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-28T00:51:47.430Z",
-      "initialAcquiredAtMs": 1798419107430,
-      "renewCount": 0,
-      "ownerPid": 52937,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-28T00:56:47.430Z",
-      "expiresAtMs": 1798419407430,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-28T00:52:00.448Z",
+  "seq": 27,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-468355ddd5",
@@ -85,6 +57,24 @@
         "tests/fbw-rules-installer.test.ts"
       ],
       "summary": "Flight land-rules-attest-switch landed ea0172a2 touching zones [rules/git-fly.md, tests/fbw-rules-installer.test.ts]"
+    },
+    {
+      "id": "ntm-afb86b8b17",
+      "ts": "2026-12-28T00:52:00.448Z",
+      "kind": "LANDED",
+      "flightId": "land-retro2-fixes-1-5",
+      "headSha": "4e6ade861de9c2a3e5b21664eb2106c06eecb8df",
+      "zones": [
+        "README.md",
+        "SPEC.md",
+        "src/cli.ts",
+        "src/init.ts",
+        "src/tower.ts",
+        "src/types.ts",
+        "tests/fbw-init.test.ts",
+        "tests/fbw-rules-installer.test.ts"
+      ],
+      "summary": "Flight land-retro2-fixes-1-5 landed 4e6ade86 touching zones [README.md, SPEC.md, src/cli.ts, src/init.ts, src/tower.ts, src/types.ts, tests/fbw-init.test.ts, tests/fbw-rules-installer.test.ts]"
     }
   ],
   "waiters": []
