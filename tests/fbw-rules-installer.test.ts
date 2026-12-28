@@ -2063,4 +2063,194 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(signerMismatch.ok).toBe(false);
     expect(signerMismatch.error).toContain('does not match signature principal');
   }, 30_000);
+
+  it('handles multi-refspec rebase, lock-free concurrent remote-CAS fetches, transient transport retries, and external worktree lane adopt', async () => {
+    const cliBin = path.join(REPO_ROOT, 'bin', 'git-fly.ts');
+    const bare = makeTempDir('fbw-retro2-bare-');
+    const repo = makeTempDir('fbw-retro2-repo-');
+    const peer = makeTempDir('fbw-retro2-peer-');
+
+    execFileSync('git', ['init', '--bare', '-b', 'main'], { cwd: bare, stdio: 'pipe' });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'dev@example.com'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Dev'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['remote', 'add', 'origin', bare], { cwd: repo, stdio: 'pipe' });
+    fs.writeFileSync(path.join(repo, 'app.txt'), 'v1\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'peer.txt'), 'p1\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: repo, stdio: 'pipe' });
+
+    // Configure an extra fetch refspec (+refs/notes/fbw:refs/notes/fbw) that previously caused
+    // bare `git pull --rebase --autostash` to abort with `fatal: Cannot rebase onto multiple branches.`
+    execFileSync('git', ['config', '--add', 'remote.origin.fetch', '+refs/notes/fbw:refs/notes/fbw'], { cwd: repo, stdio: 'pipe' });
+
+    // Advance origin/main from a peer clone so tower land MUST actually rebase!
+    execFileSync('git', ['clone', bare, peer], { stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'peer@example.com'], { cwd: peer, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Peer'], { cwd: peer, stdio: 'pipe' });
+    fs.writeFileSync(path.join(peer, 'peer.txt'), 'p2\n', 'utf8');
+    execFileSync('git', ['add', 'peer.txt'], { cwd: peer, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'peer update'], { cwd: peer, stdio: 'pipe' });
+    execFileSync('git', ['push', 'origin', 'main'], { cwd: peer, stdio: 'pipe' });
+
+    // (1) tower land succeeds with explicit upstream rebase despite extra fetch refspec
+    fs.writeFileSync(path.join(repo, 'app.txt'), 'v2\n', 'utf8');
+    const landRes = spawnSync(
+      'node',
+      [cliBin, 'tower', 'land', 'land-multiref', '--zones', 'app.txt', '--message', 'feat: explicit upstream rebase', '--push', '--local', '--repo', repo],
+      { encoding: 'utf8' }
+    );
+    expect(landRes.status, `tower land failed: ${landRes.stderr}\n${landRes.stdout}`).toBe(0);
+    expect(landRes.stdout).toContain('[LANDED]');
+
+    // (2) Lock-free concurrent GitRemoteCasTowerStore reads/writes from 6 parallel child processes
+    const seedStore = new GitRemoteCasTowerStore(repo, { remote: 'origin', retryBaseDelayMs: 5 });
+    const seedTower = new ControlTower(repo, seedStore);
+    seedTower.requestClearance({
+      flightId: 'seed',
+      flightName: 'seed',
+      irHash: '0'.repeat(64),
+      mapHash: null,
+      zones: ['seed.txt'],
+      upstreamZones: [],
+      baseSha: '0'.repeat(40),
+      ttlMs: 300_000,
+    });
+    seedTower.releaseClearance('seed', 'RELEASED');
+
+    const parallelProcs = Array.from({ length: 6 }, (_, idx) =>
+      new Promise<{ code: number | null; stderr: string }>((resolve) => {
+        execFile(
+          'node',
+          [cliBin, 'tower', 'status', '--remote', 'origin', '--repo', repo, '--json'],
+          { encoding: 'utf8' },
+          (err, _stdout, stderr) => {
+            resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stderr: `${stderr ?? ''} ${idx}` });
+          }
+        );
+      })
+    );
+    const parallelResults = await Promise.all(parallelProcs);
+    for (const r of parallelResults) {
+      expect(r.code, `parallel remote-CAS status failed: ${r.stderr}`).toBe(0);
+    }
+    const leakedTmpRefs = execFileSync('git', ['for-each-ref', 'refs/fbw/tmp/'], { cwd: repo, encoding: 'utf8' }).trim();
+    expect(leakedTmpRefs).toBe('');
+
+    // (3) Transient SSH/network error triggers bounded retry and recovers; permanent error fails fast
+    const flakyBinDir = makeTempDir('fbw-flaky-git-');
+    const counterFile = path.join(flakyBinDir, 'count.txt');
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const flakyGit = path.join(flakyBinDir, 'git');
+    fs.writeFileSync(
+      flakyGit,
+      [
+        '#!/usr/bin/env bash',
+        `if [ "$1" = "fetch" ]; then`,
+        `  c=0; [ -f "${counterFile}" ] && c=$(cat "${counterFile}")`,
+        `  c=$((c + 1)); echo "$c" > "${counterFile}"`,
+        `  if [ "$c" -eq 1 ]; then echo "Connection closed by 192.0.2.1 port 22" >&2; exit 128; fi`,
+        `fi`,
+        `exec "${realGit}" "$@"`,
+        '',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+    const origPath = process.env['PATH'] ?? '';
+    process.env['PATH'] = `${flakyBinDir}:${origPath}`;
+    try {
+      const retryStore = new GitRemoteCasTowerStore(repo, { remote: 'origin', transportRetries: 3, retryBaseDelayMs: 5 });
+      const st = retryStore.readState();
+      expect(st.schema).toBe('fbw-tower/v2');
+      expect(Number(fs.readFileSync(counterFile, 'utf8').trim())).toBe(2);
+
+      // Permanent auth error fails fast on attempt 1 without retrying
+      const permCounterFile = path.join(flakyBinDir, 'perm-count.txt');
+      fs.writeFileSync(
+        flakyGit,
+        [
+          '#!/usr/bin/env bash',
+          `if [ "$1" = "fetch" ]; then`,
+          `  c=0; [ -f "${permCounterFile}" ] && c=$(cat "${permCounterFile}")`,
+          `  c=$((c + 1)); echo "$c" > "${permCounterFile}"`,
+          `  echo "Permission denied (publickey)." >&2; exit 128`,
+          `fi`,
+          `exec "${realGit}" "$@"`,
+          '',
+        ].join('\n'),
+        { mode: 0o755 }
+      );
+      const permStore = new GitRemoteCasTowerStore(repo, { remote: 'origin', transportRetries: 3, retryBaseDelayMs: 5 });
+      expect(() => permStore.readState()).toThrow(/Cannot reach Git remote.*Permission denied/i);
+      expect(Number(fs.readFileSync(permCounterFile, 'utf8').trim())).toBe(1);
+    } finally {
+      process.env['PATH'] = origPath;
+    }
+
+    // (5) External linked git worktree adoption via `git fly lane adopt`, `lane land`, and `lane clean`
+    // Rejects adopting a subdirectory of the primary repository (must be an actual linked worktree)
+    const primarySubdir = path.join(repo, 'sub');
+    fs.mkdirSync(primarySubdir, { recursive: true });
+    const badAdopt = spawnSync(
+      'node',
+      [cliBin, 'lane', 'adopt', 'bad-sub', '--worktree', primarySubdir, '--zones', 'app.txt', '--local', '--repo', repo, '--json'],
+      { encoding: 'utf8' }
+    );
+    expect(badAdopt.status).toBe(1);
+    expect(badAdopt.stdout).toContain('Cannot adopt primary repository path');
+
+    const extWt = path.join(makeTempDir('fbw-ext-wt-parent-'), 'rast-wt-worker-1');
+    execFileSync('git', ['worktree', 'add', '-b', 'ext-worker-1', extWt, 'HEAD'], { cwd: repo, stdio: 'pipe' });
+    fs.writeFileSync(path.join(extWt, 'worker.txt'), 'from external worktree\n', 'utf8');
+    execFileSync('git', ['add', 'worker.txt'], { cwd: extWt, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'ext worker commit'], { cwd: extWt, stdio: 'pipe' });
+
+    const adoptRes = spawnSync(
+      'node',
+      [cliBin, 'lane', 'adopt', 'ext-w1', '--worktree', extWt, '--zones', 'worker.txt', '--local', '--repo', repo, '--json'],
+      { encoding: 'utf8' }
+    );
+    expect(adoptRes.status, `lane adopt failed: ${adoptRes.stderr}\n${adoptRes.stdout}`).toBe(0);
+    const adopted = JSON.parse(adoptRes.stdout) as { ok: boolean; lane: { adopted?: boolean; worktreePath: string } };
+    expect(adopted.ok).toBe(true);
+    expect(adopted.lane.adopted).toBe(true);
+
+    // Advance peer again so lane land also exercises explicit upstream rebase with extra fetch refspec!
+    execFileSync('git', ['pull', '--rebase', 'origin', 'main'], { cwd: peer, stdio: 'pipe' });
+    fs.writeFileSync(path.join(peer, 'peer.txt'), 'p3\n', 'utf8');
+    execFileSync('git', ['add', 'peer.txt'], { cwd: peer, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'peer update 3'], { cwd: peer, stdio: 'pipe' });
+    execFileSync('git', ['push', 'origin', 'main'], { cwd: peer, stdio: 'pipe' });
+
+    const laneLandRes = spawnSync(
+      'node',
+      [cliBin, 'lane', 'land', 'ext-w1', '--message', 'feat: land adopted worktree', '--push', '--local', '--repo', repo, '--json'],
+      { encoding: 'utf8' }
+    );
+    expect(laneLandRes.status, `lane land failed: ${laneLandRes.stderr}\n${laneLandRes.stdout}`).toBe(0);
+    expect(fs.existsSync(path.join(repo, 'worker.txt'))).toBe(true);
+    // Adopted external worktree is preserved on disk unless --force is passed
+    expect(fs.existsSync(extWt)).toBe(true);
+
+    // Re-adopt and verify `lane clean` without --force preserves external worktree
+    const adopt2 = spawnSync(
+      'node',
+      [cliBin, 'lane', 'adopt', 'ext-w2', '--worktree', extWt, '--zones', 'worker.txt', '--local', '--repo', repo, '--json'],
+      { encoding: 'utf8' }
+    );
+    expect(adopt2.status).toBe(0);
+    const clean2 = spawnSync(
+      'node',
+      [cliBin, 'lane', 'clean', 'ext-w2', '--local', '--repo', repo, '--json'],
+      { encoding: 'utf8' }
+    );
+    expect(clean2.status).toBe(0);
+    const clean2Json = JSON.parse(clean2.stdout) as { ok: boolean; worktreePreserved: boolean };
+    expect(clean2Json.worktreePreserved).toBe(true);
+    expect(fs.existsSync(extWt)).toBe(true);
+
+    // Cleanup external worktree
+    execFileSync('git', ['worktree', 'remove', '--force', extWt], { cwd: repo, stdio: 'pipe' });
+  }, 30_000);
 });

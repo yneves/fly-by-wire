@@ -1,4 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { FbwError } from './errors.ts';
 import { installGitHooks, syncGitAttributes, validateSafeFbwDir } from './git-native.ts';
@@ -408,6 +410,125 @@ echo "COLD_AUDIT_PASS: shell cold-audit placeholder verified diff cleanliness"
  *     `fbw/adapters/presets.json`, and a proven-ready `fbw/starter-flight.fbw`
  *   - Idempotently appends `.fbw/` to `.gitignore`
  */
+function detectDefaultGateCmd(repoRoot: string): string {
+  const pkgPath = path.join(repoRoot, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { scripts?: Record<string, string> };
+      const runner = fs.existsSync(path.join(repoRoot, 'pnpm-lock.yaml')) ? 'pnpm' : 'npm';
+      if (pkg.scripts && typeof pkg.scripts['verify'] === 'string' && pkg.scripts['verify'].trim().length > 0) {
+        return `${runner} run verify`;
+      }
+      if (pkg.scripts && typeof pkg.scripts['test'] === 'string' && pkg.scripts['test'].trim().length > 0) {
+        return runner === 'pnpm' ? 'pnpm test' : 'npm test';
+      }
+    } catch {
+      // fall through
+    }
+  }
+  if (fs.existsSync(path.join(repoRoot, 'Cargo.toml'))) return 'cargo test --workspace';
+  if (fs.existsSync(path.join(repoRoot, 'go.mod'))) return 'go test ./...';
+  if (fs.existsSync(path.join(repoRoot, 'pyproject.toml')) || fs.existsSync(path.join(repoRoot, 'pytest.ini'))) {
+    return 'pytest';
+  }
+  return 'git status --short';
+}
+
+function expandHomePath(p: string): string {
+  if (p === '~') return os.homedir();
+  if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+function readPublicKeyLine(candidatePath: string): string | null {
+  const abs = path.resolve(expandHomePath(candidatePath.trim()));
+  if (!fs.existsSync(abs)) return null;
+  if (abs.endsWith('.pub')) {
+    const line = fs.readFileSync(abs, 'utf8').split(/\r?\n/).find((l) => l.trim().length > 0 && !l.trim().startsWith('#'));
+    return line ? line.trim() : null;
+  }
+  const pubSibling = `${abs}.pub`;
+  if (fs.existsSync(pubSibling)) {
+    const line = fs.readFileSync(pubSibling, 'utf8').split(/\r?\n/).find((l) => l.trim().length > 0 && !l.trim().startsWith('#'));
+    if (line) return line.trim();
+  }
+  try {
+    const derived = execFileSync('ssh-keygen', ['-y', '-f', abs], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    return derived.length > 0 ? derived : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolvePublicKeyForInit(repoRoot: string, signKeyOpt?: string): string | null {
+  const candidates: string[] = [];
+  if (signKeyOpt && signKeyOpt.trim().length > 0) candidates.push(signKeyOpt.trim());
+  if (process.env['FBW_SIGN_KEY']?.trim()) candidates.push(process.env['FBW_SIGN_KEY'].trim());
+  try {
+    const gitKey = execFileSync('git', ['config', '--get', 'user.signingkey'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    if (gitKey) candidates.push(gitKey);
+  } catch {
+    // optional
+  }
+  candidates.push('~/.ssh/id_ed25519.pub', '~/.ssh/id_rsa.pub');
+  for (const c of candidates) {
+    const pub = readPublicKeyLine(c);
+    if (pub) return pub;
+  }
+  return null;
+}
+
+function resolvePrincipalForInit(repoRoot: string, principalOpt?: string): string {
+  if (principalOpt && principalOpt.trim().length > 0) return principalOpt.trim();
+  try {
+    const email = execFileSync('git', ['config', '--get', 'user.email'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    if (email) return email;
+  } catch {
+    // optional
+  }
+  try {
+    return `${os.userInfo().username}@local`;
+  } catch {
+    return 'developer@local';
+  }
+}
+
+function buildFbwVerifyWorkflowYaml(): string {
+  return [
+    'name: FBW Attestation Verify',
+    '',
+    'on:',
+    '  push:',
+    '    branches: [main]',
+    '  pull_request:',
+    '',
+    'jobs:',
+    '  verify:',
+    '    runs-on: ubuntu-latest',
+    '    steps:',
+    '      - uses: actions/checkout@v4',
+    '        with:',
+    '          fetch-depth: 0',
+    '      - uses: actions/setup-node@v4',
+    '        with:',
+    '          node-version: "22"',
+    '      - name: Verify signed FBW attestation',
+    '        run: npx -y --package=@yneves/fbw git-fly verify HEAD --fetch-notes --require-signed',
+    '',
+  ].join('\n');
+}
+
 export function initRepository(opts: InitRepoOptions = {}): InitRepoResult {
   const requestedRoot = path.resolve(opts.repoRoot ?? process.cwd());
   if (!fs.existsSync(requestedRoot) || !fs.statSync(requestedRoot).isDirectory()) {
@@ -702,14 +823,69 @@ flight starter_flight in repo {
   writeArtifact('adapters/cold-audit.sh', buildColdAuditScript(coldAgent), 0o755);
   writeArtifact('adapters/presets.json', presetsJson);
 
-  // Safely ensure .fbw/ is ignored in .gitignore
+  // Safely ensure .fbw/ runtime state is ignored in .gitignore.
+  // When --attest is enabled, keep .fbw/gates.json and .fbw/allowed_signers trackable!
   const giPath = path.join(repoRoot, '.gitignore');
   const giPrev = fs.existsSync(giPath) ? fs.readFileSync(giPath, 'utf8') : '';
   const giLines = giPrev.split(/\r?\n/).map((l) => l.trim());
-  if (!giLines.includes('.fbw') && !giLines.includes('.fbw/')) {
+  if (opts.attest) {
+    const filtered = giPrev
+      .split(/\r?\n/)
+      .filter((l) => l.trim() !== '.fbw' && l.trim() !== '.fbw/');
+    const existingSet = new Set(filtered.map((l) => l.trim()));
+    const toAdd = ['.fbw/*', '!.fbw/gates.json', '!.fbw/allowed_signers'].filter((entry) => !existingSet.has(entry));
+    if (toAdd.length > 0 || filtered.length !== giPrev.split(/\r?\n/).length) {
+      const base = filtered.join('\n').replace(/\n+$/, '');
+      const next = `${base.length > 0 ? `${base}\n` : ''}${toAdd.join('\n')}\n`;
+      fs.writeFileSync(giPath, next, 'utf8');
+      filesWritten.push('.gitignore');
+    }
+  } else if (!giLines.includes('.fbw') && !giLines.includes('.fbw/') && !giLines.includes('.fbw/*')) {
     const next = giPrev.length > 0 && !giPrev.endsWith('\n') ? `${giPrev}\n.fbw/\n` : `${giPrev}.fbw/\n`;
     fs.writeFileSync(giPath, next, 'utf8');
     filesWritten.push('.gitignore');
+  }
+
+  let attestBootstrapped: boolean | undefined;
+  let ciVerifyWritten: boolean | undefined;
+  const writeRepoFile = (relPath: string, content: string): boolean => {
+    const abs = path.join(repoRoot, relPath);
+    if (!force && fs.existsSync(abs)) {
+      filesSkipped.push(relPath);
+      return false;
+    }
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, content, 'utf8');
+    filesWritten.push(relPath);
+    return true;
+  };
+  if (opts.attest) {
+    const defaultCmd = detectDefaultGateCmd(repoRoot);
+    const gatesPayload = {
+      schema: 'fbw-gates/v1',
+      signers: '.fbw/allowed_signers',
+      map: `${outRel}/repo.map.fbw`,
+      requireSigned: true,
+      gates: [
+        {
+          id: 'verify',
+          cmd: defaultCmd,
+        },
+      ],
+    };
+    writeRepoFile('.fbw/gates.json', `${JSON.stringify(gatesPayload, null, 2)}\n`);
+    const principal = resolvePrincipalForInit(repoRoot, opts.principal);
+    const pubKey = resolvePublicKeyForInit(repoRoot, opts.signKey);
+    const allowedSignersContent = pubKey
+      ? `${principal} namespaces="fbw-receipt-v1" ${pubKey}\n`
+      : `# Add your OpenSSH public key below for signed git fly attestations:\n# ${principal} namespaces="fbw-receipt-v1" ssh-ed25519 AAAA...\n`;
+    writeRepoFile('.fbw/allowed_signers', allowedSignersContent);
+    attestBootstrapped = true;
+    if (opts.ciVerify) {
+      ciVerifyWritten = writeRepoFile('.github/workflows/fbw-verify.yml', buildFbwVerifyWorkflowYaml());
+    }
+  } else if (opts.ciVerify) {
+    ciVerifyWritten = writeRepoFile('.github/workflows/fbw-verify.yml', buildFbwVerifyWorkflowYaml());
   }
 
   // Verify the generated (or existing) map grounds cleanly on disk
@@ -778,5 +954,7 @@ flight starter_flight in repo {
     undeclaredEdges,
     ...(hooksInstalled !== undefined ? { hooksInstalled } : {}),
     ...(gitAttributesUpdated !== undefined ? { gitAttributesUpdated } : {}),
+    ...(attestBootstrapped !== undefined ? { attestBootstrapped } : {}),
+    ...(ciVerifyWritten !== undefined ? { ciVerifyWritten } : {}),
   };
 }

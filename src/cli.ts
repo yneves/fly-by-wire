@@ -77,6 +77,9 @@ interface CliOptions {
   allowedSigners: string | null;
   requireCmd: string | null;
   base: string;
+  baseExplicit: boolean;
+  worktreePath: string | null;
+  ciVerify: boolean;
   keepWorktree: boolean;
   pruneExpired: boolean;
   all: boolean;
@@ -185,6 +188,9 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     allowedSigners: null,
     requireCmd: null,
     base: 'HEAD',
+    baseExplicit: false,
+    worktreePath: null,
+    ciVerify: false,
     keepWorktree: false,
     pruneExpired: false,
     all: false,
@@ -354,7 +360,13 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       i += 1;
     } else if (a === '--base') {
       opts.base = requireValue(a, i);
+      opts.baseExplicit = true;
       i += 1;
+    } else if (a === '--worktree') {
+      opts.worktreePath = requireValue(a, i);
+      i += 1;
+    } else if (a === '--ci-verify') {
+      opts.ciVerify = true;
     } else if (a === '--keep-worktree') {
       opts.keepWorktree = true;
     } else if (a === '--prune-expired') {
@@ -827,7 +839,7 @@ Usage:
   ${progName} <flight.fbw|mission.airspace.fbw> [run flags...]
 
 Setup & Git Hooks:
-  ${progName} init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir fbw] [--hooks] [--gitattributes] [--force] [--json]
+  ${progName} init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir fbw] [--hooks] [--gitattributes] [--attest] [--ci-verify] [--sign-key <path>] [--principal <id>] [--force] [--json]
   ${progName} hooks     install|status|uninstall|pre-commit|pre-push [--repo <dir>] [--out-dir fbw] [--gitattributes] [--remote origin] [--require-proof] [--strict-loc] [--force] [--json]
   ${progName} verify    [rev-range] [--repo <dir>] [--remote <origin>] [--fetch-notes] [--require-signed] [--allowed-signers <file>] [--gates <file>] [--require-cmd <cmd>] [--envelope <env.fbw>] [--map <map.fbw>] [--out-dir fbw] [--require-proof] [--allow-override] [--json]
   ${progName} attest    [rev] [--cmd <cmd>] [--gates <file>] [--all-gates] [--sign] [--no-sign] [--sign-key <path>] [--principal <id>] [--env-tag <tag>] [--push-notes] [--remote <origin>] [--local] [--repo <dir>] [--json]
@@ -842,7 +854,7 @@ Airspace Grounding & Formal Prover:
 Execution, Worktree Lanes, Control Tower & Multi-Repo Federation:
   ${progName} run       <flight.fbw|ir.json> [--envelope <env.fbw>] [--map <map.fbw>] [--repo <dir>] [--adapter shell|dry-run] [--tower] [--tower-remote origin] [--max-go-arounds <n>] [--lease-ttl <ms>] [--no-git-notes] [--log <dir>] [--no-soak] [--apply] [--enforce-stale] [--strict-map] [--require-proof] [--json]
   ${progName} trace     <flight-log.ndjson>
-  ${progName} lane      open|list|land|clean [id] [--zones z1,z2] [--base HEAD] [--message <msg>] [--verify-cmd <cmd>] [--audit-hash <h>] [--receipt] [--attest] [--sign] [--sign-key <path>] [--principal <id>] [--env-tag <tag>] [--gates <file>] [--push] [--no-rebase] [--allow-large] [--keep-worktree] [--owner <tok>] [--pid <n>] [--bind-pid] [--lease-ttl <ms>] [--remote <origin>] [--local] [--force] [--repo <dir>] [--json]
+  ${progName} lane      open|adopt|list|land|clean [id] [--zones z1,z2] [--worktree <path>] [--base HEAD] [--message <msg>] [--verify-cmd <cmd>] [--audit-hash <h>] [--receipt] [--attest] [--sign] [--sign-key <path>] [--principal <id>] [--env-tag <tag>] [--gates <file>] [--push] [--no-rebase] [--allow-large] [--keep-worktree] [--owner <tok>] [--pid <n>] [--bind-pid] [--lease-ttl <ms>] [--remote <origin>] [--local] [--force] [--repo <dir>] [--json]
   ${progName} tower     status|clear|renew|handoff|check|run|land|log|fleet|remote|notam|release|serve [arg] [--repo <dir>] [--remote <origin>] [--local] [--global] [--root <dir>] [--host 127.0.0.1] [--port 4720] [--token <secret>] [--zones z1,z2] [--upstream u1,u2] [--replace id1,id2] [--owner <tok>] [--to <id>] [--to-owner <tok>] [--pid <n>] [--bind-pid] [--lease-ttl <ms>] [--max-hold <ms>] [--wait] [--no-wait] [--wait-timeout <ms>] [--poll-ms <ms>] [--message <msg>] [--verify-cmd <cmd>] [--audit-hash <h>] [--receipt] [--attest] [--sign] [--sign-key <path>] [--principal <id>] [--env-tag <tag>] [--gates <file>] [--push] [--no-rebase] [--allow-large] [--limit <n>] [--flight <id>] [--prune-expired] [--all] [--max-depth <n>] [--strict] [--force] [--kind ADVISORY] [--json] [-- <cmd...>]
   ${progName} airspace  check|prove|compile|run <airspace.fbw|ir.json> [--root <dir>] [--out <file>] [--tla <dir>] [--smt <file.smt2>] [--adapter shell|dry-run] [--apply] [--no-soak] [--strict-map] [--require-proof] [--log <dir>] [--json]`);
 }
@@ -910,6 +922,10 @@ export async function main(
         force: opts.force,
         installHooks: opts.hooks,
         syncGitAttributes: opts.gitAttributes,
+        attest: opts.attest,
+        ciVerify: opts.ciVerify,
+        signKey: opts.signKey ?? undefined,
+        principal: opts.principal ?? undefined,
       });
       if (opts.json) {
         console.log(JSON.stringify(res, null, 2));
@@ -1166,6 +1182,46 @@ export async function main(
       return null;
     };
 
+    const resolveUpstreamRemoteAndBranch = (
+      repoDir: string
+    ): { readonly remote: string; readonly branch: string } | null => {
+      try {
+        const cur = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+          cwd: repoDir,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+        if (cur && cur !== 'HEAD') {
+          const remote = execFileSync('git', ['config', '--get', `branch.${cur}.remote`], {
+            cwd: repoDir,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+          }).trim();
+          const merge = execFileSync('git', ['config', '--get', `branch.${cur}.merge`], {
+            cwd: repoDir,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+          }).trim();
+          if (remote && merge) {
+            const branch = merge.startsWith('refs/heads/') ? merge.slice('refs/heads/'.length) : merge;
+            if (branch) return { remote, branch };
+          }
+        }
+      } catch {}
+      try {
+        const upstream = execFileSync('git', ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], {
+          cwd: repoDir,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+        const slash = upstream.indexOf('/');
+        if (slash > 0 && slash < upstream.length - 1) {
+          return { remote: upstream.slice(0, slash), branch: upstream.slice(slash + 1) };
+        }
+      } catch {}
+      return null;
+    };
+
     if (cmd === 'lane') {
       const {
         ControlTower,
@@ -1308,6 +1364,118 @@ export async function main(
         return 0;
       }
 
+      if (sub === 'adopt') {
+        const laneId = validateLaneId(positional[1] ?? '');
+        if (opts.zones.length === 0) {
+          throw new FbwError('E_CLI', `${progName} lane adopt requires --zones <f1,f2>`);
+        }
+        if (registry.get(laneId)) {
+          throw new FbwError('E_TOWER_CONFLICT', `Lane "${laneId}" already exists (run "${progName} lane clean ${laneId}" first)`);
+        }
+        const resolvedRepoArg = fs.existsSync(path.resolve(opts.repo))
+          ? fs.realpathSync(path.resolve(opts.repo))
+          : path.resolve(opts.repo);
+        const realCanonical = fs.existsSync(canonicalRepo) ? fs.realpathSync(canonicalRepo) : canonicalRepo;
+        const rawWt = opts.worktreePath
+          ? path.resolve(opts.worktreePath)
+          : resolvedRepoArg !== realCanonical
+            ? resolvedRepoArg
+            : null;
+        if (!rawWt) {
+          throw new FbwError('E_CLI', `${progName} lane adopt requires --worktree <path> (or run from inside a linked git worktree)`);
+        }
+        if (!fs.existsSync(rawWt) || !fs.statSync(rawWt).isDirectory()) {
+          throw new FbwError('E_CLI', `Worktree path does not exist: ${rawWt}`);
+        }
+        const rawRealWt = fs.realpathSync(rawWt);
+        const toplevelRes = runGitIn(rawRealWt, ['rev-parse', '--show-toplevel'], false);
+        if (!toplevelRes.ok || !toplevelRes.stdout.trim()) {
+          throw new FbwError('E_CLI', `Path "${rawRealWt}" is not inside a git worktree`);
+        }
+        const realWt = fs.realpathSync(toplevelRes.stdout.trim());
+        const gitPointerPath = path.join(realWt, '.git');
+        const isLinkedWorktree = fs.existsSync(gitPointerPath) && fs.statSync(gitPointerPath).isFile();
+        if (realWt === realCanonical || !isLinkedWorktree) {
+          throw new FbwError(
+            'E_CLI',
+            `Cannot adopt primary repository path "${rawRealWt}" as a lane; pass an actual linked git worktree`
+          );
+        }
+        const wtCanonicalRaw = resolveCanonicalRepoRoot(realWt);
+        const wtCanonical = fs.existsSync(wtCanonicalRaw) ? fs.realpathSync(wtCanonicalRaw) : wtCanonicalRaw;
+        if (wtCanonical !== realCanonical) {
+          throw new FbwError('E_CLI', `Worktree "${realWt}" does not belong to canonical repository "${realCanonical}"`);
+        }
+        if (!opts.json) {
+          const blanket = opts.zones.filter((z) => isBlanketTopLevelZone(z));
+          if (blanket.length > 0) {
+            console.error(
+              `[ADVISORY] Blanket top-level zone(s) [${blanket.join(', ')}] serialize the entire directory; prefer exact file paths or leaf directories.`
+            );
+          }
+        }
+        const wtBranchRes = runGitIn(realWt, ['rev-parse', '--abbrev-ref', 'HEAD'], false);
+        const branch = wtBranchRes.ok && wtBranchRes.stdout.trim() ? wtBranchRes.stdout.trim() : 'HEAD';
+        const baseBranchRes = runGitIn(canonicalRepo, ['rev-parse', '--abbrev-ref', 'HEAD'], false);
+        const baseBranch = baseBranchRes.ok && baseBranchRes.stdout.trim() ? baseBranchRes.stdout.trim() : 'main';
+        let baseSha = '';
+        if (opts.baseExplicit) {
+          const baseShaRes = runGitIn(realWt, ['rev-parse', '--verify', `${opts.base}^{commit}`], false);
+          if (!baseShaRes.ok) {
+            throw new FbwError('E_CLI', `Cannot resolve base commit "${opts.base}": ${baseShaRes.stderr.trim()}`);
+          }
+          baseSha = baseShaRes.stdout.trim();
+        } else {
+          const mbRes = runGitIn(realWt, ['merge-base', 'HEAD', baseBranch], false);
+          const fallbackRes = runGitIn(canonicalRepo, ['rev-parse', '--verify', 'HEAD^{commit}'], false);
+          baseSha = (mbRes.ok ? mbRes.stdout.trim() : '') || (fallbackRes.ok ? fallbackRes.stdout.trim() : '');
+          if (!baseSha) {
+            throw new FbwError('E_CLI', `Cannot determine base commit for adopted worktree "${realWt}"`);
+          }
+        }
+        const req = {
+          flightId: laneId,
+          flightName: laneId,
+          irHash: '0'.repeat(64),
+          mapHash: null,
+          zones: opts.zones,
+          upstreamZones: opts.upstream,
+          baseSha,
+          ...(opts.leaseTtlMs !== undefined ? { ttlMs: opts.leaseTtlMs } : {}),
+          ...(effectiveOwner ? { owner: effectiveOwner } : {}),
+          ...(effectivePid !== undefined ? { ownerPid: effectivePid } : {}),
+        };
+        const decision = !opts.noWait
+          ? await tower.waitForClearance(req, { timeoutMs: opts.waitTimeoutMs, pollMs: opts.pollMs })
+          : tower.requestClearance(req);
+        if (decision.decision !== 'CLEARED' || !decision.clearance) {
+          if (opts.json) console.log(JSON.stringify({ ok: false, decision }, null, 2));
+          else console.error(`[${decision.decision}] lane=${laneId}  zones=[${opts.zones.join(', ')}]  ${decision.reason}`);
+          return 1;
+        }
+        const rec = {
+          id: laneId,
+          branch,
+          worktreePath: realWt,
+          baseBranch,
+          baseSha,
+          zones: [...opts.zones],
+          owner: effectiveOwner,
+          clearanceId: decision.clearance?.id ?? null,
+          createdAt: new Date().toISOString(),
+          adopted: true,
+        };
+        registry.upsert(rec);
+        if (opts.json) {
+          console.log(JSON.stringify({ ok: true, lane: rec, clearance: decision.clearance }, null, 2));
+        } else {
+          console.log(
+            `[LANE ADOPTED] id=${laneId}  branch=${branch}  worktree=${realWt}  zones=[${opts.zones.join(', ')}]  clearance=${rec.clearanceId ?? 'none'}`
+          );
+        }
+        return 0;
+      }
+
       if (sub === 'clean') {
         const laneId = validateLaneId(positional[1] ?? '');
         const lane = registry.get(laneId);
@@ -1319,18 +1487,21 @@ export async function main(
         }
         const wtPath = lane?.worktreePath ?? path.join(registry.lanesBaseDir, laneId);
         const branch = lane?.branch ?? `fbw-lane/${laneId}`;
-        if (fs.existsSync(wtPath)) {
-          runGitIn(canonicalRepo, ['worktree', 'remove', '--force', wtPath], false);
-          if (fs.existsSync(wtPath)) fs.rmSync(wtPath, { recursive: true, force: true });
+        const preserveAdopted = Boolean(lane?.adopted && !opts.force);
+        if (!preserveAdopted) {
+          if (fs.existsSync(wtPath)) {
+            runGitIn(canonicalRepo, ['worktree', 'remove', '--force', wtPath], false);
+            if (fs.existsSync(wtPath)) fs.rmSync(wtPath, { recursive: true, force: true });
+          }
+          runGitIn(canonicalRepo, ['worktree', 'prune'], false);
+          runGitIn(canonicalRepo, ['branch', '-D', branch], false);
         }
-        runGitIn(canonicalRepo, ['worktree', 'prune'], false);
-        runGitIn(canonicalRepo, ['branch', '-D', branch], false);
         registry.remove(laneId);
         tower.releaseClearance(laneId, 'RELEASED', null, [], { owner: effectiveOwner, force: opts.force });
         if (opts.json) {
-          console.log(JSON.stringify({ ok: true, id: laneId, cleaned: true }, null, 2));
+          console.log(JSON.stringify({ ok: true, id: laneId, cleaned: true, worktreePreserved: preserveAdopted }, null, 2));
         } else {
-          console.log(`[LANE CLEANED] id=${laneId}  branch=${branch}`);
+          console.log(`[LANE CLEANED] id=${laneId}  branch=${branch}${preserveAdopted ? '  worktree=preserved (adopted)' : ''}`);
         }
         return 0;
       }
@@ -1482,9 +1653,14 @@ export async function main(
               runGitIn(canonicalRepo, ['cherry-pick', '--abort'], false);
               return { ok: false as const, step: 'git cherry-pick', aborted: true, error: cpRes.stderr || cpRes.stdout };
             }
-            const hasUpstream = runGitIn(canonicalRepo, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], false).ok;
-            if (!opts.noRebase && hasUpstream) {
-              const pullRes = runGitIn(canonicalRepo, ['pull', '--rebase', '--autostash'], !opts.json, extraEnv);
+            const upstream = resolveUpstreamRemoteAndBranch(canonicalRepo);
+            if (!opts.noRebase && upstream) {
+              const pullRes = runGitIn(
+                canonicalRepo,
+                ['pull', '--rebase', '--autostash', upstream.remote, upstream.branch],
+                !opts.json,
+                extraEnv
+              );
               if (!pullRes.ok) {
                 runGitIn(canonicalRepo, ['rebase', '--abort'], false);
                 return { ok: false as const, step: 'git pull --rebase', aborted: true, error: pullRes.stderr || pullRes.stdout };
@@ -1592,11 +1768,14 @@ export async function main(
           }
 
           landedSha = landResult.sha;
-          if (!opts.keepWorktree) {
+          const preserveAdopted = Boolean(lane.adopted && !opts.force);
+          if (!opts.keepWorktree && !preserveAdopted) {
             runGitIn(canonicalRepo, ['worktree', 'remove', '--force', lane.worktreePath], false);
             if (fs.existsSync(lane.worktreePath)) fs.rmSync(lane.worktreePath, { recursive: true, force: true });
             runGitIn(canonicalRepo, ['worktree', 'prune'], false);
             runGitIn(canonicalRepo, ['branch', '-D', lane.branch], false);
+          }
+          if (!opts.keepWorktree || preserveAdopted) {
             registry.remove(laneId);
           }
           if (opts.json) {
@@ -2235,9 +2414,9 @@ export async function main(
             else if (commitRes.stderr) console.error(commitRes.stderr.trim());
             return 1;
           }
-          const hasUpstream = runGitStep(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], false).ok;
-          if (!opts.noRebase && hasUpstream) {
-            const pullRes = runGitStep(['pull', '--rebase', '--autostash'], !opts.json);
+          const upstream = resolveUpstreamRemoteAndBranch(opts.repo);
+          if (!opts.noRebase && upstream) {
+            const pullRes = runGitStep(['pull', '--rebase', '--autostash', upstream.remote, upstream.branch], !opts.json);
             if (!pullRes.ok) {
               // Never leave a shared repository stuck mid-rebase
               runGitStep(['rebase', '--abort'], false);

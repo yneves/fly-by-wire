@@ -1391,6 +1391,7 @@ export interface WorktreeLaneRecord {
   readonly owner: string | null;
   readonly clearanceId: string | null;
   readonly createdAt: string;
+  readonly adopted?: boolean | undefined;
 }
 
 export interface TowerFleetEntry {
@@ -1828,6 +1829,10 @@ export interface InitRepoOptions {
   readonly force?: boolean | undefined;
   readonly installHooks?: boolean | undefined;
   readonly syncGitAttributes?: boolean | undefined;
+  readonly attest?: boolean | undefined;
+  readonly ciVerify?: boolean | undefined;
+  readonly signKey?: string | undefined;
+  readonly principal?: string | undefined;
 }
 
 export interface InitRepoResult {
@@ -1844,6 +1849,8 @@ export interface InitRepoResult {
   readonly undeclaredEdges: number;
   readonly hooksInstalled?: readonly string[] | undefined;
   readonly gitAttributesUpdated?: boolean | undefined;
+  readonly attestBootstrapped?: boolean | undefined;
+  readonly ciVerifyWritten?: boolean | undefined;
 }
 
 // ============================================================================
@@ -2046,4 +2053,6 @@ export interface RemoteTowerStoreOptions {
   readonly remote?: string | undefined;
   readonly ref?: string | undefined;
   readonly maxRetries?: number | undefined;
+  readonly transportRetries?: number | undefined;
+  readonly retryBaseDelayMs?: number | undefined;
 }

@@ -711,14 +711,22 @@ export function validateGitRefName(rawRef: string): string {
  *     so concurrent flights across different laptops or CI runners serialize atomically
  *     with ZERO external server, Redis, or database!
  */
+const TRANSIENT_GIT_TRANSPORT_RE =
+  /cannot lock ref|connection closed|connection reset|kex_exchange_identification|broken pipe|could not resolve|connection timed out|operation timed out|temporary failure|unexpected disconnect|early eof/i;
+
+export function isTransientGitTransportError(stderr: string): boolean {
+  return TRANSIENT_GIT_TRANSPORT_RE.test(stderr);
+}
+
 export class GitRemoteCasTowerStore implements TowerStore {
   readonly kind = 'git-remote-cas';
   readonly repoRoot: string;
   readonly remote: string;
   readonly ref: string;
   readonly maxRetries: number;
+  readonly transportRetries: number;
+  readonly retryBaseDelayMs: number;
   readonly logPath: string;
-  private readonly localTrackingRef: string;
   private readonly localLogStore: GitNativeTowerStore;
 
   constructor(repoRoot: string, opts: RemoteTowerStoreOptions = {}) {
@@ -726,13 +734,8 @@ export class GitRemoteCasTowerStore implements TowerStore {
     this.remote = validateGitRemoteName(opts.remote ?? 'origin');
     this.ref = validateGitRefName(opts.ref ?? TOWER_REF);
     this.maxRetries = Math.max(1, opts.maxRetries ?? 8);
-    const slug =
-      this.remote
-        .replace(/[^A-Za-z0-9_-]+/g, '_')
-        .replace(/^_+|_+$/g, '')
-        .slice(0, 32) || 'remote';
-    const remoteHash = crypto.createHash('sha256').update(`${this.remote}\0${this.ref}`).digest('hex').slice(0, 12);
-    this.localTrackingRef = `refs/fbw/remote-tower/${slug}-${remoteHash}`;
+    this.transportRetries = Math.max(1, opts.transportRetries ?? 3);
+    this.retryBaseDelayMs = Math.max(0, opts.retryBaseDelayMs ?? 200);
     this.localLogStore = new GitNativeTowerStore(this.repoRoot);
     this.logPath = this.localLogStore.logPath;
   }
@@ -748,31 +751,48 @@ export class GitRemoteCasTowerStore implements TowerStore {
   }
 
   private fetchRemoteOid(): string {
-    // Single network round-trip: fetch remote ref directly; treat missing ref cleanly as ""
-    try {
-      execFileSync('git', ['fetch', '--no-tags', '--quiet', this.remote, `+${this.ref}:${this.localTrackingRef}`], {
-        cwd: this.repoRoot,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      return git(['rev-parse', '--verify', this.localTrackingRef], this.repoRoot);
-    } catch (err) {
-      const e = err as { stderr?: Buffer | string; message?: string };
-      const stderr = String(e.stderr ?? e.message ?? '').trim();
-      if (/couldn't find remote ref|no matching remote head|remote ref does not exist/i.test(stderr)) {
+    // Single network round-trip into a per-call ephemeral ref (eliminating concurrent
+    // local ref lock races and FETCH_HEAD clobbering), with bounded jittered retries
+    // on transient SSH/network/ref-lock errors.
+    let lastStderr = '';
+    for (let attempt = 1; attempt <= this.transportRetries; attempt += 1) {
+      const ephemeralRef = `refs/fbw/tmp/fetch-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+      try {
+        execFileSync('git', ['fetch', '--no-tags', '--quiet', this.remote, `+${this.ref}:${ephemeralRef}`], {
+          cwd: this.repoRoot,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        return git(['rev-parse', '--verify', ephemeralRef], this.repoRoot);
+      } catch (err) {
+        const e = err as { stderr?: Buffer | string; message?: string };
+        lastStderr = String(e.stderr ?? e.message ?? '').trim();
+        if (/couldn't find remote ref|no matching remote head|remote ref does not exist/i.test(lastStderr)) {
+          return '';
+        }
+        if (attempt < this.transportRetries && isTransientGitTransportError(lastStderr)) {
+          if (this.retryBaseDelayMs > 0) {
+            sleepSync(this.retryBaseDelayMs * attempt + Math.floor(Math.random() * Math.max(10, this.retryBaseDelayMs)));
+          }
+          continue;
+        }
+        throw new FbwError(
+          'E_TOWER_CONFLICT',
+          `Cannot reach Git remote "${this.remote}" for CAS Tower (pass --local to work offline): ${lastStderr}`
+        );
+      } finally {
         try {
-          execFileSync('git', ['update-ref', '-d', this.localTrackingRef], {
+          execFileSync('git', ['update-ref', '-d', ephemeralRef], {
             cwd: this.repoRoot,
             stdio: ['ignore', 'ignore', 'ignore'],
           });
         } catch {}
-        return '';
       }
-      throw new FbwError(
-        'E_TOWER_CONFLICT',
-        `Cannot reach Git remote "${this.remote}" for CAS Tower (pass --local to work offline): ${stderr}`
-      );
     }
+    throw new FbwError(
+      'E_TOWER_CONFLICT',
+      `Cannot reach Git remote "${this.remote}" for CAS Tower (pass --local to work offline): ${lastStderr}`
+    );
   }
 
   private readStateFromCommit(oid: string): TowerState {
@@ -877,23 +897,27 @@ export class GitRemoteCasTowerStore implements TowerStore {
           }
         );
         try {
-          git(['update-ref', this.localTrackingRef, newCommitSha], this.repoRoot);
           git(['update-ref', this.ref, newCommitSha], this.repoRoot);
         } catch {}
         return result;
       } catch (err) {
         const e = err as { stderr?: Buffer | string; message?: string };
         lastError = String(e.stderr ?? e.message ?? '').trim();
-        // Only retry on CAS lease race / non-fast-forward rejection; fail fast on auth/network errors
+        // Retry on CAS lease race / non-fast-forward rejection OR transient SSH/network/ref-lock resets;
+        // fail fast on permanent auth/offline errors.
         const isCasRace = /stale info|rejected|non-fast-forward|fetch first|failed to push some refs/i.test(lastError);
-        if (!isCasRace) {
+        const isTransient = isTransientGitTransportError(lastError);
+        if (!isCasRace && !isTransient) {
           throw new FbwError(
             'E_TOWER_CONFLICT',
             `Cannot push to Git remote "${this.remote}" for CAS Tower (pass --local to work offline): ${lastError}`
           );
         }
         if (attempt < this.maxRetries) {
-          sleepSync(20 * attempt + Math.floor(Math.random() * 25));
+          const base = isTransient ? this.retryBaseDelayMs : 20;
+          if (base > 0) {
+            sleepSync(base * attempt + Math.floor(Math.random() * Math.max(10, base)));
+          }
         }
       }
     }

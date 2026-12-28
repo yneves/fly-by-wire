@@ -164,4 +164,92 @@ describe('git fly init — repo bootstrap & agent presets', () => {
     expect(() => initRepository({ repoRoot: repo, outDir: '/tmp/fbw-abs-escape' })).toThrow(/escapes|relative/i);
     expect(fs.existsSync(escapedDir)).toBe(false);
   });
+
+  it('bootstraps .fbw/gates.json, .fbw/allowed_signers, and thin CI workflow via git fly init --attest --ci-verify', () => {
+    const repo = makeTempGitRepo('fbw-init-attest-');
+    writeRel(repo, 'package.json', JSON.stringify({ name: 'demo', scripts: { test: 'node -e "process.exit(0)"' } }, null, 2));
+    writeRel(repo, 'src/index.ts', 'export const v = 1;\n');
+    const keyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fbw-init-key-'));
+    tempDirs.push(keyDir);
+    const privKey = path.join(keyDir, 'id_ed25519');
+    execFileSync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-f', privKey, '-C', 'dev@example.com'], { stdio: 'pipe' });
+
+    const out = execFileSync(
+      'node',
+      [
+        GIT_FLY_BIN,
+        'init',
+        '--repo',
+        repo,
+        '--attest',
+        '--ci-verify',
+        '--sign-key',
+        `${privKey}.pub`,
+        '--principal',
+        'dev@example.com',
+        '--json',
+      ],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    const parsed = JSON.parse(out) as {
+      ok: boolean;
+      attestBootstrapped?: boolean;
+      ciVerifyWritten?: boolean;
+      filesWritten: string[];
+    };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.attestBootstrapped).toBe(true);
+    expect(parsed.ciVerifyWritten).toBe(true);
+    expect(parsed.filesWritten).toContain('.fbw/gates.json');
+    expect(parsed.filesWritten).toContain('.fbw/allowed_signers');
+    expect(parsed.filesWritten).toContain('.github/workflows/fbw-verify.yml');
+
+    const gatesJson = JSON.parse(fs.readFileSync(path.join(repo, '.fbw/gates.json'), 'utf8')) as {
+      schema: string;
+      requireSigned: boolean;
+      gates: Array<{ id: string; cmd: string }>;
+    };
+    expect(gatesJson.schema).toBe('fbw-gates/v1');
+    expect(gatesJson.requireSigned).toBe(true);
+    expect(gatesJson.gates[0]?.cmd).toBe('npm test');
+
+    const gitignore = fs.readFileSync(path.join(repo, '.gitignore'), 'utf8');
+    expect(gitignore).toContain('.fbw/*');
+    expect(gitignore).toContain('!.fbw/gates.json');
+    expect(gitignore).toContain('!.fbw/allowed_signers');
+
+    const ciYml = fs.readFileSync(path.join(repo, '.github/workflows/fbw-verify.yml'), 'utf8');
+    expect(ciYml).toContain('verify HEAD --fetch-notes --require-signed');
+
+    // Idempotent second run without --force skips existing policy files
+    const out2 = execFileSync('node', [GIT_FLY_BIN, 'init', '--repo', repo, '--attest', '--ci-verify', '--json'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const parsed2 = JSON.parse(out2) as { filesSkipped: string[] };
+    expect(parsed2.filesSkipped).toContain('.fbw/gates.json');
+    expect(parsed2.filesSkipped).toContain('.fbw/allowed_signers');
+    expect(parsed2.filesSkipped).toContain('.github/workflows/fbw-verify.yml');
+
+    // End-to-end: commit bootstrapped files, run git fly attest --sign, and verify --require-signed
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'bootstrap attest'], { cwd: repo, stdio: 'pipe' });
+
+    const attestOut = execFileSync(
+      'node',
+      [GIT_FLY_BIN, 'attest', 'HEAD', '--sign', '--sign-key', privKey, '--principal', 'dev@example.com', '--repo', repo, '--json'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    const att = JSON.parse(attestOut) as { ok: boolean; signed: boolean };
+    expect(att.ok).toBe(true);
+    expect(att.signed).toBe(true);
+
+    const verOut = execFileSync(
+      'node',
+      [GIT_FLY_BIN, 'verify', 'HEAD', '--require-signed', '--repo', repo, '--json'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    const ver = JSON.parse(verOut) as { ok: boolean };
+    expect(ver.ok).toBe(true);
+  }, 20_000);
 });
