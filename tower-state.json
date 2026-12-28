@@ -1,9 +1,30 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-28T00:43:22.462Z",
-  "seq": 21,
-  "clearances": [],
+  "updatedAt": "2026-12-28T00:44:12.722Z",
+  "seq": 22,
+  "clearances": [
+    {
+      "id": "clr-ca23f4073777",
+      "flightId": "retro2-fix2",
+      "flightName": "retro2-fix2",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/cli.ts",
+        "src/init.ts"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-28T00:44:12.722Z",
+      "initialAcquiredAtMs": 1798418652722,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-28T00:49:12.722Z",
+      "expiresAtMs": 1798418952722,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-468355ddd5",
