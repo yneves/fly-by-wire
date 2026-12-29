@@ -1,0 +1,18 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-retro3-fixes",
+  "clearanceId": "clr-52eb64659f6f",
+  "commitSha": "b26d91e20f8e84c01646417ca1452271003c26bd",
+  "treeSha": "f9b3c9cf8fbc0566e277b38ebc99cfa578e3aa55",
+  "zones": [
+    "src/tower.ts",
+    "src/cli.ts",
+    "tests/fbw-rules-installer.test.ts"
+  ],
+  "mapHash": null,
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": "425622b3962f9aa2e3e3",
+  "owner": null,
+  "landedAt": "2026-12-29T13:09:26.660Z"
+}
