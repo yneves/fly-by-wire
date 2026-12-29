@@ -13,6 +13,7 @@ import {
   verifyCommit,
   verifyReceiptSignature,
 } from '../src/index.ts';
+import { listRepoFiles, matchGlob } from '../src/globs.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const RULE_PATH = path.join(REPO_ROOT, 'rules', 'git-fly.md');
@@ -2350,5 +2351,19 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
       .map((s) => s.trim())
       .filter(Boolean);
     expect(committedFiles).toEqual(['tracked.txt']);
+
+    // (4) listRepoFiles skips Rust/Python/build artifact directories (target/, build/, __pycache__, .venv, vendor)
+    fs.mkdirSync(path.join(repo, 'target', 'debug', 'deps'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'target', 'debug', 'deps', 'huge.rs'), 'fn main() {}\n', 'utf8');
+    fs.mkdirSync(path.join(repo, 'build'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'build', 'gen.js'), 'export const x = 1;\n', 'utf8');
+    fs.mkdirSync(path.join(repo, '__pycache__'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '__pycache__', 'mod.pyc'), 'x', 'utf8');
+    const listed = listRepoFiles(repo);
+    expect(listed).toContain('tracked.txt');
+    expect(listed.some((f) => f.startsWith('target/') || f.startsWith('build/') || f.startsWith('__pycache__/'))).toBe(false);
+    expect(matchGlob('tracked.txt', 'tracked.txt')).toBe(true);
+    expect(matchGlob('**/*.txt', 'tracked.txt')).toBe(true);
+    expect(matchGlob('**/*.rs', 'tracked.txt')).toBe(false);
   }, 20_000);
 });

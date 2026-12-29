@@ -2,7 +2,28 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { LockEntry } from './types.ts';
 
-const SKIP_DIRS = new Set<string>(['.git', 'node_modules', 'dist', '.fbw', '.next', 'coverage']);
+const SKIP_DIRS = new Set<string>([
+  '.git',
+  'node_modules',
+  'dist',
+  'build',
+  'target',
+  '.fbw',
+  '.next',
+  '.nuxt',
+  '.output',
+  '.svelte-kit',
+  '.turbo',
+  '.cache',
+  'coverage',
+  '__pycache__',
+  '.venv',
+  'venv',
+  'vendor',
+]);
+
+const GLOB_REGEXP_CACHE = new Map<string, RegExp>();
+const MAX_GLOB_CACHE_SIZE = 8192;
 
 export function isEmptyOrDotPath(p: unknown): boolean {
   const raw = String(p ?? '').replaceAll('\\', '/').trim();
@@ -34,6 +55,8 @@ export function normalizePosix(p: unknown): string {
 
 export function globToRegExp(glob: string): RegExp {
   const g = normalizePosix(glob);
+  const cached = GLOB_REGEXP_CACHE.get(g);
+  if (cached) return cached;
   let re = '^';
   for (let i = 0; i < g.length; i += 1) {
     const ch = g[i];
@@ -59,11 +82,17 @@ export function globToRegExp(glob: string): RegExp {
     }
   }
   re += '$';
-  return new RegExp(re);
+  const compiled = new RegExp(re);
+  if (GLOB_REGEXP_CACHE.size >= MAX_GLOB_CACHE_SIZE) GLOB_REGEXP_CACHE.clear();
+  GLOB_REGEXP_CACHE.set(g, compiled);
+  return compiled;
 }
 
 export function matchGlob(glob: string, filePath: string): boolean {
-  return globToRegExp(glob).test(normalizePosix(filePath));
+  const g = normalizePosix(glob);
+  const f = normalizePosix(filePath);
+  if (!g.includes('*') && !g.includes('?')) return g === f;
+  return globToRegExp(g).test(f);
 }
 
 function splitSegments(glob: string): string[] {
