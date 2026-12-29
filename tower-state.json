@@ -1,32 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T13:09:20.556Z",
-  "seq": 34,
-  "clearances": [
-    {
-      "id": "clr-52eb64659f6f",
-      "flightId": "land-retro3-fixes",
-      "flightName": "land-retro3-fixes",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/cli.ts",
-        "src/tower.ts",
-        "tests/fbw-rules-installer.test.ts"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T13:09:20.556Z",
-      "initialAcquiredAtMs": 1798549760556,
-      "renewCount": 0,
-      "ownerPid": 70824,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-29T13:14:20.556Z",
-      "expiresAtMs": 1798550060556,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T13:09:33.725Z",
+  "seq": 35,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-468355ddd5",
@@ -98,6 +75,19 @@
         "tests/fbw-rules-installer.test.ts"
       ],
       "summary": "Flight land-retro2-fixes-1-5 landed 4e6ade86 touching zones [README.md, SPEC.md, src/cli.ts, src/init.ts, src/tower.ts, src/types.ts, tests/fbw-init.test.ts, tests/fbw-rules-installer.test.ts]"
+    },
+    {
+      "id": "ntm-31ea074625",
+      "ts": "2026-12-29T13:09:33.725Z",
+      "kind": "LANDED",
+      "flightId": "land-retro3-fixes",
+      "headSha": "b26d91e20f8e84c01646417ca1452271003c26bd",
+      "zones": [
+        "src/cli.ts",
+        "src/tower.ts",
+        "tests/fbw-rules-installer.test.ts"
+      ],
+      "summary": "Flight land-retro3-fixes landed b26d91e2 touching zones [src/cli.ts, src/tower.ts, tests/fbw-rules-installer.test.ts]"
     }
   ],
   "waiters": []
