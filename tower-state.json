@@ -1,30 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T14:27:43.644Z",
-  "seq": 36,
-  "clearances": [
-    {
-      "id": "clr-c2c424cd8da7",
-      "flightId": "perf-globs-skip-dirs",
-      "flightName": "perf-globs-skip-dirs",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/globs.ts",
-        "tests/fbw-rules-installer.test.ts"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T14:27:43.644Z",
-      "initialAcquiredAtMs": 1798554463644,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-29T14:32:43.644Z",
-      "expiresAtMs": 1798554763644,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T14:28:17.870Z",
+  "seq": 37,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-468355ddd5",
