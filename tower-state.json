@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T23:59:20.719Z",
-  "seq": 44,
-  "clearances": [
-    {
-      "id": "clr-6919ea05b74a",
-      "flightId": "trim-rule-1b",
-      "flightName": "trim-rule-1b",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "rules/git-fly.md"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T23:59:20.719Z",
-      "initialAcquiredAtMs": 1798588760719,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T00:04:20.719Z",
-      "expiresAtMs": 1798589060719,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T23:59:39.579Z",
+  "seq": 45,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-468355ddd5",
