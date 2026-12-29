@@ -1968,7 +1968,7 @@ export async function main(
         };
       };
 
-      if (sub === 'status') {
+      if (sub === 'status' || sub === 'list') {
         const state = tower.getStatus();
         const activeWaiters = state.waiters ?? [];
         if (opts.json) {
@@ -2405,7 +2405,28 @@ export async function main(
               return 1;
             }
           }
-          const commitRes = runGitStep(['commit', '--only', '-m', finalCommitMsg, '--', ...opts.zones], !opts.json);
+          const committableZones: string[] = [];
+          const skippedZones: string[] = [];
+          for (const z of opts.zones) {
+            const trackedInIndex = runGitStep(['ls-files', '--', z], false);
+            const hasIndexMatch = trackedInIndex.ok && trackedInIndex.stdout.trim().length > 0;
+            const hasHeadMatch = !hasIndexMatch && runGitStep(['cat-file', '-e', `HEAD:${z}`], false).ok;
+            if (hasIndexMatch || hasHeadMatch) {
+              committableZones.push(z);
+            } else {
+              skippedZones.push(z);
+            }
+          }
+          if (skippedZones.length > 0 && !opts.json) {
+            console.error(`[git-fly tower land] WARN: skipping unmatched/ignored pathspec(s): [${skippedZones.join(', ')}]`);
+          }
+          if (committableZones.length === 0) {
+            const msg = `No tracked or unignored files matched --zones [${opts.zones.join(', ')}]`;
+            if (opts.json) console.log(JSON.stringify({ ok: false, step: 'git commit', error: msg, skippedZones }, null, 2));
+            else console.error(`[git-fly tower land] ${msg}`);
+            return 1;
+          }
+          const commitRes = runGitStep(['commit', '--only', '-m', finalCommitMsg, '--', ...committableZones], !opts.json);
           if (!commitRes.ok) {
             if (intentAdded.length > 0) {
               runGitStep(['reset', '--', ...intentAdded], false);

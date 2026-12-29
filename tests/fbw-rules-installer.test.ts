@@ -2253,4 +2253,102 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     // Cleanup external worktree
     execFileSync('git', ['worktree', 'remove', '--force', extWt], { cwd: repo, stdio: 'pipe' });
   }, 30_000);
+
+  it('supports maxRetries=16 CAS contention bursts, git fly tower list alias, and skips ignored/unmatched pathspecs in tower land', () => {
+    const cliBin = path.join(REPO_ROOT, 'bin', 'git-fly.ts');
+    const bare = makeTempDir('fbw-retro3-bare-');
+    const repo = makeTempDir('fbw-retro3-repo-');
+
+    execFileSync('git', ['init', '--bare', '-b', 'main'], { cwd: bare, stdio: 'pipe' });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'dev@example.com'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Dev'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['remote', 'add', 'origin', bare], { cwd: repo, stdio: 'pipe' });
+    fs.writeFileSync(path.join(repo, '.gitignore'), 'ignored.lock\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'tracked.txt'), 'v1\n', 'utf8');
+    execFileSync('git', ['add', '.gitignore', 'tracked.txt'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: repo, stdio: 'pipe' });
+
+    // (1) Default maxRetries === 16 and survives 10 consecutive CAS push rejections before succeeding on attempt 11
+    const defaultStore = new GitRemoteCasTowerStore(repo, { remote: 'origin' });
+    expect(defaultStore.maxRetries).toBe(16);
+
+    const burstBinDir = makeTempDir('fbw-cas-burst-');
+    const pushCountFile = path.join(burstBinDir, 'push-count.txt');
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const burstGit = path.join(burstBinDir, 'git');
+    fs.writeFileSync(
+      burstGit,
+      [
+        '#!/usr/bin/env bash',
+        `if [ "$1" = "push" ]; then`,
+        `  c=0; [ -f "${pushCountFile}" ] && c=$(cat "${pushCountFile}")`,
+        `  c=$((c + 1)); echo "$c" > "${pushCountFile}"`,
+        `  if [ "$c" -le 10 ]; then`,
+        `    echo "! [remote rejected] refs/fbw/tower (cannot lock ref 'refs/fbw/tower': stale info)" >&2`,
+        `    exit 1`,
+        `  fi`,
+        `fi`,
+        `exec "${realGit}" "$@"`,
+        '',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+    const origPath = process.env['PATH'] ?? '';
+    process.env['PATH'] = `${burstBinDir}:${origPath}`;
+    try {
+      const burstStore = new GitRemoteCasTowerStore(repo, { remote: 'origin', retryBaseDelayMs: 0 });
+      const burstTower = new ControlTower(repo, burstStore);
+      const dec = burstTower.requestClearance({
+        flightId: 'burst-11',
+        flightName: 'burst-11',
+        irHash: '0'.repeat(64),
+        mapHash: null,
+        zones: ['tracked.txt'],
+        upstreamZones: [],
+        baseSha: '0'.repeat(40),
+        ttlMs: 300_000,
+      });
+      expect(dec.decision).toBe('CLEARED');
+      expect(Number(fs.readFileSync(pushCountFile, 'utf8').trim())).toBe(11);
+    } finally {
+      process.env['PATH'] = origPath;
+    }
+
+    // (2) `git fly tower list` returns the exact same schema as `git fly tower status`
+    const statusRes = spawnSync('node', [cliBin, 'tower', 'status', '--local', '--repo', repo, '--json'], { encoding: 'utf8' });
+    const listRes = spawnSync('node', [cliBin, 'tower', 'list', '--local', '--repo', repo, '--json'], { encoding: 'utf8' });
+    expect(statusRes.status).toBe(0);
+    expect(listRes.status).toBe(0);
+    const { updatedAt: _sUp, ...statusRest } = JSON.parse(statusRes.stdout) as Record<string, unknown>;
+    const { updatedAt: _lUp, ...listRest } = JSON.parse(listRes.stdout) as Record<string, unknown>;
+    expect(listRest).toEqual(statusRest);
+
+    // (3) `git fly tower land` skips ignored/unmatched pathspecs when other zones are valid, and fails closed when 0 zones match
+    fs.writeFileSync(path.join(repo, 'ignored.lock'), 'ignored-content\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'tracked.txt'), 'v2\n', 'utf8');
+
+    const onlyIgnored = spawnSync(
+      'node',
+      [cliBin, 'tower', 'land', 'land-only-ignored', '--zones', 'ignored.lock', '--message', 'should fail', '--local', '--no-rebase', '--repo', repo],
+      { encoding: 'utf8' }
+    );
+    expect(onlyIgnored.status).toBe(1);
+    expect(onlyIgnored.stderr).toContain('No tracked or unignored files matched');
+
+    const mixedLand = spawnSync(
+      'node',
+      [cliBin, 'tower', 'land', 'land-mixed-ignored', '--zones', 'tracked.txt,ignored.lock', '--message', 'feat: skip ignored lock', '--local', '--no-rebase', '--repo', repo],
+      { encoding: 'utf8' }
+    );
+    expect(mixedLand.status, `mixed land failed: ${mixedLand.stderr}\n${mixedLand.stdout}`).toBe(0);
+    expect(mixedLand.stdout).toContain('[LANDED]');
+    expect(mixedLand.stderr).toContain('skipping unmatched/ignored pathspec(s): [ignored.lock]');
+    const committedFiles = execFileSync('git', ['show', '--name-only', '--pretty=format:', 'HEAD'], { cwd: repo, encoding: 'utf8' })
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    expect(committedFiles).toEqual(['tracked.txt']);
+  }, 20_000);
 });

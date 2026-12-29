@@ -727,14 +727,16 @@ export class GitRemoteCasTowerStore implements TowerStore {
   readonly transportRetries: number;
   readonly retryBaseDelayMs: number;
   readonly logPath: string;
+  private readonly hasExplicitRetryBaseDelay: boolean;
   private readonly localLogStore: GitNativeTowerStore;
 
   constructor(repoRoot: string, opts: RemoteTowerStoreOptions = {}) {
     this.repoRoot = path.resolve(repoRoot);
     this.remote = validateGitRemoteName(opts.remote ?? 'origin');
     this.ref = validateGitRefName(opts.ref ?? TOWER_REF);
-    this.maxRetries = Math.max(1, opts.maxRetries ?? 8);
+    this.maxRetries = Math.max(1, opts.maxRetries ?? 16);
     this.transportRetries = Math.max(1, opts.transportRetries ?? 3);
+    this.hasExplicitRetryBaseDelay = opts.retryBaseDelayMs !== undefined;
     this.retryBaseDelayMs = Math.max(0, opts.retryBaseDelayMs ?? 200);
     this.localLogStore = new GitNativeTowerStore(this.repoRoot);
     this.logPath = this.localLogStore.logPath;
@@ -914,9 +916,15 @@ export class GitRemoteCasTowerStore implements TowerStore {
           );
         }
         if (attempt < this.maxRetries) {
-          const base = isTransient ? this.retryBaseDelayMs : 20;
+          const base = isTransient
+            ? this.retryBaseDelayMs
+            : this.hasExplicitRetryBaseDelay
+              ? this.retryBaseDelayMs
+              : 60;
           if (base > 0) {
-            sleepSync(base * attempt + Math.floor(Math.random() * Math.max(10, base)));
+            const cap = Math.min(1500, base * 2 ** Math.min(attempt - 1, 6));
+            const half = Math.floor(cap / 2);
+            sleepSync(half + Math.floor(Math.random() * Math.max(1, cap - half)));
           }
         }
       }
