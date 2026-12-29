@@ -1,31 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T14:30:37.094Z",
-  "seq": 40,
-  "clearances": [
-    {
-      "id": "clr-2bc9910db745",
-      "flightId": "land-perf-globs",
-      "flightName": "land-perf-globs",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/globs.ts",
-        "tests/fbw-rules-installer.test.ts"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T14:30:37.094Z",
-      "initialAcquiredAtMs": 1798554637094,
-      "renewCount": 0,
-      "ownerPid": 45031,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-29T14:35:37.094Z",
-      "expiresAtMs": 1798554937094,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T14:30:50.696Z",
+  "seq": 41,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-468355ddd5",
@@ -110,6 +88,18 @@
         "tests/fbw-rules-installer.test.ts"
       ],
       "summary": "Flight land-retro3-fixes landed b26d91e2 touching zones [src/cli.ts, src/tower.ts, tests/fbw-rules-installer.test.ts]"
+    },
+    {
+      "id": "ntm-3150e08045",
+      "ts": "2026-12-29T14:30:50.696Z",
+      "kind": "LANDED",
+      "flightId": "land-perf-globs",
+      "headSha": "6eec5c3e56d5d64bf294d0e3e3961452442e312d",
+      "zones": [
+        "src/globs.ts",
+        "tests/fbw-rules-installer.test.ts"
+      ],
+      "summary": "Flight land-perf-globs landed 6eec5c3e touching zones [src/globs.ts, tests/fbw-rules-installer.test.ts]"
     }
   ],
   "waiters": []
