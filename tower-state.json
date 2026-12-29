@@ -1,29 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T13:05:42.652Z",
-  "seq": 30,
-  "clearances": [
-    {
-      "id": "clr-d5fc9bdd82ed",
-      "flightId": "retro3-revert-hooks-list",
-      "flightName": "retro3-revert-hooks-list",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/cli.ts"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T13:05:42.652Z",
-      "initialAcquiredAtMs": 1798549542652,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-29T13:10:42.652Z",
-      "expiresAtMs": 1798549842652,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T13:06:05.588Z",
+  "seq": 31,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-468355ddd5",
