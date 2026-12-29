@@ -1,34 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-29T23:57:26.105Z",
-  "seq": 42,
-  "clearances": [
-    {
-      "id": "clr-f77e79331ef7",
-      "flightId": "ssh-mux-and-rules",
-      "flightName": "ssh-mux-and-rules",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "rules/git-fly.md",
-        "src/cli.ts",
-        "src/git-native.ts",
-        "src/index.ts",
-        "src/tower.ts",
-        "tests/fbw-rules-installer.test.ts"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-29T23:57:26.105Z",
-      "initialAcquiredAtMs": 1798588646105,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T00:02:26.105Z",
-      "expiresAtMs": 1798588946105,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-29T23:58:50.813Z",
+  "seq": 43,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-468355ddd5",
