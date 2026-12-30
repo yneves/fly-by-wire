@@ -1,35 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T00:03:50.382Z",
-  "seq": 46,
-  "clearances": [
-    {
-      "id": "clr-ad985fceee06",
-      "flightId": "land-ssh-mux-and-rules",
-      "flightName": "land-ssh-mux-and-rules",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "rules/git-fly.md",
-        "src/cli.ts",
-        "src/git-native.ts",
-        "src/index.ts",
-        "src/tower.ts",
-        "tests/fbw-rules-installer.test.ts"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T00:03:50.382Z",
-      "initialAcquiredAtMs": 1798589030382,
-      "renewCount": 0,
-      "ownerPid": 45336,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T00:08:50.382Z",
-      "expiresAtMs": 1798589330382,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T00:03:56.951Z",
+  "seq": 47,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-468355ddd5",
@@ -126,6 +100,22 @@
         "tests/fbw-rules-installer.test.ts"
       ],
       "summary": "Flight land-perf-globs landed 6eec5c3e touching zones [src/globs.ts, tests/fbw-rules-installer.test.ts]"
+    },
+    {
+      "id": "ntm-ae101243ad",
+      "ts": "2026-12-30T00:03:56.951Z",
+      "kind": "LANDED",
+      "flightId": "land-ssh-mux-and-rules",
+      "headSha": "1c2fdad714ac2f366362dee8184efb22a8303113",
+      "zones": [
+        "rules/git-fly.md",
+        "src/cli.ts",
+        "src/git-native.ts",
+        "src/index.ts",
+        "src/tower.ts",
+        "tests/fbw-rules-installer.test.ts"
+      ],
+      "summary": "Flight land-ssh-mux-and-rules landed 1c2fdad7 touching zones [rules/git-fly.md, src/cli.ts, src/git-native.ts, src/index.ts, src/tower.ts, tests/fbw-rules-installer.test.ts]"
     }
   ],
   "waiters": []
