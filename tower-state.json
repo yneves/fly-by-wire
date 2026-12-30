@@ -1,42 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T12:36:26.975Z",
-  "seq": 57,
-  "clearances": [
-    {
-      "id": "clr-eed89304b9bc",
-      "flightId": "land-unify-dotfly",
-      "flightName": "land-unify-dotfly",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        ".gitignore",
-        "README.md",
-        "SPEC.md",
-        "rules/git-fly.md",
-        "src/airspace-runtime.ts",
-        "src/git-native.ts",
-        "src/globs.ts",
-        "src/init.ts",
-        "src/runtime.ts",
-        "src/tower.ts",
-        "tests/fbw-init.test.ts",
-        "tests/fbw-lang.test.ts",
-        "tests/fbw-rules-installer.test.ts"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T12:36:26.975Z",
-      "initialAcquiredAtMs": 1798634186975,
-      "renewCount": 0,
-      "ownerPid": 74725,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T12:41:26.975Z",
-      "expiresAtMs": 1798634486975,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T12:36:49.866Z",
+  "seq": 58,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-468355ddd5",
@@ -183,6 +150,29 @@
         "tests/fbw-rules-installer.test.ts"
       ],
       "summary": "Flight land-dotfly-r2-fixes landed 23520a92 touching zones [README.md, SPEC.md, src/git-native.ts, src/init.ts, tests/fbw-rules-installer.test.ts]"
+    },
+    {
+      "id": "ntm-347c66dd2a",
+      "ts": "2026-12-30T12:36:49.866Z",
+      "kind": "LANDED",
+      "flightId": "land-unify-dotfly",
+      "headSha": "88a16019b589a2f420de3c6b287c0ecd0de87739",
+      "zones": [
+        ".gitignore",
+        "README.md",
+        "SPEC.md",
+        "rules/git-fly.md",
+        "src/airspace-runtime.ts",
+        "src/git-native.ts",
+        "src/globs.ts",
+        "src/init.ts",
+        "src/runtime.ts",
+        "src/tower.ts",
+        "tests/fbw-init.test.ts",
+        "tests/fbw-lang.test.ts",
+        "tests/fbw-rules-installer.test.ts"
+      ],
+      "summary": "Flight land-unify-dotfly landed 88a16019 touching zones [.gitignore, README.md, SPEC.md, rules/git-fly.md, src/airspace-runtime.ts, src/git-native.ts, src/globs.ts, src/init.ts, src/runtime.ts, src/tower.ts, tests/fbw-init.test.ts, tests/fbw-lang.test.ts, tests/fbw-rules-installer.test.ts]"
     }
   ],
   "waiters": []
