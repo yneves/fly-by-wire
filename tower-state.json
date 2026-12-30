@@ -1,13 +1,13 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T12:32:40.373Z",
-  "seq": 56,
+  "updatedAt": "2026-12-30T12:36:26.975Z",
+  "seq": 57,
   "clearances": [
     {
-      "id": "clr-398bfc847ff5",
-      "flightId": "unify-dotfly",
-      "flightName": "unify-dotfly",
+      "id": "clr-eed89304b9bc",
+      "flightId": "land-unify-dotfly",
+      "flightName": "land-unify-dotfly",
       "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
       "mapHash": null,
       "baseSha": "HEAD",
@@ -27,12 +27,13 @@
         "tests/fbw-rules-installer.test.ts"
       ],
       "upstreamZones": [],
-      "acquiredAt": "2026-12-30T12:32:40.373Z",
-      "initialAcquiredAtMs": 1798633960373,
+      "acquiredAt": "2026-12-30T12:36:26.975Z",
+      "initialAcquiredAtMs": 1798634186975,
       "renewCount": 0,
+      "ownerPid": 74725,
       "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T12:37:40.373Z",
-      "expiresAtMs": 1798634260373,
+      "expiresAt": "2026-12-30T12:41:26.975Z",
+      "expiresAtMs": 1798634486975,
       "missionId": null
     }
   ],
