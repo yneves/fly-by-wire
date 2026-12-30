@@ -60,6 +60,8 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(text).toContain('git fly verify');
     expect(text).toContain('git fly attest');
     expect(text).toContain('git fly init --attest');
+    expect(text).toContain('.fly/repo.map.fbw');
+    expect(text).toContain('.fly/repo.envelope.fbw');
     expect(text).toContain('--attest --sign');
     expect(text).toContain('.fbw/gates.json');
     expect(text).toContain('.fbw/allowed_signers');
@@ -107,6 +109,7 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
       { env, encoding: 'utf8' }
     );
     expect(out).toContain(`@yneves/fbw ${FBW_VERSION}`);
+    expect(fs.existsSync(path.join(repo, '.fly', 'repo.map.fbw'))).toBe(true);
 
     // Verify byte-identical Antigravity global & repo rules
     const agyRule = path.join(fakeHome, '.gemini', 'config', 'rules', 'git-fly.md');

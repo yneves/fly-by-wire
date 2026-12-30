@@ -46,10 +46,10 @@ Bootstrap any **JS/TS, Python, Go, or Rust** repository in four steps:
 git fly init --repo . --hooks --gitattributes --agent agy --cold claude
 
 # 2. Prove the flight across all possible agent outcomes BEFORE spending tokens (T0-T6)
-git fly prove fbw/starter-flight.fbw --envelope fbw/repo.envelope.fbw --map fbw/repo.map.fbw --repo . --strict-map
+git fly prove .fly/starter-flight.fbw --envelope .fly/repo.envelope.fbw --map .fly/repo.map.fbw --repo . --strict-map
 
 # 3. Run lanes in isolated git worktrees under Control Tower clearance and land proof-carrying commits
-git fly fbw/starter-flight.fbw --tower --apply
+git fly .fly/starter-flight.fbw --tower --apply
 
 # 4. Verify any commit or commit range completely offline (trailers, refs/notes/fbw, locks, and T0 map)
 git fly verify main..HEAD --require-proof
@@ -175,7 +175,7 @@ Coordinate concurrent flights across worktrees, laptops, and CI runners using on
 git fly tower remote origin                    # per-repo remote CAS Tower (or `auto --global`)
 git fly tower status                           # auto-uses configured remote; pass --local offline
 git fly tower notam "Release freeze" --kind FREEZE --zones core --remote origin
-git fly run fbw/flight.fbw --tower-remote origin --apply
+git fly run .fly/flight.fbw --tower-remote origin --apply
 ```
 
 ### 3. Git Hooks & `.gitattributes` (`git fly hooks`)

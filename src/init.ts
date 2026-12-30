@@ -405,9 +405,9 @@ echo "COLD_AUDIT_PASS: shell cold-audit placeholder verified diff cleanliness"
 
 /**
  * Auto-bootstrap Fly-by-Wire onto any existing (or greenfield) repository:
- *   - Scans on-disk files & relative imports to synthesize an acyclic, grounded `fbw/repo.map.fbw`
- *   - Writes `fbw/repo.envelope.fbw`, `fbw/adapters/run-lane.sh`, `fbw/adapters/cold-audit.sh`,
- *     `fbw/adapters/presets.json`, and a proven-ready `fbw/starter-flight.fbw`
+ *   - Scans on-disk files & relative imports to synthesize an acyclic, grounded `.fly/repo.map.fbw`
+ *   - Writes `.fly/repo.envelope.fbw`, `.fly/adapters/run-lane.sh`, `.fly/adapters/cold-audit.sh`,
+ *     `.fly/adapters/presets.json`, and a proven-ready `.fly/starter-flight.fbw`
  *   - Idempotently appends `.fbw/` to `.gitignore`
  */
 function detectDefaultGateCmd(repoRoot: string): string {

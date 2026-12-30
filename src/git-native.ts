@@ -99,6 +99,7 @@ const DEFAULT_LOC_IGNORE_GLOBS: readonly string[] = [
   '**/*.map',
   '**/benchmarks/**/results*.json',
   '**/benchmarks/**/submissions*/**',
+  '.fly/**',
   'fbw/**',
 ];
 
