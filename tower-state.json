@@ -1,13 +1,13 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T13:01:51.653Z",
-  "seq": 59,
+  "updatedAt": "2026-12-30T13:02:56.952Z",
+  "seq": 60,
   "clearances": [
     {
-      "id": "clr-44eb915bda49",
-      "flightId": "ci-fbw",
-      "flightName": "ci-fbw",
+      "id": "clr-059dc7ecba5a",
+      "flightId": "land-ci-fbw",
+      "flightName": "land-ci-fbw",
       "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
       "mapHash": null,
       "baseSha": "HEAD",
@@ -15,12 +15,13 @@
         ".github/workflows/ci.yml"
       ],
       "upstreamZones": [],
-      "acquiredAt": "2026-12-30T13:01:51.653Z",
-      "initialAcquiredAtMs": 1798635711653,
+      "acquiredAt": "2026-12-30T13:02:56.952Z",
+      "initialAcquiredAtMs": 1798635776952,
       "renewCount": 0,
+      "ownerPid": 11910,
       "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T13:06:51.653Z",
-      "expiresAtMs": 1798636011653,
+      "expiresAt": "2026-12-30T13:07:56.952Z",
+      "expiresAtMs": 1798636076952,
       "missionId": null
     }
   ],
