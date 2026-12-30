@@ -101,6 +101,7 @@ export {
   deriveFlightZonesFromMap,
   getCurrentHostId,
   GitNativeTowerStore,
+  buildGitSshMuxEnv,
   GitRemoteCasTowerStore,
   HttpTowerClient,
   isBlanketTopLevelZone,

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  buildGitSshMuxEnv,
   ControlTower,
   FBW_VERSION,
   GitNativeTowerStore,
@@ -58,6 +59,7 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(text).toContain('git fly prove');
     expect(text).toContain('git fly verify');
     expect(text).toContain('git fly attest');
+    expect(text).toContain('git fly init --attest');
     expect(text).toContain('--attest --sign');
     expect(text).toContain('.fbw/gates.json');
     expect(text).toContain('.fbw/allowed_signers');
@@ -2365,5 +2367,54 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(matchGlob('tracked.txt', 'tracked.txt')).toBe(true);
     expect(matchGlob('**/*.txt', 'tracked.txt')).toBe(true);
     expect(matchGlob('**/*.rs', 'tracked.txt')).toBe(false);
+
+    // (5) OpenSSH ControlMaster multiplexing helper respects opt-outs, existing GIT_SSH_COMMAND, and macOS sun_path <= 104B
+    const muxEnv = buildGitSshMuxEnv({ HOME: makeTempDir('fbw-mux-home-') });
+    const sshCmd = muxEnv['GIT_SSH_COMMAND'] ?? '';
+    expect(sshCmd).toContain('ControlMaster=auto');
+    expect(sshCmd).toContain('ControlPersist=120');
+    const cpMatch = sshCmd.match(/ControlPath=(\S+)/);
+    expect(cpMatch).not.toBeNull();
+    const expandedPath = (cpMatch?.[1] ?? '').replace('%C', 'a'.repeat(40));
+    expect(Buffer.byteLength(expandedPath, 'utf8')).toBeLessThanOrEqual(104);
+
+    // Long HOME falls back to /tmp/fbw-ssh-<uid>/s-%C to stay <= 104B
+    const longHomeMux = buildGitSshMuxEnv({ HOME: `/Users/${'x'.repeat(80)}` });
+    const longCp = (longHomeMux['GIT_SSH_COMMAND'] ?? '').match(/ControlPath=(\S+)/)?.[1] ?? '';
+    expect(Buffer.byteLength(longCp.replace('%C', 'a'.repeat(40)), 'utf8')).toBeLessThanOrEqual(104);
+
+    // Respects FBW_NO_SSH_MUX=1 and preserves existing GIT_SSH_COMMAND
+    const optedOut = buildGitSshMuxEnv({ HOME: '/tmp', FBW_NO_SSH_MUX: '1' });
+    expect(optedOut['GIT_SSH_COMMAND']).toBeUndefined();
+    const customSsh = buildGitSshMuxEnv({ HOME: '/tmp', GIT_SSH_COMMAND: 'ssh -i /custom/key' });
+    expect(customSsh['GIT_SSH_COMMAND']).toBe('ssh -i /custom/key');
+
+    // (6) ControlTower.requestClearance preserves existing same-flight ownerPid atomically without prior getStatus()
+    const pidTower = new ControlTower(repo);
+    const firstDec = pidTower.requestClearance({
+      flightId: 'pid-preserve-flight',
+      flightName: 'pid-preserve-flight',
+      irHash: '0'.repeat(64),
+      mapHash: null,
+      zones: ['tracked.txt'],
+      upstreamZones: [],
+      baseSha: '0'.repeat(40),
+      ttlMs: 300_000,
+      ownerPid: process.pid,
+    });
+    expect(firstDec.decision).toBe('CLEARED');
+    const secondDec = pidTower.requestClearance({
+      flightId: 'pid-preserve-flight',
+      flightName: 'pid-preserve-flight',
+      irHash: '0'.repeat(64),
+      mapHash: null,
+      zones: ['tracked.txt'],
+      upstreamZones: [],
+      baseSha: '0'.repeat(40),
+      ttlMs: 300_000,
+    });
+    expect(secondDec.decision).toBe('CLEARED');
+    expect(secondDec.clearance?.ownerPid).toBe(process.pid);
+    pidTower.releaseClearance('pid-preserve-flight', 'RELEASED');
   }, 20_000);
 });

@@ -1224,6 +1224,7 @@ export async function main(
 
     if (cmd === 'lane') {
       const {
+        buildGitSshMuxEnv,
         ControlTower,
         GitRemoteCasTowerStore,
         isBlanketTopLevelZone,
@@ -1250,9 +1251,11 @@ export async function main(
         extraEnv?: Record<string, string>
       ): { readonly ok: boolean; readonly stdout: string; readonly stderr: string } => {
         try {
+          const baseEnv = extraEnv ? { ...process.env, ...extraEnv } : process.env;
+          const isRemoteOp = args[0] === 'pull' || args[0] === 'push' || args[0] === 'fetch';
           const out = execFileSync('git', args, {
             cwd,
-            env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
+            env: isRemoteOp ? buildGitSshMuxEnv(baseEnv) : baseEnv,
             encoding: 'utf8',
             stdio: inheritIo ? ['ignore', 'inherit', 'inherit'] : ['ignore', 'pipe', 'pipe'],
           });
@@ -1527,9 +1530,8 @@ export async function main(
         }
         const zones = opts.zones.length > 0 ? opts.zones : lane.zones;
         const effectiveTtlMs = opts.leaseTtlMs ?? 300_000;
-        const existingLaneClr = tower.getStatus().clearances.find((c) => c.flightId === laneId) ?? null;
-        const preservedPid = existingLaneClr?.ownerPid ?? effectivePid;
-        // Re-affirm clearance without overwriting existing ownerPid with this short-lived CLI process PID
+        // ControlTower.requestClearance preserves existing same-flight ownerPid atomically when req.ownerPid is undefined,
+        // avoiding an extra remote-CAS getStatus() round-trip before landing.
         const req = {
           flightId: laneId,
           flightName: laneId,
@@ -1540,7 +1542,7 @@ export async function main(
           baseSha: lane.baseSha,
           ttlMs: effectiveTtlMs,
           ...(effectiveOwner ? { owner: effectiveOwner } : {}),
-          ...(preservedPid !== undefined && preservedPid !== null ? { ownerPid: preservedPid } : {}),
+          ...(effectivePid !== undefined ? { ownerPid: effectivePid } : {}),
           ...(opts.force ? { forceReplace: true } : {}),
         };
         const decision = !opts.noWait
@@ -2330,12 +2332,15 @@ export async function main(
           } catch {}
         }, heartbeatMs);
         heartbeat.unref();
+        const { buildGitSshMuxEnv } = await import('./tower.ts');
         const gitEnv = opts.allowLarge ? { ...process.env, FBW_ALLOW_LARGE_COMMIT: '1' } : process.env;
+        const gitRemoteEnv = buildGitSshMuxEnv(gitEnv);
         const runGitStep = (args: string[], inheritIo: boolean): { readonly ok: boolean; readonly stdout: string; readonly stderr: string } => {
           try {
+            const isRemoteOp = args[0] === 'pull' || args[0] === 'push' || args[0] === 'fetch';
             const out = execFileSync('git', args, {
               cwd: opts.repo,
-              env: gitEnv,
+              env: isRemoteOp ? gitRemoteEnv : gitEnv,
               encoding: 'utf8',
               stdio: inheritIo ? ['ignore', 'inherit', 'inherit'] : ['ignore', 'pipe', 'pipe'],
             });

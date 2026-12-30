@@ -711,6 +711,41 @@ export function validateGitRefName(rawRef: string): string {
  *     so concurrent flights across different laptops or CI runners serialize atomically
  *     with ZERO external server, Redis, or database!
  */
+/**
+ * Build a Git subprocess environment with OpenSSH ControlMaster connection
+ * multiplexing so repeated remote-CAS fetches/pushes, note syncs, and land
+ * operations reuse a single warm TCP+SSH socket instead of paying full SSH
+ * handshake latency on every Git RPC.
+ *
+ * Opt-out via `FBW_NO_SSH_MUX=1`; never overrides an explicit `GIT_SSH_COMMAND`.
+ * Guarantees Unix domain socket `sun_path` <= 104 bytes on macOS after `%C`
+ * expands to 40 hex characters.
+ */
+export function buildGitSshMuxEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  if (process.platform === 'win32') return baseEnv;
+  if (baseEnv['FBW_NO_SSH_MUX'] === '1' || baseEnv['GIT_SSH_COMMAND']) return baseEnv;
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+  const home = baseEnv['HOME'] || os.homedir();
+  const preferredDir = home ? path.join(home, '.cache', 'git-fly') : '';
+  const fallbackDir = path.join('/tmp', `fbw-ssh-${uid}`);
+  // macOS sun_path max is 104 bytes (103 + NUL); OpenSSH %C expands to 40 hex chars.
+  const canUsePreferred =
+    preferredDir.length > 0 &&
+    !/[\s'"\\$`]/.test(preferredDir) &&
+    Buffer.byteLength(path.join(preferredDir, 's-'), 'utf8') + 40 <= 98;
+  const sockDir = canUsePreferred ? preferredDir : fallbackDir;
+  try {
+    fs.mkdirSync(sockDir, { recursive: true, mode: 0o700 });
+  } catch {
+    return baseEnv;
+  }
+  const controlPath = path.join(sockDir, 's-%C');
+  return {
+    ...baseEnv,
+    GIT_SSH_COMMAND: `ssh -o ControlMaster=auto -o ControlPersist=120 -o ControlPath=${controlPath}`,
+  };
+}
+
 const TRANSIENT_GIT_TRANSPORT_RE =
   /cannot lock ref|connection closed|connection reset|kex_exchange_identification|broken pipe|could not resolve|connection timed out|operation timed out|temporary failure|unexpected disconnect|early eof/i;
 
@@ -743,13 +778,13 @@ export class GitRemoteCasTowerStore implements TowerStore {
   }
 
   private gitEnv(): NodeJS.ProcessEnv {
-    return {
+    return buildGitSshMuxEnv({
       ...process.env,
       GIT_AUTHOR_NAME: process.env['GIT_AUTHOR_NAME'] ?? 'fbw-tower',
       GIT_AUTHOR_EMAIL: process.env['GIT_AUTHOR_EMAIL'] ?? 'tower@fly-by-wire.local',
       GIT_COMMITTER_NAME: process.env['GIT_COMMITTER_NAME'] ?? 'fbw-tower',
       GIT_COMMITTER_EMAIL: process.env['GIT_COMMITTER_EMAIL'] ?? 'tower@fly-by-wire.local',
-    };
+    });
   }
 
   private fetchRemoteOid(): string {
@@ -757,6 +792,7 @@ export class GitRemoteCasTowerStore implements TowerStore {
     // local ref lock races and FETCH_HEAD clobbering), with bounded jittered retries
     // on transient SSH/network/ref-lock errors.
     let lastStderr = '';
+    const env = this.gitEnv();
     for (let attempt = 1; attempt <= this.transportRetries; attempt += 1) {
       const ephemeralRef = `refs/fbw/tmp/fetch-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
       try {
@@ -764,6 +800,7 @@ export class GitRemoteCasTowerStore implements TowerStore {
           cwd: this.repoRoot,
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe'],
+          env,
         });
         return git(['rev-parse', '--verify', ephemeralRef], this.repoRoot);
       } catch (err) {

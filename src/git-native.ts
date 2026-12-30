@@ -12,6 +12,7 @@ import type { verifyProofHash as VerifyProofHashFn } from './prover.ts';
 import { git } from './sandbox.ts';
 import {
   acquireExclusiveLock,
+  buildGitSshMuxEnv,
   checkExcludedRepoPath,
   GitNativeTowerStore,
   GitRemoteCasTowerStore,
@@ -320,13 +321,13 @@ export function fetchNotesFromRemote(repoRoot: string, remote: string): NotesSyn
   const notesLockPath = path.join(resolveGitCommonDir(absRoot), 'fbw-tower', 'notes.lock');
   const release = acquireExclusiveLock(notesLockPath, 15_000);
   const tmpRef = `refs/fbw/remote-notes/${Date.now()}-${process.pid}`;
-  const gitEnv: NodeJS.ProcessEnv = {
+  const gitEnv: NodeJS.ProcessEnv = buildGitSshMuxEnv({
     ...process.env,
     GIT_AUTHOR_NAME: process.env['GIT_AUTHOR_NAME'] ?? 'git-fly',
     GIT_AUTHOR_EMAIL: process.env['GIT_AUTHOR_EMAIL'] ?? 'git-fly@fly-by-wire.local',
     GIT_COMMITTER_NAME: process.env['GIT_COMMITTER_NAME'] ?? 'git-fly',
     GIT_COMMITTER_EMAIL: process.env['GIT_COMMITTER_EMAIL'] ?? 'git-fly@fly-by-wire.local',
-  };
+  });
   try {
     try {
       execFileSync('git', ['fetch', '--no-tags', '--quiet', safeRemote, `+${FBW_NOTES_REF}:${tmpRef}`], {
@@ -425,6 +426,7 @@ export function syncNotesWithRemote(repoRoot: string, remote: string, maxRetries
         cwd: absRoot,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
+        env: buildGitSshMuxEnv(),
       });
       return { ok: true, remote: safeRemote, fetched: everFetched, merged: everMerged, pushed: true };
     } catch (err) {
