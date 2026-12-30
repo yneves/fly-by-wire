@@ -1,0 +1,21 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-ssh-mux-and-rules",
+  "clearanceId": "clr-ad985fceee06",
+  "commitSha": "1c2fdad714ac2f366362dee8184efb22a8303113",
+  "treeSha": "dbf3f45c9fbf26cc4b2ecb64cda1b89d7d1b81af",
+  "zones": [
+    "src/tower.ts",
+    "src/git-native.ts",
+    "src/cli.ts",
+    "src/index.ts",
+    "rules/git-fly.md",
+    "tests/fbw-rules-installer.test.ts"
+  ],
+  "mapHash": null,
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": "2e0f2b0b50ca7ef688d1",
+  "owner": null,
+  "landedAt": "2026-12-30T00:03:53.635Z"
+}
