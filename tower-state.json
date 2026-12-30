@@ -1,9 +1,41 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T12:21:12.734Z",
-  "seq": 55,
-  "clearances": [],
+  "updatedAt": "2026-12-30T12:32:40.373Z",
+  "seq": 56,
+  "clearances": [
+    {
+      "id": "clr-398bfc847ff5",
+      "flightId": "unify-dotfly",
+      "flightName": "unify-dotfly",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        ".gitignore",
+        "README.md",
+        "SPEC.md",
+        "rules/git-fly.md",
+        "src/airspace-runtime.ts",
+        "src/git-native.ts",
+        "src/globs.ts",
+        "src/init.ts",
+        "src/runtime.ts",
+        "src/tower.ts",
+        "tests/fbw-init.test.ts",
+        "tests/fbw-lang.test.ts",
+        "tests/fbw-rules-installer.test.ts"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T12:32:40.373Z",
+      "initialAcquiredAtMs": 1798633960373,
+      "renewCount": 0,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T12:37:40.373Z",
+      "expiresAtMs": 1798634260373,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-468355ddd5",
