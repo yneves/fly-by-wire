@@ -205,9 +205,9 @@ git fly verify origin/main..HEAD --fetch-notes --require-signed --allowed-signer
 ```sh
 git fly --version [--json]
 git fly <flight.fbw|mission.airspace.fbw> [run flags...]
-git fly init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir fbw] [--hooks] [--gitattributes] [--attest] [--ci-verify] [--sign-key <path>] [--principal <id>] [--force] [--json]
-git fly hooks     install|status|uninstall|pre-commit|pre-push [--repo <dir>] [--out-dir fbw] [--gitattributes] [--remote origin] [--require-proof] [--strict-loc] [--force] [--json]
-git fly verify    [rev-range] [--repo <dir>] [--remote <origin>] [--fetch-notes] [--require-signed] [--allowed-signers <file>] [--gates <file>] [--require-cmd <cmd>] [--envelope <env.fbw>] [--map <map.fbw>] [--out-dir fbw] [--require-proof] [--allow-override] [--json]
+git fly init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir .fly] [--hooks] [--gitattributes] [--attest] [--ci-verify] [--sign-key <path>] [--principal <id>] [--force] [--json]
+git fly hooks     install|status|uninstall|pre-commit|pre-push [--repo <dir>] [--out-dir .fly] [--gitattributes] [--remote origin] [--require-proof] [--strict-loc] [--force] [--json]
+git fly verify    [rev-range] [--repo <dir>] [--remote <origin>] [--fetch-notes] [--require-signed] [--allowed-signers <file>] [--gates <file>] [--require-cmd <cmd>] [--envelope <env.fbw>] [--map <map.fbw>] [--out-dir .fly] [--require-proof] [--allow-override] [--json]
 git fly attest    [rev] [--cmd <cmd>] [--gates <file>] [--all-gates] [--sign] [--no-sign] [--sign-key <path>] [--principal <id>] [--env-tag <tag>] [--push-notes] [--remote <origin>] [--local] [--repo <dir>] [--json]
 git fly map-check <map.fbw> [--repo <dir>] [--strict] [--json]
 git fly map-sync  <map.fbw> [--repo <dir>] [--apply] [--json]

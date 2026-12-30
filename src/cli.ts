@@ -94,6 +94,7 @@ interface CliOptions {
   agent: AgentPresetName;
   coldAgent: AgentPresetName | undefined;
   outDir: string;
+  outDirExplicit: boolean;
   force: boolean;
   hooks: boolean;
   gitAttributes: boolean;
@@ -204,7 +205,8 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     kind: 'ADVISORY',
     agent: 'agy',
     coldAgent: undefined,
-    outDir: 'fbw',
+    outDir: '.fly',
+    outDirExplicit: false,
     force: false,
     hooks: false,
     gitAttributes: false,
@@ -443,6 +445,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       i += 1;
     } else if (a === '--out-dir') {
       opts.outDir = requireValue(a, i);
+      opts.outDirExplicit = true;
       i += 1;
     } else if (a === '--force') {
       opts.force = true;
@@ -793,11 +796,11 @@ async function loadOptionalRepoPolicy(
   repoRoot: string,
   envelopeArg: string | null,
   mapArg: string | null,
-  fbwDir = 'fbw'
+  fbwDir?: string | null
 ): Promise<{ readonly locks: string[]; readonly measureLoc: number | null; readonly compiledMap: CompiledMap | null }> {
-  const { validateSafeFbwDir } = await import('./git-native.ts');
+  const { resolveEffectiveFbwDir } = await import('./git-native.ts');
   const absRoot = path.resolve(repoRoot);
-  const safeDir = validateSafeFbwDir(fbwDir);
+  const safeDir = resolveEffectiveFbwDir(absRoot, fbwDir);
   const envFile = envelopeArg
     ? path.resolve(absRoot, envelopeArg)
     : path.join(absRoot, safeDir, 'repo.envelope.fbw');
@@ -839,9 +842,9 @@ Usage:
   ${progName} <flight.fbw|mission.airspace.fbw> [run flags...]
 
 Setup & Git Hooks:
-  ${progName} init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir fbw] [--hooks] [--gitattributes] [--attest] [--ci-verify] [--sign-key <path>] [--principal <id>] [--force] [--json]
-  ${progName} hooks     install|status|uninstall|pre-commit|pre-push [--repo <dir>] [--out-dir fbw] [--gitattributes] [--remote origin] [--require-proof] [--strict-loc] [--force] [--json]
-  ${progName} verify    [rev-range] [--repo <dir>] [--remote <origin>] [--fetch-notes] [--require-signed] [--allowed-signers <file>] [--gates <file>] [--require-cmd <cmd>] [--envelope <env.fbw>] [--map <map.fbw>] [--out-dir fbw] [--require-proof] [--allow-override] [--json]
+  ${progName} init      [--repo <dir>] [--agent agy|claude|grok|codex|shell] [--cold agy|claude|grok|codex|shell] [--out-dir .fly] [--hooks] [--gitattributes] [--attest] [--ci-verify] [--sign-key <path>] [--principal <id>] [--force] [--json]
+  ${progName} hooks     install|status|uninstall|pre-commit|pre-push [--repo <dir>] [--out-dir .fly] [--gitattributes] [--remote origin] [--require-proof] [--strict-loc] [--force] [--json]
+  ${progName} verify    [rev-range] [--repo <dir>] [--remote <origin>] [--fetch-notes] [--require-signed] [--allowed-signers <file>] [--gates <file>] [--require-cmd <cmd>] [--envelope <env.fbw>] [--map <map.fbw>] [--out-dir .fly] [--require-proof] [--allow-override] [--json]
   ${progName} attest    [rev] [--cmd <cmd>] [--gates <file>] [--all-gates] [--sign] [--no-sign] [--sign-key <path>] [--principal <id>] [--env-tag <tag>] [--push-notes] [--remote <origin>] [--local] [--repo <dir>] [--json]
 
 Airspace Grounding & Formal Prover:
@@ -944,7 +947,7 @@ export async function main(
     }
 
     if (cmd === 'attest') {
-      const { attestCommit, loadGatesConfig, syncNotesWithRemote } = await import('./git-native.ts');
+      const { attestCommit, loadGatesConfig, resolveEffectiveFbwDir, syncNotesWithRemote } = await import('./git-native.ts');
       const rev = positional[0] ?? 'HEAD';
       const gatesConfig = opts.attestCmd && !opts.gatesPath ? null : loadGatesConfig(opts.repo, opts.gatesPath);
       let compiledMap: CompiledMap | null = null;
@@ -955,7 +958,8 @@ export async function main(
           compiledMap = await loadAuthoritativeMap(absMap, null, null, opts.repo);
         }
       } else if (gatesConfig?.gates.some((g) => g.zones && g.zones.length > 0)) {
-        const defaultMap = path.join(path.resolve(opts.repo), opts.outDir, 'repo.map.fbw');
+        const effDir = resolveEffectiveFbwDir(opts.repo, opts.outDirExplicit ? opts.outDir : null);
+        const defaultMap = path.join(path.resolve(opts.repo), effDir, 'repo.map.fbw');
         if (fs.existsSync(defaultMap)) {
           compiledMap = await loadAuthoritativeMap(defaultMap, null, null, opts.repo);
         }
@@ -1028,7 +1032,7 @@ export async function main(
       }
       const gatesConfig = loadGatesConfig(opts.repo, opts.gatesPath);
       const mapArgForVerify = opts.map ?? gatesConfig?.map ?? null;
-      const policy = await loadOptionalRepoPolicy(opts.repo, opts.envelope, mapArgForVerify, opts.outDir);
+      const policy = await loadOptionalRepoPolicy(opts.repo, opts.envelope, mapArgForVerify, opts.outDirExplicit ? opts.outDir : null);
       const res = verifyCommitRange(opts.repo, range, {
         locks: policy.locks,
         measureLoc: policy.measureLoc,
@@ -1064,13 +1068,15 @@ export async function main(
       );
       const sub = positional[0] ?? 'status';
       if (sub === 'install') {
-        const policy = await loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDir);
+        const { resolveEffectiveFbwDir } = await import('./git-native.ts');
+        const effOutDir = resolveEffectiveFbwDir(opts.repo, opts.outDirExplicit ? opts.outDir : null);
+        const policy = await loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, effOutDir);
         const res = installGitHooks(
           {
             repoRoot: opts.repo,
             force: opts.force,
             syncGitAttributes: opts.gitAttributes,
-            fbwDir: opts.outDir,
+            fbwDir: effOutDir,
           },
           policy.compiledMap,
           policy.locks
@@ -1101,7 +1107,7 @@ export async function main(
         return 0;
       }
       if (sub === 'pre-commit') {
-        const policy = await loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDir);
+        const policy = await loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDirExplicit ? opts.outDir : null);
         const res = runPreCommitGuard(opts.repo, { ...policy, strictMap: opts.strictMap, strictLoc: opts.strictLoc });
         if (opts.json) console.log(JSON.stringify(res, null, 2));
         else {
@@ -1113,7 +1119,7 @@ export async function main(
         return res.ok ? 0 : 1;
       }
       if (sub === 'pre-push') {
-        const policy = await loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDir);
+        const policy = await loadOptionalRepoPolicy(opts.repo, opts.envelope, opts.map, opts.outDirExplicit ? opts.outDir : null);
         let stdinText: string | undefined;
         if (!process.stdin.isTTY) {
           try {
@@ -1563,9 +1569,11 @@ export async function main(
 
         let landedSha: string | null = null;
         try {
-          // 1. Strict map-check inside lane worktree if fbw/repo.map.fbw exists
+          // 1. Strict map-check inside lane worktree if .fly/repo.map.fbw (or legacy fbw/repo.map.fbw) exists
           let mapHash: string | null = null;
-          const mapFile = path.join(lane.worktreePath, opts.outDir, 'repo.map.fbw');
+          const { resolveEffectiveFbwDir } = await import('./git-native.ts');
+          const effLaneDir = resolveEffectiveFbwDir(lane.worktreePath, opts.outDirExplicit ? opts.outDir : null);
+          const mapFile = path.join(lane.worktreePath, effLaneDir, 'repo.map.fbw');
           const hasMapFile = fs.existsSync(mapFile);
           if (hasMapFile) {
             const compiledMap = await loadAuthoritativeMap(mapFile, null, null, lane.worktreePath);
@@ -1675,7 +1683,7 @@ export async function main(
                 const { attestCommit, loadGatesConfig } = await import('./git-native.ts');
                 const gatesConfig = opts.verifyCmd && !opts.gatesPath ? null : loadGatesConfig(canonicalRepo, opts.gatesPath);
                 const mapForAttest = hasMapFile
-                  ? await loadAuthoritativeMap(path.join(canonicalRepo, opts.outDir, 'repo.map.fbw'), null, null, canonicalRepo)
+                  ? await loadAuthoritativeMap(path.join(canonicalRepo, effLaneDir, 'repo.map.fbw'), null, null, canonicalRepo)
                   : gatesConfig?.map && fs.existsSync(path.resolve(canonicalRepo, gatesConfig.map))
                     ? await loadAuthoritativeMap(path.resolve(canonicalRepo, gatesConfig.map), null, null, canonicalRepo)
                     : null;
@@ -2375,7 +2383,9 @@ export async function main(
           }
 
           // Automatic zero-DSL receipt trailers & note when repo map exists OR --receipt/--attest/--sign/--verify-cmd/--audit-hash is passed
-          const mapFile = path.join(path.resolve(opts.repo), opts.outDir, 'repo.map.fbw');
+          const { resolveEffectiveFbwDir } = await import('./git-native.ts');
+          const effTowerDir = resolveEffectiveFbwDir(opts.repo, opts.outDirExplicit ? opts.outDir : null);
+          const mapFile = path.join(path.resolve(opts.repo), effTowerDir, 'repo.map.fbw');
           const hasMapFile = fs.existsSync(mapFile);
           const wantReceipt = Boolean(opts.receipt || opts.attest || opts.sign || opts.verifyCmd || opts.auditHash || hasMapFile);
           let mapHash: string | null = null;

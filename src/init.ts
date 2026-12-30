@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { FbwError } from './errors.ts';
-import { installGitHooks, syncGitAttributes, validateSafeFbwDir } from './git-native.ts';
+import { DEFAULT_FBW_DIR, installGitHooks, syncGitAttributes, validateSafeFbwDir } from './git-native.ts';
 import { listRepoFiles, normalizePosix } from './globs.ts';
 import { loadProgramFile } from './loader.ts';
 import {
@@ -17,7 +17,7 @@ import { parseSource } from './parser.ts';
 import { FBW_MINOR_VERSION } from './types.ts';
 import type { AgentPresetName, CompiledMap, InitRepoOptions, InitRepoResult } from './types.ts';
 
-const IGNORED_TOP_DIRS = new Set(['.git', '.fbw', 'node_modules', 'dist', 'build', 'coverage', '.next', '.turbo', 'target', '__pycache__', '.venv', 'venv', 'vendor']);
+const IGNORED_TOP_DIRS = new Set(['.git', '.fbw', '.fly', 'node_modules', 'dist', 'build', 'coverage', '.next', '.turbo', 'target', '__pycache__', '.venv', 'venv', 'vendor']);
 
 export const AGENT_PRESETS: readonly AgentPresetName[] = ['agy', 'claude', 'grok', 'codex', 'shell'];
 
@@ -538,7 +538,7 @@ export function initRepository(opts: InitRepoOptions = {}): InitRepoResult {
 
   const agent: AgentPresetName = opts.agent ?? 'agy';
   const coldAgent: AgentPresetName = opts.coldAgent ?? defaultColdAgentFor(agent);
-  const rawOutDir = opts.outDir ?? 'fbw';
+  const rawOutDir = opts.outDir ?? DEFAULT_FBW_DIR;
   const outRel = validateSafeFbwDir(rawOutDir);
   const outDir = path.resolve(repoRoot, outRel);
   const resolveNearestReal = (targetPath: string): string => {

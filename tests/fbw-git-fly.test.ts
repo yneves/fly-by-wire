@@ -109,7 +109,7 @@ describe('git fly v2.2 — Native Git Plumbing, Polyglot T0, Proof-Carrying Comm
     expect(pyInit.groundingFileCount).toBe(2);
     expect(pyInit.undeclaredEdges).toBe(0);
 
-    const pyMapAst = parseSource(fs.readFileSync(path.join(pyRepo, 'fbw/repo.map.fbw'), 'utf8')).maps[0];
+    const pyMapAst = parseSource(fs.readFileSync(path.join(pyRepo, '.fly/repo.map.fbw'), 'utf8')).maps[0];
     expect(pyMapAst).toBeDefined();
     const pyChecked = checkMap(pyMapAst);
     expect(pyChecked.ok).toBe(true);
@@ -136,7 +136,7 @@ describe('git fly v2.2 — Native Git Plumbing, Polyglot T0, Proof-Carrying Comm
     expect(goInit.groundingFileCount).toBe(2);
     expect(goInit.undeclaredEdges).toBe(0);
 
-    const goMapAst = parseSource(fs.readFileSync(path.join(goRepo, 'fbw/repo.map.fbw'), 'utf8')).maps[0];
+    const goMapAst = parseSource(fs.readFileSync(path.join(goRepo, '.fly/repo.map.fbw'), 'utf8')).maps[0];
     const goChecked = checkMap(goMapAst);
     expect(goChecked.ok).toBe(true);
     if (goChecked.ok) {
@@ -154,7 +154,7 @@ describe('git fly v2.2 — Native Git Plumbing, Polyglot T0, Proof-Carrying Comm
     expect(rsInit.groundingFileCount).toBe(2);
     expect(rsInit.undeclaredEdges).toBe(0);
 
-    const rsMapAst = parseSource(fs.readFileSync(path.join(rsRepo, 'fbw/repo.map.fbw'), 'utf8')).maps[0];
+    const rsMapAst = parseSource(fs.readFileSync(path.join(rsRepo, '.fly/repo.map.fbw'), 'utf8')).maps[0];
     const rsChecked = checkMap(rsMapAst);
     expect(rsChecked.ok).toBe(true);
     if (rsChecked.ok) {
@@ -1135,11 +1135,11 @@ describe('git fly v2.2 — Native Git Plumbing, Polyglot T0, Proof-Carrying Comm
     writeRel(r24, "src/it's.ts", 'export const ok = 1;\n');
     expect(() => initRepository({ repoRoot: r24, outDir: 'fbw$(id)', installHooks: true })).toThrow(/Invalid fbwDir/);
     expect(fs.existsSync(path.join(r24, 'fbw$(id)'))).toBe(false);
-    writeRel(r24, 'fbw/repo.envelope.fbw', 'envelope repo {\n  tension <= 2\n  measure <= 200 loc\n  budget <= $10.00\n  vote >= 2 dissimilar\n  lock "contracts/**"\n}\n');
+    writeRel(r24, '.fly/repo.envelope.fbw', 'envelope repo {\n  tension <= 2\n  measure <= 200 loc\n  budget <= $10.00\n  vote >= 2 dissimilar\n  lock "contracts/**"\n}\n');
     const init24 = initRepository({ repoRoot: r24, agent: 'shell', syncGitAttributes: true });
     expect(init24.ok).toBe(true);
     expect(fs.readFileSync(path.join(r24, '.gitattributes'), 'utf8')).toContain('contracts/** fbw-lock=true');
-    const starter24 = fs.readFileSync(path.join(r24, 'fbw/starter-flight.fbw'), 'utf8');
+    const starter24 = fs.readFileSync(path.join(r24, '.fly/starter-flight.fbw'), 'utf8');
     const parsedStarter24 = parseSource(starter24);
     expect(parsedStarter24.flights[0]?.lanes[0]?.cmd).toContain(`it'"'"'s.ts`);
 
@@ -1163,8 +1163,8 @@ describe('git fly v2.2 — Native Git Plumbing, Polyglot T0, Proof-Carrying Comm
     const r26 = makeTempGitRepo('git-fly-r4-f26-');
     const greenInit = initRepository({ repoRoot: r26, agent: 'shell', installHooks: true });
     expect(greenInit.ok).toBe(true);
-    execFileSync('git', ['add', 'fbw'], { cwd: r26, stdio: 'pipe' });
-    const greenMapAst = parseSource(fs.readFileSync(path.join(r26, 'fbw/repo.map.fbw'), 'utf8')).maps[0];
+    execFileSync('git', ['add', '.fly'], { cwd: r26, stdio: 'pipe' });
+    const greenMapAst = parseSource(fs.readFileSync(path.join(r26, '.fly/repo.map.fbw'), 'utf8')).maps[0];
     const greenMap = checkMap(greenMapAst);
     expect(greenMap.ok).toBe(true);
     if (greenMap.ok) {

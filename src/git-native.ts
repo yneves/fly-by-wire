@@ -160,6 +160,9 @@ function isBlastTier(v: string): v is BlastTier {
   );
 }
 
+export const DEFAULT_FBW_DIR = '.fly';
+export const LEGACY_FBW_DIR = 'fbw';
+
 /** Validate a repository-relative `fbwDir` against path traversal and shell injection. */
 export function validateSafeFbwDir(rawDir: string): string {
   const trimmed = rawDir.trim();
@@ -177,13 +180,49 @@ export function validateSafeFbwDir(rawDir: string): string {
     );
   }
   const norm = normalizePosix(trimmed);
-  if (!norm || norm.startsWith('-') || isEmptyOrDotPath(norm) || isUnsafeRepoPath(norm) || !SAFE_FBW_DIR_RE.test(norm)) {
+  if (
+    !norm ||
+    norm === '.git' ||
+    norm.startsWith('.git/') ||
+    norm.startsWith('-') ||
+    isEmptyOrDotPath(norm) ||
+    isUnsafeRepoPath(norm) ||
+    !SAFE_FBW_DIR_RE.test(norm)
+  ) {
     throw new FbwError(
       'E_CLI',
       `Invalid fbwDir "${rawDir}": must be a safe repository-relative directory matching [A-Za-z0-9._/-]+`
     );
   }
   return norm;
+}
+
+/**
+ * Resolve the active Fly-by-Wire config directory for a repository.
+ * - If `explicitDir` is provided, validates and returns it verbatim.
+ * - Otherwise prefers `.fly`, falling back to legacy `fbw` when `.fly` is absent
+ *   and `fbw/repo.map.fbw` or `fbw/repo.envelope.fbw` exists.
+ * - Defaults to `.fly` for fresh repositories.
+ */
+export function resolveEffectiveFbwDir(repoRoot: string, explicitDir?: string | null): string {
+  if (explicitDir !== undefined && explicitDir !== null && explicitDir.trim().length > 0) {
+    return validateSafeFbwDir(explicitDir);
+  }
+  const absRoot = path.resolve(repoRoot);
+  if (
+    fs.existsSync(path.join(absRoot, DEFAULT_FBW_DIR, 'repo.map.fbw')) ||
+    fs.existsSync(path.join(absRoot, DEFAULT_FBW_DIR, 'repo.envelope.fbw')) ||
+    fs.existsSync(path.join(absRoot, DEFAULT_FBW_DIR))
+  ) {
+    return DEFAULT_FBW_DIR;
+  }
+  if (
+    fs.existsSync(path.join(absRoot, LEGACY_FBW_DIR, 'repo.map.fbw')) ||
+    fs.existsSync(path.join(absRoot, LEGACY_FBW_DIR, 'repo.envelope.fbw'))
+  ) {
+    return LEGACY_FBW_DIR;
+  }
+  return DEFAULT_FBW_DIR;
 }
 
 function shellSingleQuote(value: string): string {
@@ -1525,7 +1564,7 @@ export function installGitHooks(
 ): GitHooksInstallResult {
   const repoRoot = path.resolve(opts.repoRoot ?? process.cwd());
   const hooksDir = resolveGitHooksDir(repoRoot);
-  const fbwDir = validateSafeFbwDir(opts.fbwDir ?? 'fbw');
+  const fbwDir = resolveEffectiveFbwDir(repoRoot, opts.fbwDir);
   const force = Boolean(opts.force);
   fs.mkdirSync(hooksDir, { recursive: true });
 
