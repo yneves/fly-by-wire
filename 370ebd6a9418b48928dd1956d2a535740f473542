@@ -1,0 +1,24 @@
+{
+  "schema": "fbw-receipt/v1",
+  "flight": "land-dotfly-default",
+  "clearanceId": "clr-597918a4a5eb",
+  "commitSha": "370ebd6a9418b48928dd1956d2a535740f473542",
+  "treeSha": "dfeac1b1ce8bb561661a607861563535c56f8608",
+  "zones": [
+    "src/git-native.ts",
+    "src/init.ts",
+    "src/cli.ts",
+    "src/index.ts",
+    "rules/git-fly.md",
+    "README.md",
+    "SPEC.md",
+    "tests/fbw-init.test.ts",
+    "tests/fbw-git-fly.test.ts"
+  ],
+  "mapHash": null,
+  "verifyCmd": null,
+  "verifyExitCode": null,
+  "auditHash": null,
+  "owner": null,
+  "landedAt": "2026-12-30T12:12:46.545Z"
+}
