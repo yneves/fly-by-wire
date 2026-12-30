@@ -1,9 +1,38 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T12:11:33.976Z",
-  "seq": 49,
-  "clearances": [],
+  "updatedAt": "2026-12-30T12:12:43.186Z",
+  "seq": 50,
+  "clearances": [
+    {
+      "id": "clr-597918a4a5eb",
+      "flightId": "land-dotfly-default",
+      "flightName": "land-dotfly-default",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "README.md",
+        "SPEC.md",
+        "rules/git-fly.md",
+        "src/cli.ts",
+        "src/git-native.ts",
+        "src/index.ts",
+        "src/init.ts",
+        "tests/fbw-git-fly.test.ts",
+        "tests/fbw-init.test.ts"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2026-12-30T12:12:43.186Z",
+      "initialAcquiredAtMs": 1798632763186,
+      "renewCount": 0,
+      "ownerPid": 95582,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2026-12-30T12:17:43.186Z",
+      "expiresAtMs": 1798633063186,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-468355ddd5",
