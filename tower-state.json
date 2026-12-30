@@ -1,38 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T12:12:43.186Z",
-  "seq": 50,
-  "clearances": [
-    {
-      "id": "clr-597918a4a5eb",
-      "flightId": "land-dotfly-default",
-      "flightName": "land-dotfly-default",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "README.md",
-        "SPEC.md",
-        "rules/git-fly.md",
-        "src/cli.ts",
-        "src/git-native.ts",
-        "src/index.ts",
-        "src/init.ts",
-        "tests/fbw-git-fly.test.ts",
-        "tests/fbw-init.test.ts"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T12:12:43.186Z",
-      "initialAcquiredAtMs": 1798632763186,
-      "renewCount": 0,
-      "ownerPid": 95582,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T12:17:43.186Z",
-      "expiresAtMs": 1798633063186,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T12:12:50.124Z",
+  "seq": 51,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-468355ddd5",
@@ -145,6 +116,25 @@
         "tests/fbw-rules-installer.test.ts"
       ],
       "summary": "Flight land-ssh-mux-and-rules landed 1c2fdad7 touching zones [rules/git-fly.md, src/cli.ts, src/git-native.ts, src/index.ts, src/tower.ts, tests/fbw-rules-installer.test.ts]"
+    },
+    {
+      "id": "ntm-5182b664e8",
+      "ts": "2026-12-30T12:12:50.124Z",
+      "kind": "LANDED",
+      "flightId": "land-dotfly-default",
+      "headSha": "370ebd6a9418b48928dd1956d2a535740f473542",
+      "zones": [
+        "README.md",
+        "SPEC.md",
+        "rules/git-fly.md",
+        "src/cli.ts",
+        "src/git-native.ts",
+        "src/index.ts",
+        "src/init.ts",
+        "tests/fbw-git-fly.test.ts",
+        "tests/fbw-init.test.ts"
+      ],
+      "summary": "Flight land-dotfly-default landed 370ebd6a touching zones [README.md, SPEC.md, rules/git-fly.md, src/cli.ts, src/git-native.ts, src/index.ts, src/init.ts, tests/fbw-git-fly.test.ts, tests/fbw-init.test.ts]"
     }
   ],
   "waiters": []
