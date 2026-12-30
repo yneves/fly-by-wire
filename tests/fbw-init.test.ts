@@ -180,7 +180,7 @@ describe('git fly init — repo bootstrap & agent presets', () => {
     expect(resolveEffectiveFbwDir(freshRepo, 'fbw')).toBe('fbw');
   });
 
-  it('bootstraps .fbw/gates.json, .fbw/allowed_signers, and thin CI workflow via git fly init --attest --ci-verify', () => {
+  it('bootstraps .fly/gates.json, .fly/allowed_signers, and thin CI workflow via git fly init --attest --ci-verify', () => {
     const repo = makeTempGitRepo('fbw-init-attest-');
     writeRel(repo, 'package.json', JSON.stringify({ name: 'demo', scripts: { test: 'node -e "process.exit(0)"' } }, null, 2));
     writeRel(repo, 'src/index.ts', 'export const v = 1;\n');
@@ -215,23 +215,27 @@ describe('git fly init — repo bootstrap & agent presets', () => {
     expect(parsed.ok).toBe(true);
     expect(parsed.attestBootstrapped).toBe(true);
     expect(parsed.ciVerifyWritten).toBe(true);
-    expect(parsed.filesWritten).toContain('.fbw/gates.json');
-    expect(parsed.filesWritten).toContain('.fbw/allowed_signers');
+    expect(parsed.filesWritten).toContain('.fly/gates.json');
+    expect(parsed.filesWritten).toContain('.fly/allowed_signers');
     expect(parsed.filesWritten).toContain('.github/workflows/fbw-verify.yml');
+    expect(fs.existsSync(path.join(repo, '.fbw'))).toBe(false);
 
-    const gatesJson = JSON.parse(fs.readFileSync(path.join(repo, '.fbw/gates.json'), 'utf8')) as {
+    const gatesJson = JSON.parse(fs.readFileSync(path.join(repo, '.fly/gates.json'), 'utf8')) as {
       schema: string;
+      signers: string;
       requireSigned: boolean;
       gates: Array<{ id: string; cmd: string }>;
     };
     expect(gatesJson.schema).toBe('fbw-gates/v1');
+    expect(gatesJson.signers).toBe('.fly/allowed_signers');
     expect(gatesJson.requireSigned).toBe(true);
     expect(gatesJson.gates[0]?.cmd).toBe('npm test');
 
     const gitignore = fs.readFileSync(path.join(repo, '.gitignore'), 'utf8');
-    expect(gitignore).toContain('.fbw/*');
-    expect(gitignore).toContain('!.fbw/gates.json');
-    expect(gitignore).toContain('!.fbw/allowed_signers');
+    expect(gitignore).toContain('.fly/runs/');
+    expect(gitignore).toContain('.fly/airspace-runs/');
+    expect(gitignore).toContain('.fly/learnings/');
+    expect(gitignore).not.toContain('.fbw');
 
     const ciYml = fs.readFileSync(path.join(repo, '.github/workflows/fbw-verify.yml'), 'utf8');
     expect(ciYml).toContain('verify HEAD --fetch-notes --require-signed');
@@ -242,8 +246,8 @@ describe('git fly init — repo bootstrap & agent presets', () => {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const parsed2 = JSON.parse(out2) as { filesSkipped: string[] };
-    expect(parsed2.filesSkipped).toContain('.fbw/gates.json');
-    expect(parsed2.filesSkipped).toContain('.fbw/allowed_signers');
+    expect(parsed2.filesSkipped).toContain('.fly/gates.json');
+    expect(parsed2.filesSkipped).toContain('.fly/allowed_signers');
     expect(parsed2.filesSkipped).toContain('.github/workflows/fbw-verify.yml');
 
     // End-to-end: commit bootstrapped files, run git fly attest --sign, and verify --require-signed

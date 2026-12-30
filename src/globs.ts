@@ -8,6 +8,7 @@ const SKIP_DIRS = new Set<string>([
   'dist',
   'build',
   'target',
+  '.fly',
   '.fbw',
   '.next',
   '.nuxt',

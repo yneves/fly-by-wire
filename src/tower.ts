@@ -201,7 +201,7 @@ export function resolveGitCommonDir(repoRoot: string): string {
     const raw = git(['rev-parse', '--git-common-dir'], absRoot);
     return path.resolve(absRoot, raw);
   } catch {
-    return path.join(absRoot, '.fbw');
+    return path.join(absRoot, '.fly');
   }
 }
 

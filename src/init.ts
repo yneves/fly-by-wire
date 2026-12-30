@@ -408,7 +408,7 @@ echo "COLD_AUDIT_PASS: shell cold-audit placeholder verified diff cleanliness"
  *   - Scans on-disk files & relative imports to synthesize an acyclic, grounded `.fly/repo.map.fbw`
  *   - Writes `.fly/repo.envelope.fbw`, `.fly/adapters/run-lane.sh`, `.fly/adapters/cold-audit.sh`,
  *     `.fly/adapters/presets.json`, and a proven-ready `.fly/starter-flight.fbw`
- *   - Idempotently appends `.fbw/` to `.gitignore`
+ *   - Idempotently appends `.fly/runs/`, `.fly/airspace-runs/`, and `.fly/learnings/` to `.gitignore`
  */
 function detectDefaultGateCmd(repoRoot: string): string {
   const pkgPath = path.join(repoRoot, 'package.json');
@@ -759,7 +759,7 @@ flight starter_flight in repo {
 
     bar 3: ~soak(0s)
       >> land(serial, packet: ast)
-      >> wake(subtract: unused, distill: ".fbw/learnings")
+      >> wake(subtract: unused, distill: "${outRel}/learnings")
   }
 }
 `;
@@ -823,25 +823,18 @@ flight starter_flight in repo {
   writeArtifact('adapters/cold-audit.sh', buildColdAuditScript(coldAgent), 0o755);
   writeArtifact('adapters/presets.json', presetsJson);
 
-  // Safely ensure .fbw/ runtime state is ignored in .gitignore.
-  // When --attest is enabled, keep .fbw/gates.json and .fbw/allowed_signers trackable!
+  // Safely ensure runtime state inside .fly/ is ignored in .gitignore while keeping tracked config files visible.
   const giPath = path.join(repoRoot, '.gitignore');
   const giPrev = fs.existsSync(giPath) ? fs.readFileSync(giPath, 'utf8') : '';
-  const giLines = giPrev.split(/\r?\n/).map((l) => l.trim());
-  if (opts.attest) {
-    const filtered = giPrev
-      .split(/\r?\n/)
-      .filter((l) => l.trim() !== '.fbw' && l.trim() !== '.fbw/');
-    const existingSet = new Set(filtered.map((l) => l.trim()));
-    const toAdd = ['.fbw/*', '!.fbw/gates.json', '!.fbw/allowed_signers'].filter((entry) => !existingSet.has(entry));
-    if (toAdd.length > 0 || filtered.length !== giPrev.split(/\r?\n/).length) {
-      const base = filtered.join('\n').replace(/\n+$/, '');
-      const next = `${base.length > 0 ? `${base}\n` : ''}${toAdd.join('\n')}\n`;
-      fs.writeFileSync(giPath, next, 'utf8');
-      filesWritten.push('.gitignore');
-    }
-  } else if (!giLines.includes('.fbw') && !giLines.includes('.fbw/') && !giLines.includes('.fbw/*')) {
-    const next = giPrev.length > 0 && !giPrev.endsWith('\n') ? `${giPrev}\n.fbw/\n` : `${giPrev}.fbw/\n`;
+  const staleFbwIgnore = new Set(['.fbw', '.fbw/', '.fbw/*', '!.fbw/gates.json', '!.fbw/allowed_signers']);
+  const origLines = giPrev.split(/\r?\n/);
+  const filtered = origLines.filter((l) => !staleFbwIgnore.has(l.trim()));
+  const existingSet = new Set(filtered.map((l) => l.trim()));
+  const runtimeIgnores = [`${outRel}/runs/`, `${outRel}/airspace-runs/`, `${outRel}/learnings/`];
+  const toAdd = runtimeIgnores.filter((entry) => !existingSet.has(entry));
+  if (toAdd.length > 0 || filtered.length !== origLines.length) {
+    const base = filtered.join('\n').replace(/\n+$/, '');
+    const next = `${base.length > 0 ? `${base}\n` : ''}${toAdd.join('\n')}\n`;
     fs.writeFileSync(giPath, next, 'utf8');
     filesWritten.push('.gitignore');
   }
@@ -861,9 +854,11 @@ flight starter_flight in repo {
   };
   if (opts.attest) {
     const defaultCmd = detectDefaultGateCmd(repoRoot);
+    const gatesRel = `${outRel}/gates.json`;
+    const signersRel = `${outRel}/allowed_signers`;
     const gatesPayload = {
       schema: 'fbw-gates/v1',
-      signers: '.fbw/allowed_signers',
+      signers: signersRel,
       map: `${outRel}/repo.map.fbw`,
       requireSigned: true,
       gates: [
@@ -873,13 +868,13 @@ flight starter_flight in repo {
         },
       ],
     };
-    writeRepoFile('.fbw/gates.json', `${JSON.stringify(gatesPayload, null, 2)}\n`);
+    writeRepoFile(gatesRel, `${JSON.stringify(gatesPayload, null, 2)}\n`);
     const principal = resolvePrincipalForInit(repoRoot, opts.principal);
     const pubKey = resolvePublicKeyForInit(repoRoot, opts.signKey);
     const allowedSignersContent = pubKey
       ? `${principal} namespaces="fbw-receipt-v1" ${pubKey}\n`
       : `# Add your OpenSSH public key below for signed git fly attestations:\n# ${principal} namespaces="fbw-receipt-v1" ssh-ed25519 AAAA...\n`;
-    writeRepoFile('.fbw/allowed_signers', allowedSignersContent);
+    writeRepoFile(signersRel, allowedSignersContent);
     attestBootstrapped = true;
     if (opts.ciVerify) {
       ciVerifyWritten = writeRepoFile('.github/workflows/fbw-verify.yml', buildFbwVerifyWorkflowYaml());

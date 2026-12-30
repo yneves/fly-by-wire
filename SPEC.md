@@ -158,7 +158,7 @@ lane auth {
 
 ### Generative (`lanes ... = over ...`)
 A deterministic **Phase-1 Expander** runs before static Preflight checks:
-- `over glob("<pattern>", max: N)` lists matching repository files in sorted order (skipping `.git`, `node_modules`, `dist`, `.fbw`, `.next`, and `coverage`), caps the result at `max`, and binds each path to `as <var>`.
+- `over glob("<pattern>", max: N)` lists matching repository files in sorted order (skipping `.git`, `node_modules`, `dist`, `.fly`, `.fbw`, `.next`, and `coverage`), caps the result at `max`, and binds each path to `as <var>`.
 - `over list["a.ts", "b.ts"]` binds an explicit ordered list.
 - The expander materializes each generated lane as `<group>[0]`, `<group>[1]`, ... with concrete `owns` and `reads`, and records the expansion under `expansions` in the compiled IR.
 - The Preflight Checker verifies the expanded flight with the **exact same** static laws as static scores.
@@ -267,7 +267,7 @@ Before takeoff, the Conductor **MUST** re-verify compiled IR integrity (`validat
    - The Conductor emits a deterministic **Risk Packet** (`files`, `fileCount`, `totalLoc`, `blastTier`: `T0-none` / `T0-docs` / `T1-internal-narrow` / `T2-internal-broad` / `T3-contract-security`).
    - The Conductor emits a **Wake Report** recording observed failure classes and writes a regression ledger JSON when both `--apply` and `distill:` are set.
 9. **Flight Data Recorder & Trace:**
-   - The Conductor appends every lifecycle event to `.fbw/runs/<runId>/flight-log.ndjson`.
+   - The Conductor appends every lifecycle event to `.fly/runs/<runId>/flight-log.ndjson`.
    - `git fly trace <flight-log.ndjson>` renders a plain-text multi-track ASCII flight strip.
 
 ---
@@ -340,7 +340,7 @@ schedule_decl ::= "schedule" "auto_waves" ( "(" "mode" ":" "topological" ")" )?
 1. Scans on-disk **JS/TS/JSX/TSX, Python (`.py`), Go (`.go` + `go.mod`), and Rust (`.rs`)** source files and resolves intra-repo imports (`extractAndResolveRepoImports`).
 2. Groups files into logical zones (`src_core`, `src_<dir>`, `tests`, `specs` for `tests/spec/**` marked `restricted`, `tooling`) and escapes reserved `.fbw` keywords as `z_<name>`.
 3. Applies **Tarjan strongly connected component (SCC) condensation** so repositories with circular cross-folder imports produce an acyclic, strictly grounded `.fly/repo.map.fbw` (`undeclared=0`).
-4. Writes `.fly/repo.envelope.fbw`, a provable `.fly/starter-flight.fbw`, `.gitignore` (`.fbw/`), and executable adapter scripts (`.fly/adapters/run-lane.sh`, `.fly/adapters/cold-audit.sh`, `.fly/adapters/presets.json`). Optionally installs Git `pre-commit`/`pre-push` hooks (`--hooks`) and `.gitattributes` annotations (`--gitattributes`). Existing files are preserved unless `--force` is passed.
+4. Writes `.fly/repo.envelope.fbw`, a provable `.fly/starter-flight.fbw`, `.gitignore` (`.fly/runs/`, `.fly/airspace-runs/`, `.fly/learnings/`), and executable adapter scripts (`.fly/adapters/run-lane.sh`, `.fly/adapters/cold-audit.sh`, `.fly/adapters/presets.json`). Optionally installs Git `pre-commit`/`pre-push` hooks (`--hooks`) and `.gitattributes` annotations (`--gitattributes`). Existing files are preserved unless `--force` is passed.
 5. **Dissimilar Agent Presets:** Supports `agy` (default cold: `claude`), `claude` (default cold: `agy`), `grok` via `XAI_API_KEY` (default cold: `claude`), `codex` (default cold: `claude`), and `shell` (default cold: `shell`).
 
 ### 8.2 Native Git Plumbing & Protocol Primitives (`git fly`)
@@ -351,10 +351,10 @@ schedule_decl ::= "schedule" "auto_waves" ( "(" "mode" ":" "topological" ")" )?
 5. **Git Enforcement Hooks & `.gitattributes` (`git fly hooks`):** Installs marker-delimited hooks while preserving unmanaged user hook commands, plus optional managed `.gitattributes` rules (`fbw-zone`, `fbw-tier`, `fbw-lock`):
    - **`pre-commit`** blocks staged edits to `envelope.locks`, checks `T0` map grounding, and checks staged LOC excluding generated/lock/artifact files (advisory by default; `--strict-loc` or `FBW_STRICT_LOC=1` to hard-block).
    - **`pre-push`** checks `T0` map grounding, inspects local and remote Control Tower `FREEZE` NOTAMs read-only, and verifies every pushed commit parsed from Git `pre-push` stdin ref tuples (falling back to `@{u}..HEAD` or `HEAD`).
-6. **Opt-In Signed Attestations & Gate Policies (`git fly attest`, `.fbw/gates.json`, `ssh-sshsig/v1`):**
-   - **Schema `fbw-gates/v1` (`.fbw/gates.json`):** Declares optional `signers` (default `.fbw/allowed_signers`), optional `map` (`.fly/repo.map.fbw`), optional `requireSigned`, and `gates: [{ id, cmd, paths?, zones?, downstream?, optional?, envTag? }]`. Gates without `paths`/`zones` always match; `paths` match changed files via glob; `zones` classify changed files against the map and expand `compiledMap.downstream` unless `downstream: false`.
+6. **Opt-In Signed Attestations & Gate Policies (`git fly attest`, `.fly/gates.json`, `ssh-sshsig/v1`):**
+   - **Schema `fbw-gates/v1` (`.fly/gates.json`):** Declares optional `signers` (default `.fly/allowed_signers`), optional `map` (`.fly/repo.map.fbw`), optional `requireSigned`, and `gates: [{ id, cmd, paths?, zones?, downstream?, optional?, envTag? }]`. Gates without `paths`/`zones` always match; `paths` match changed files via glob; `zones` classify changed files against the map and expand `compiledMap.downstream` unless `downstream: false`.
    - **Clean-Worktree Execution & Signing (`ssh-sshsig/v1`):** `git fly attest` (and `tower/lane land --attest --sign`) checks out `commitSha` in an ephemeral detached `git worktree` (exporting `FBW_WORKTREE`, `FBW_COMMIT_SHA`, `FBW_TREE_SHA`), records each gate's `cmdSha256` and `exitCode`, signs canonical key-sorted JSON (excluding `signature`) via native `ssh-keygen -Y sign` with namespace `fbw-receipt-v1`, and stores the receipt on `refs/notes/fbw`.
-   - **Fail-Closed Verification (`git fly verify --require-signed`):** Verifies `ssh-keygen -Y verify` against `.fbw/allowed_signers`, `payload.signer === signature.principal`, `receipt.treeSha === commit^{tree}`, `verifyExitCode === 0`, and that every matching required gate in `.fbw/gates.json` ran with matching `cmdSha256` and `exitCode === 0`.
+   - **Fail-Closed Verification (`git fly verify --require-signed`):** Verifies `ssh-keygen -Y verify` against `.fly/allowed_signers`, `payload.signer === signature.principal`, `receipt.treeSha === commit^{tree}`, `verifyExitCode === 0`, and that every matching required gate in `.fly/gates.json` ran with matching `cmdSha256` and `exitCode === 0`.
 
 ---
 

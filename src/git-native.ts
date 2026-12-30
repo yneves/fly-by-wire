@@ -74,8 +74,10 @@ function lazyVerifyProofHash(...args: Parameters<typeof VerifyProofHashFn>): Ret
 
 export const FBW_NOTES_REF = 'refs/notes/fbw';
 export const FBW_SSHSIG_NAMESPACE = 'fbw-receipt-v1';
-export const DEFAULT_GATES_CONFIG_PATH = '.fbw/gates.json';
-export const DEFAULT_ALLOWED_SIGNERS_PATH = '.fbw/allowed_signers';
+export const DEFAULT_GATES_CONFIG_PATH = '.fly/gates.json';
+export const DEFAULT_ALLOWED_SIGNERS_PATH = '.fly/allowed_signers';
+const LEGACY_GATES_CONFIG_PATH = '.fbw/gates.json';
+const LEGACY_ALLOWED_SIGNERS_PATH = '.fbw/allowed_signers';
 const HOOK_START_MARKER = '# >>> git-fly managed hook >>>';
 const HOOK_END_MARKER = '# <<< git-fly managed hook <<<';
 const ATTR_START_MARKER = '# >>> git-fly managed attributes >>>';
@@ -212,8 +214,7 @@ export function resolveEffectiveFbwDir(repoRoot: string, explicitDir?: string | 
   const absRoot = path.resolve(repoRoot);
   if (
     fs.existsSync(path.join(absRoot, DEFAULT_FBW_DIR, 'repo.map.fbw')) ||
-    fs.existsSync(path.join(absRoot, DEFAULT_FBW_DIR, 'repo.envelope.fbw')) ||
-    fs.existsSync(path.join(absRoot, DEFAULT_FBW_DIR))
+    fs.existsSync(path.join(absRoot, DEFAULT_FBW_DIR, 'repo.envelope.fbw'))
   ) {
     return DEFAULT_FBW_DIR;
   }
@@ -650,16 +651,20 @@ export function verifyReceiptSignature(
   }
 }
 
-/** Load and structurally validate a `.fbw/gates.json` (`fbw-gates/v1`) policy file. */
+/** Load and structurally validate a `.fly/gates.json` (`fbw-gates/v1`) policy file (with legacy `.fbw/gates.json` fallback). */
 export function loadGatesConfig(repoRoot: string, configPath?: string | null): FbwGatesConfig | null {
   const absRoot = path.resolve(repoRoot);
   const explicit = Boolean(configPath && configPath.trim().length > 0);
-  const absPath = path.resolve(absRoot, explicit ? configPath!.trim() : DEFAULT_GATES_CONFIG_PATH);
+  let absPath = path.resolve(absRoot, explicit ? configPath!.trim() : DEFAULT_GATES_CONFIG_PATH);
   if (!fs.existsSync(absPath)) {
     if (explicit) {
       throw new FbwError('E_CLI', `Gates config file not found: ${absPath}`);
     }
-    return null;
+    const legacyPath = path.resolve(absRoot, LEGACY_GATES_CONFIG_PATH);
+    if (!fs.existsSync(legacyPath)) {
+      return null;
+    }
+    absPath = legacyPath;
   }
   let parsed: unknown;
   try {
@@ -781,7 +786,7 @@ export function attestCommit(repoRoot: string, rev = 'HEAD', options: AttestComm
       allGates: options.allGates,
     });
   } else {
-    throw new FbwError('E_CLI', 'git fly attest requires either --cmd "<command>" or a .fbw/gates.json config');
+    throw new FbwError('E_CLI', 'git fly attest requires either --cmd "<command>" or a .fly/gates.json config');
   }
 
   const tmpWt = fs.mkdtempSync(path.join(os.tmpdir(), 'fbw-attest-wt-'));
@@ -1308,7 +1313,7 @@ export function verifyCommit(repoRoot: string, rev: string, policy: VerifyCommit
     checks.push({ name: 'measure_loc', status: 'SKIP', detail: `${diffLoc} LOC` });
   }
 
-  // 5. Cryptographic SSH signature, tree matching & .fbw/gates.json attestation policy checks
+  // 5. Cryptographic SSH signature, tree matching & .fly/gates.json attestation policy checks
   const effectiveGatesConfig =
     policy.gatesConfig !== undefined
       ? policy.gatesConfig
@@ -1326,10 +1331,14 @@ export function verifyCommit(repoRoot: string, rev: string, policy: VerifyCommit
   }
   const effectiveRequireSigned = Boolean(policy.requireSigned || effectiveGatesConfig?.requireSigned);
   if (effectiveRequireSigned || (receipt?.signature && policy.allowedSignersPath)) {
-    const signersFile = path.resolve(
-      absRoot,
-      policy.allowedSignersPath?.trim() || effectiveGatesConfig?.signers || DEFAULT_ALLOWED_SIGNERS_PATH
-    );
+    const explicitSigners = policy.allowedSignersPath?.trim() || effectiveGatesConfig?.signers;
+    const defaultSignersAbs = path.resolve(absRoot, DEFAULT_ALLOWED_SIGNERS_PATH);
+    const legacySignersAbs = path.resolve(absRoot, LEGACY_ALLOWED_SIGNERS_PATH);
+    const signersFile = explicitSigners
+      ? path.resolve(absRoot, explicitSigners)
+      : fs.existsSync(defaultSignersAbs) || !fs.existsSync(legacySignersAbs)
+        ? defaultSignersAbs
+        : legacySignersAbs;
     if (!receipt) {
       const detail = `Commit ${shortSha} is missing required signed fbw-receipt/v1 note in ${FBW_NOTES_REF}`;
       checks.push({ name: 'attestation_signature', status: 'FAIL', detail });

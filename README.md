@@ -190,12 +190,12 @@ git check-attr fbw-lock tests/spec/contract.test.ts   # fbw-lock: true
 ### 4. Multi-Repo Federation (`git fly airspace`)
 Connect coupled repositories through versioned airways (`depends [schemas via "pkg:@acme/schemas"]`). The En-Route Conductor books atomic topological slots across airport Towers (`T8`), verifies backward-compatible `expand_only` checks or compensating `alternate` rollbacks (`T7`), and handles external commits through bounded `GO_AROUND` re-verification (`T9`).
 
-### 5. Opt-In Signed Attestations & Zero-Build CI (`git fly attest`, `.fbw/gates.json`)
-Adopt progressive verification tiers with zero external dependencies: **L0** coordination -> **L1** unsigned `fbw-receipt/v1` notes -> **L2** OpenSSH-signed (`ssh-sshsig/v1`, namespace `fbw-receipt-v1`) clean-worktree attestations bound to exact `treeSha` + `.fbw/gates.json` (`fbw-gates/v1`, path and zone+downstream scoped) -> **L3** clean-room container or peer-host execution via `$FBW_WORKTREE`. GitHub Actions can verify signed commits in seconds without re-running builds:
+### 5. Opt-In Signed Attestations & Zero-Build CI (`git fly attest`, `.fly/gates.json`)
+Adopt progressive verification tiers with zero external dependencies: **L0** coordination -> **L1** unsigned `fbw-receipt/v1` notes -> **L2** OpenSSH-signed (`ssh-sshsig/v1`, namespace `fbw-receipt-v1`) clean-worktree attestations bound to exact `treeSha` + `.fly/gates.json` (`fbw-gates/v1`, path and zone+downstream scoped) -> **L3** clean-room container or peer-host execution via `$FBW_WORKTREE`. GitHub Actions can verify signed commits in seconds without re-running builds:
 
 ```sh
 git fly attest HEAD --sign --push-notes
-git fly verify origin/main..HEAD --fetch-notes --require-signed --allowed-signers .fbw/allowed_signers
+git fly verify origin/main..HEAD --fetch-notes --require-signed --allowed-signers .fly/allowed_signers
 ```
 
 ---

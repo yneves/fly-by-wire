@@ -1,5 +1,7 @@
 node_modules
-.fbw
+.fly/runs/
+.fly/airspace-runs/
+.fly/learnings/
 dist
 coverage
 demo/

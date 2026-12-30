@@ -21,14 +21,14 @@ In non-excluded Git repos, use `git fly` (`@yneves/fbw`) for coordination. Works
 2. **Claim narrow paths:** Pass exact files or leaf dirs to `--zones` (e.g. `src/tower.ts,src/cli.ts`, NOT `src,docs`). Use `tower check <f1,f2>`, `tower fleet --root <dir>`, and `tower remote auto --global` (`--local` offline).
 3. **Wait & yield fairly:** `tower clear` waits (`--wait --wait-timeout 180000`). If `tower renew` reports `[WAITERS]`, release promptly. **Never hold a clearance across subagents or run renew loops**—release first (or `tower handoff <id> --to <child>`), and isolate mutating subagents in `git fly lane open` worktrees. Escalate only on `FREEZE` NOTAM or wait timeout.
 4. **Isolate parallel work & prove `.fbw` flights:** Parallel mutating subagents **MUST** claim disjoint paths in separate worktrees (`git fly lane open|land|clean`). For `.fbw` flights with `.fly/repo.map.fbw`, run `git fly prove <flight.fbw> --envelope .fly/repo.envelope.fbw --map .fly/repo.map.fbw --repo . --strict-map`, execute via `git fly <flight.fbw> --tower --strict-map --require-proof --apply --lease-ttl 300000`, and check `git fly verify HEAD`.
-5. **Land atomically & attest (`.fbw/gates.json`):** Never `git add -A` in a dirty tree; use argv-safe landing (auto-releases, aborts rebase conflicts). On personal repo setup/CI edits, run `git fly init --attest --ci-verify`. When `.fbw/gates.json` exists, **always pass `--attest --sign`** (`--attest` without `.fbw/allowed_signers`) to run clean-worktree gates & sync `refs/notes/fbw`:
+5. **Land atomically & attest (`.fly/gates.json`):** Never `git add -A` in a dirty tree; use argv-safe landing (auto-releases, aborts rebase conflicts). On personal repo setup/CI edits, run `git fly init --attest --ci-verify`. When `.fly/gates.json` exists, **always pass `--attest --sign`** (`--attest` without `.fly/allowed_signers`) to run clean-worktree gates & sync `refs/notes/fbw`:
    `git fly tower land land-<id> --replace <id> --zones <f1,f2> --message "<msg>" --attest --sign --push --repo .`
-   (Custom: `git fly tower run ... -- <cmd...>`; standalone: `git fly attest HEAD --sign --push-notes`.) With `.fbw/gates.json` + `.fbw/allowed_signers`, prefer zero-build CI (`git fly verify HEAD --fetch-notes --require-signed`). Run `git fly map-check .fly/repo.map.fbw --repo . --strict` if present.
+   (Custom: `git fly tower run ... -- <cmd...>`; standalone: `git fly attest HEAD --sign --push-notes`.) With `.fly/gates.json` + `.fly/allowed_signers`, prefer zero-build CI (`git fly verify HEAD --fetch-notes --require-signed`). Run `git fly map-check .fly/repo.map.fbw --repo . --strict` if present.
 
 ## Hard Prohibitions
 
 - Never edit non-excluded Git repos without `tower clear` / `lane open` / `tower run` / `tower land` (or `git fly run --tower`).
 - Never claim blanket top-level dirs, hold clearances across subagents/builds, or run renew loops while waiters queue.
 - Never release another active session's clearance without user instruction, or run `--no-verify` / `--force` push on protected branches.
-- Never silently omit `--attest --sign` when `.fbw/gates.json` requires it, or mutate `fbw-lock`, `envelope.lock`, `.fbw/gates.json`, or `.fbw/allowed_signers`; escalate lock/policy/signer changes to the user.
+- Never silently omit `--attest --sign` when `.fly/gates.json` requires it, or mutate `fbw-lock`, `envelope.lock`, `.fly/gates.json`, or `.fly/allowed_signers`; escalate lock/policy/signer changes to the user.
 - Never omit `--lease-ttl` (default `300000` ms) so crashed sessions self-expire cleanly.

@@ -2604,7 +2604,7 @@ describe('Fly-by-Wire map grounding, formal prover, and TLA+/SMT-LIB2 exporters'
       runFlight(noDestUncharted, { repoRoot: ROOT, adapter: 'dry-run', noSoak: true })
     ).rejects.toThrow(/E_PROOF_FAILED/);
 
-    // GAP-09 (1): rejected takeoff in shell mode creates ZERO .fbw/runs/<runId> dir and leaks ZERO temp dirs in os.tmpdir()
+    // GAP-09 (1): rejected takeoff in shell mode creates ZERO .fly/runs/<runId> dir and leaks ZERO temp dirs in os.tmpdir()
     const leakRepo = makeTempRepo({ 'src/a.ts': 'init\n' });
     const leakRunId = `leak-check-${Date.now()}`;
     const prefix = 'fbw-nodest_uncharted-';
@@ -2613,7 +2613,7 @@ describe('Fly-by-Wire map grounding, formal prover, and TLA+/SMT-LIB2 exporters'
       await expect(
         runFlight(noDestUncharted, { repoRoot: leakRepo, runId: leakRunId, adapter: 'shell', noSoak: true })
       ).rejects.toThrow(/E_PROOF_FAILED/);
-      expect(fs.existsSync(path.join(leakRepo, '.fbw', 'runs', leakRunId))).toBe(false);
+      expect(fs.existsSync(path.join(leakRepo, '.fly', 'runs', leakRunId))).toBe(false);
       const tmpAfter = fs.readdirSync(os.tmpdir()).filter((d) => d.startsWith(prefix) && !tmpBefore.has(d));
       expect(tmpAfter).toEqual([]);
     } finally {

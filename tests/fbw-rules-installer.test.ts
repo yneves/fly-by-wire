@@ -63,8 +63,8 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(text).toContain('.fly/repo.map.fbw');
     expect(text).toContain('.fly/repo.envelope.fbw');
     expect(text).toContain('--attest --sign');
-    expect(text).toContain('.fbw/gates.json');
-    expect(text).toContain('.fbw/allowed_signers');
+    expect(text).toContain('.fly/gates.json');
+    expect(text).toContain('.fly/allowed_signers');
     expect(text).toContain('--require-signed');
     expect(text).toContain('--lease-ttl');
     expect(text).not.toContain('/Users/');
@@ -1760,7 +1760,7 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     localTower.releaseClearance('h-child', 'RELEASED', null, [], { force: true });
   }, 30_000);
 
-  it('supports opt-in signed attestations (git fly attest, .fbw/gates.json paths + zone/downstream scoping, tower/lane land --attest --sign) and fail-closed verify --require-signed', () => {
+  it('supports opt-in signed attestations (git fly attest, .fly/gates.json paths + zone/downstream scoping, tower/lane land --attest --sign) and fail-closed verify --require-signed', () => {
     const cliBin = path.join(REPO_ROOT, 'bin', 'git-fly.ts');
     const root = makeTempDir('git-fly-attest-');
     const bareRemote = path.join(root, 'origin.git');
@@ -1783,13 +1783,12 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
 
     fs.mkdirSync(path.join(repo, 'src', 'core'), { recursive: true });
     fs.mkdirSync(path.join(repo, 'src', 'app'), { recursive: true });
-    fs.mkdirSync(path.join(repo, 'fbw'), { recursive: true });
-    fs.mkdirSync(path.join(repo, '.fbw'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.fly'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'README.md'), '# Demo\n', 'utf8');
     fs.writeFileSync(path.join(repo, 'src', 'core', 'math.ts'), 'export const add = (a: number, b: number) => a + b;\n', 'utf8');
     fs.writeFileSync(path.join(repo, 'src', 'app', 'main.ts'), "import { add } from '../core/math.ts';\nexport const v = add(1, 2);\n", 'utf8');
     fs.writeFileSync(
-      path.join(repo, 'fbw', 'repo.map.fbw'),
+      path.join(repo, '.fly', 'repo.map.fbw'),
       `map attest_map {
   zone core ["src/core/math.ts"] tier contract
   zone app ["src/app/main.ts"] tier internal depends [core]
@@ -1798,14 +1797,14 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
 `,
       'utf8'
     );
-    fs.writeFileSync(path.join(repo, '.fbw', 'allowed_signers'), `yuri@studio ${trustedPub}\n`, 'utf8');
+    fs.writeFileSync(path.join(repo, '.fly', 'allowed_signers'), `yuri@studio ${trustedPub}\n`, 'utf8');
     fs.writeFileSync(
-      path.join(repo, '.fbw', 'gates.json'),
+      path.join(repo, '.fly', 'gates.json'),
       JSON.stringify(
         {
           schema: 'fbw-gates/v1',
-          signers: '.fbw/allowed_signers',
-          map: 'fbw/repo.map.fbw',
+          signers: '.fly/allowed_signers',
+          map: '.fly/repo.map.fbw',
           requireSigned: true,
           gates: [
             { id: 'docs-check', paths: ['**/*.md'], cmd: 'test -f README.md && test ! -f dirty-untracked.tmp' },
@@ -1985,7 +1984,7 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(replayFail.status).toBe(1);
     expect(replayFail.stdout).toContain('treeSha');
 
-    // (d) Bypassing `.fbw/gates.json` by signing `--cmd "true"` MUST fail gate policy (`missing required gate`)
+    // (d) Bypassing `.fly/gates.json` by signing `--cmd "true"` MUST fail gate policy (`missing required gate`)
     execFileSync(
       process.execPath,
       [cliBin, 'attest', 'HEAD', '--cmd', 'true', '--sign', '--sign-key', trustedKey, '--principal', 'yuri@studio', '--repo', repo],
@@ -1998,8 +1997,8 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(missingGateFail.stdout).toContain('missing required gate');
 
     // (e) `--require-cmd` passes for matching signed command and fails for different command
-    const emptyGates = path.join(repo, '.fbw', 'empty-gates.json');
-    fs.writeFileSync(emptyGates, JSON.stringify({ schema: 'fbw-gates/v1', signers: '.fbw/allowed_signers', gates: [] }), 'utf8');
+    const emptyGates = path.join(repo, '.fly', 'empty-gates.json');
+    fs.writeFileSync(emptyGates, JSON.stringify({ schema: 'fbw-gates/v1', signers: '.fly/allowed_signers', gates: [] }), 'utf8');
     const reqCmdOk = JSON.parse(
       execFileSync(
         process.execPath,
@@ -2016,18 +2015,18 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(reqCmdFail.status).toBe(1);
     expect(reqCmdFail.stdout).toContain('does not attest required command');
 
-    // (f) Tampered gate command in `.fbw/gates.json` after signing MUST fail (`cmdSha256 mismatch`)
+    // (f) Tampered gate command in `.fly/gates.json` after signing MUST fail (`cmdSha256 mismatch`)
     execFileSync(
       process.execPath,
       [cliBin, 'attest', 'HEAD', '--sign', '--sign-key', trustedKey, '--principal', 'yuri@studio', '--repo', repo],
       { stdio: 'pipe' }
     );
-    const tamperedGates = path.join(repo, '.fbw', 'tampered-gates.json');
+    const tamperedGates = path.join(repo, '.fly', 'tampered-gates.json');
     fs.writeFileSync(
       tamperedGates,
       JSON.stringify({
         schema: 'fbw-gates/v1',
-        signers: '.fbw/allowed_signers',
+        signers: '.fly/allowed_signers',
         requireSigned: true,
         gates: [{ id: 'docs-check', paths: ['**/*.md'], cmd: 'echo DIFFERENT_CMD' }],
       }),
@@ -2042,12 +2041,12 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(cmdMismatchFail.stdout).toContain('cmdSha256 mismatch');
 
     // (g) Programmatic `verifyCommit` honors `gatesConfigPath` & `matchTree: true`, and `verifyReceiptSignature` rejects `signer !== signature.principal`
-    const docsOnlyGates = path.join(repo, '.fbw', 'docs-only-gates.json');
+    const docsOnlyGates = path.join(repo, '.fly', 'docs-only-gates.json');
     fs.writeFileSync(
       docsOnlyGates,
       JSON.stringify({
         schema: 'fbw-gates/v1',
-        signers: '.fbw/allowed_signers',
+        signers: '.fly/allowed_signers',
         requireSigned: true,
         gates: [{ id: 'docs-check', paths: ['**/*.md'], cmd: 'test -f README.md && test ! -f dirty-untracked.tmp' }],
       }),
@@ -2055,7 +2054,7 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     );
     const progOk = verifyCommit(repo, 'HEAD', {
       requireSigned: true,
-      gatesConfigPath: '.fbw/docs-only-gates.json',
+      gatesConfigPath: '.fly/docs-only-gates.json',
       matchTree: true,
     });
     expect(progOk.ok).toBe(true);
@@ -2064,7 +2063,7 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(validReceipt).not.toBeNull();
     const signerMismatch = verifyReceiptSignature(
       { ...validReceipt!, signer: 'other@studio' },
-      path.join(repo, '.fbw', 'allowed_signers')
+      path.join(repo, '.fly', 'allowed_signers')
     );
     expect(signerMismatch.ok).toBe(false);
     expect(signerMismatch.error).toContain('does not match signature principal');

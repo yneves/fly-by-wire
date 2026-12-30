@@ -126,7 +126,7 @@ export async function runAirspaceMission(
     );
   }
 
-  const logDir = path.resolve(opts.logDir ?? path.join(airspaceRoot, '.fbw', 'airspace-runs', runId));
+  const logDir = path.resolve(opts.logDir ?? path.join(airspaceRoot, '.fly', 'airspace-runs', runId));
   if (!opts.logDir && !isRealPathInside(airspaceRoot, logDir)) {
     throw new FbwError('E_LOCK_VIOLATION', `Airspace logDir "${logDir}" escapes airspaceRoot`);
   }

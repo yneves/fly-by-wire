@@ -171,7 +171,7 @@ export async function runFlight(ir: FlightIr, opts: RunFlightOptions = {}): Prom
   if (!/^[A-Za-z0-9_.-]+$/.test(String(runId)) || String(runId).includes('..')) {
     throw new Error(`Invalid runId "${runId}" (contains unsafe path characters)`);
   }
-  const logDir = path.resolve(opts.logDir ?? path.join(repoRoot, '.fbw', 'runs', runId));
+  const logDir = path.resolve(opts.logDir ?? path.join(repoRoot, '.fly', 'runs', runId));
   if (!opts.logDir && !isRealPathInside(repoRoot, logDir)) {
     throw new Error(`Computed logDir "${logDir}" escapes repository root`);
   }
