@@ -1,33 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2026-12-30T12:19:12.119Z",
-  "seq": 52,
-  "clearances": [
-    {
-      "id": "clr-9f6712e342e0",
-      "flightId": "dotfly-r2-fixes",
-      "flightName": "dotfly-r2-fixes",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "README.md",
-        "SPEC.md",
-        "src/git-native.ts",
-        "src/init.ts",
-        "tests/fbw-rules-installer.test.ts"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2026-12-30T12:19:12.119Z",
-      "initialAcquiredAtMs": 1798633152119,
-      "renewCount": 0,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2026-12-30T12:24:12.119Z",
-      "expiresAtMs": 1798633452119,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2026-12-30T12:20:08.369Z",
+  "seq": 53,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-468355ddd5",
