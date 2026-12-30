@@ -117,10 +117,10 @@ jobs:
           git -C "$INIT_DIR" add . && git -C "$INIT_DIR" commit -m "init"
           node bin/git-fly.ts init --repo "$INIT_DIR" --agent agy --hooks --gitattributes --json >/dev/null
           node bin/git-fly.ts hooks status --repo "$INIT_DIR" --json | grep -q '"preCommitInstalled": true'
-          node bin/git-fly.ts map-check "$INIT_DIR/fbw/repo.map.fbw" --repo "$INIT_DIR" --strict
-          node bin/git-fly.ts prove "$INIT_DIR/fbw/starter-flight.fbw" \
-            --envelope "$INIT_DIR/fbw/repo.envelope.fbw" \
-            --map "$INIT_DIR/fbw/repo.map.fbw" \
+          node bin/git-fly.ts map-check "$INIT_DIR/.fly/repo.map.fbw" --repo "$INIT_DIR" --strict
+          node bin/git-fly.ts prove "$INIT_DIR/.fly/starter-flight.fbw" \
+            --envelope "$INIT_DIR/.fly/repo.envelope.fbw" \
+            --map "$INIT_DIR/.fly/repo.map.fbw" \
             --repo "$INIT_DIR" --strict-map
           node bin/git-fly.ts verify HEAD --repo "$INIT_DIR" --json | grep -q '"ok": true'
           rm -rf "$INIT_DIR"
