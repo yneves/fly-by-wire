@@ -1,9 +1,32 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T10:34:39.826Z",
-  "seq": 63,
-  "clearances": [],
+  "updatedAt": "2027-01-02T10:35:27.792Z",
+  "seq": 64,
+  "clearances": [
+    {
+      "id": "clr-8e5502eec747",
+      "flightId": "land-retro4-fixes",
+      "flightName": "land-retro4-fixes",
+      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mapHash": null,
+      "baseSha": "HEAD",
+      "zones": [
+        "src/cli.ts",
+        "src/tower.ts",
+        "tests/fbw-rules-installer.test.ts"
+      ],
+      "upstreamZones": [],
+      "acquiredAt": "2027-01-02T10:35:27.792Z",
+      "initialAcquiredAtMs": 1798886127792,
+      "renewCount": 0,
+      "ownerPid": 31311,
+      "ownerHost": "host-664a173f0b81",
+      "expiresAt": "2027-01-02T10:40:27.792Z",
+      "expiresAtMs": 1798886427792,
+      "missionId": null
+    }
+  ],
   "notams": [
     {
       "id": "ntm-468355ddd5",
