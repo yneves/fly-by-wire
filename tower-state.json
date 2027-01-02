@@ -1,32 +1,9 @@
 {
   "schema": "fbw-tower/v2",
   "repoRoot": ".",
-  "updatedAt": "2027-01-02T10:35:27.792Z",
-  "seq": 64,
-  "clearances": [
-    {
-      "id": "clr-8e5502eec747",
-      "flightId": "land-retro4-fixes",
-      "flightName": "land-retro4-fixes",
-      "irHash": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mapHash": null,
-      "baseSha": "HEAD",
-      "zones": [
-        "src/cli.ts",
-        "src/tower.ts",
-        "tests/fbw-rules-installer.test.ts"
-      ],
-      "upstreamZones": [],
-      "acquiredAt": "2027-01-02T10:35:27.792Z",
-      "initialAcquiredAtMs": 1798886127792,
-      "renewCount": 0,
-      "ownerPid": 31311,
-      "ownerHost": "host-664a173f0b81",
-      "expiresAt": "2027-01-02T10:40:27.792Z",
-      "expiresAtMs": 1798886427792,
-      "missionId": null
-    }
-  ],
+  "updatedAt": "2027-01-02T10:35:31.796Z",
+  "seq": 65,
+  "clearances": [],
   "notams": [
     {
       "id": "ntm-468355ddd5",
@@ -207,6 +184,19 @@
         ".github/workflows/ci.yml"
       ],
       "summary": "Flight land-ci-fbw landed 9dfc3493 touching zones [.github/workflows/ci.yml]"
+    },
+    {
+      "id": "ntm-0f12ccbfc8",
+      "ts": "2027-01-02T10:35:31.796Z",
+      "kind": "LANDED",
+      "flightId": "land-retro4-fixes",
+      "headSha": "70fb3c03ce4bcea96056853e71992a4e6e44a123",
+      "zones": [
+        "src/cli.ts",
+        "src/tower.ts",
+        "tests/fbw-rules-installer.test.ts"
+      ],
+      "summary": "Flight land-retro4-fixes landed 70fb3c03 touching zones [src/cli.ts, src/tower.ts, tests/fbw-rules-installer.test.ts]"
     }
   ],
   "waiters": []
