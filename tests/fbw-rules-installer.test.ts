@@ -2419,4 +2419,108 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(secondDec.clearance?.ownerPid).toBe(process.pid);
     pidTower.releaseClearance('pid-preserve-flight', 'RELEASED');
   }, 20_000);
+
+  it('closes Retro 4 defects: OpenSSH ControlPath <=100B with mktemp suffix for long HOME, transport vs rebase messaging, feature-branch --push upstream, and subdir map-check', () => {
+    const cliBin = path.join(REPO_ROOT, 'bin', 'git-fly.ts');
+
+    // (1) P0: buildGitSshMuxEnv accounts for OpenSSH's 57-byte %C + mktemp suffix (fixes 30+ char HOME paths)
+    const longHome = '/opt/workspaces/profiles/alt-01';
+    const longHomeMux = buildGitSshMuxEnv({ HOME: longHome });
+    expect(longHomeMux['GIT_SSH_COMMAND']).toBeDefined();
+    const cpMatch = /ControlPath=(\S+)/.exec(longHomeMux['GIT_SSH_COMMAND']!);
+    expect(cpMatch).not.toBeNull();
+    const cpBase = cpMatch![1]!.replace('%C', '');
+    // Base + 40 (%C) + 17 (.<16 mktemp chars>) MUST stay <= 103 (macOS sizeof(sun_path) - 1)
+    expect(Buffer.byteLength(cpBase, 'utf8') + 57).toBeLessThanOrEqual(103);
+    expect(cpMatch![1]).toContain('/tmp/fbw-ssh-');
+
+    // (2) P1: tower land --push auto-sets upstream on a feature branch without @{u}
+    const root = makeTempDir('git-fly-retro4-');
+    const bareRemote = path.join(root, 'origin.git');
+    const repo = path.join(root, 'dev');
+    execFileSync('git', ['init', '--bare', '-b', 'main', bareRemote], { stdio: 'pipe' });
+    execFileSync('git', ['clone', bareRemote, repo], { stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'dev@example.com'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Dev'], { cwd: repo, stdio: 'pipe' });
+    fs.mkdirSync(path.join(repo, 'src', 'sub'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.fly'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'sub', 'a.ts'), 'export const a = 1;\n', 'utf8');
+    fs.writeFileSync(
+      path.join(repo, '.fly', 'repo.map.fbw'),
+      'map retro4_map {\n  zone core ["src/sub/a.ts"] tier internal\n  beacon unit kind det covers [core]\n}\n',
+      'utf8'
+    );
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: repo, stdio: 'pipe' });
+
+    // Create feature branch with NO upstream tracking ref
+    execFileSync('git', ['checkout', '-b', 'feat/no-upstream'], { cwd: repo, stdio: 'pipe' });
+    fs.writeFileSync(path.join(repo, 'src', 'sub', 'a.ts'), 'export const a = 2;\n', 'utf8');
+    const landFeat = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          cliBin,
+          'tower',
+          'land',
+          'land-feat-branch',
+          '--zones',
+          'src/sub/a.ts',
+          '--message',
+          'feat: push without pre-set upstream',
+          '--push',
+          '--local',
+          '--repo',
+          repo,
+          '--json',
+        ],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean; pushed: boolean };
+    expect(landFeat.ok).toBe(true);
+    expect(landFeat.pushed).toBe(true);
+    const remoteBranch = execFileSync('git', ['ls-remote', '--heads', bareRemote, 'feat/no-upstream'], { encoding: 'utf8' });
+    expect(remoteBranch).toContain('refs/heads/feat/no-upstream');
+
+    // (3) P1: map-check run from a subdirectory auto-resolves Git toplevel instead of E_MAP_EMPTY_ZONE
+    const subCheck = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'map-check', path.join(repo, '.fly', 'repo.map.fbw'), '--strict', '--json'], {
+        cwd: path.join(repo, 'src', 'sub'),
+        encoding: 'utf8',
+      })
+    ) as { ok: boolean; grounding?: { files?: number } };
+    expect(subCheck.ok).toBe(true);
+
+    // (4) P1: tower land transport failure during pull --rebase reports transportError=true (not fake rebase conflict)
+    execFileSync('git', ['checkout', 'main'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['remote', 'set-url', 'origin', 'ssh://invalid-host.invalid/nonexistent.git'], { cwd: repo, stdio: 'pipe' });
+    fs.writeFileSync(path.join(repo, 'src', 'sub', 'a.ts'), 'export const a = 3;\n', 'utf8');
+    const transportFail = spawnSync(
+      process.execPath,
+      [
+        cliBin,
+        'tower',
+        'land',
+        'land-transport-fail',
+        '--zones',
+        'src/sub/a.ts',
+        '--message',
+        'feat: trigger transport error',
+        '--local',
+        '--repo',
+        repo,
+        '--json',
+      ],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, GIT_SSH_COMMAND: 'sh -c "echo \'Could not read from remote repository.\' >&2; exit 128"' },
+      }
+    );
+    expect(transportFail.status).toBe(1);
+    const parsedFail = JSON.parse(transportFail.stdout) as { ok: boolean; step: string; transportError?: boolean };
+    expect(parsedFail.ok).toBe(false);
+    expect(parsedFail.transportError).toBe(true);
+    expect(parsedFail.step).toContain('transport');
+  }, 20_000);
 });

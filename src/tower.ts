@@ -719,7 +719,8 @@ export function validateGitRefName(rawRef: string): string {
  *
  * Opt-out via `FBW_NO_SSH_MUX=1`; never overrides an explicit `GIT_SSH_COMMAND`.
  * Guarantees Unix domain socket `sun_path` <= 104 bytes on macOS after `%C`
- * expands to 40 hex characters.
+ * expands to 40 hex characters PLUS OpenSSH `muxserver_listen()`'s 17-byte
+ * temporary mktemp suffix (`.<16 random chars>` = 57 bytes total).
  */
 export function buildGitSshMuxEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   if (process.platform === 'win32') return baseEnv;
@@ -728,14 +729,21 @@ export function buildGitSshMuxEnv(baseEnv: NodeJS.ProcessEnv = process.env): Nod
   const home = baseEnv['HOME'] || os.homedir();
   const preferredDir = home ? path.join(home, '.cache', 'git-fly') : '';
   const fallbackDir = path.join('/tmp', `fbw-ssh-${uid}`);
-  // macOS sun_path max is 104 bytes (103 + NUL); OpenSSH %C expands to 40 hex chars.
-  const canUsePreferred =
-    preferredDir.length > 0 &&
-    !/[\s'"\\$`]/.test(preferredDir) &&
-    Buffer.byteLength(path.join(preferredDir, 's-'), 'utf8') + 40 <= 98;
-  const sockDir = canUsePreferred ? preferredDir : fallbackDir;
+  // macOS sun_path max is 104 bytes (103 usable + NUL).
+  // OpenSSH expands %C (40 hex) + mktemp suffix ('.' + 16 chars) = 57 bytes.
+  const OPENSSH_MUX_SUFFIX_BYTES = 57;
+  const MAX_MUX_PATH_BYTES = 100;
+  const fitsSunPath = (dir: string): boolean =>
+    dir.length > 0 &&
+    !/[\s'"\\$`]/.test(dir) &&
+    Buffer.byteLength(path.join(dir, 's-'), 'utf8') + OPENSSH_MUX_SUFFIX_BYTES <= MAX_MUX_PATH_BYTES;
+  const sockDir = fitsSunPath(preferredDir) ? preferredDir : fallbackDir;
+  if (!fitsSunPath(sockDir)) return baseEnv;
   try {
     fs.mkdirSync(sockDir, { recursive: true, mode: 0o700 });
+    const st = fs.lstatSync(sockDir);
+    if (!st.isDirectory() || st.isSymbolicLink()) return baseEnv;
+    if (typeof process.getuid === 'function' && st.uid !== uid) return baseEnv;
   } catch {
     return baseEnv;
   }

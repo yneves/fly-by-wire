@@ -78,6 +78,7 @@ interface CliOptions {
   requireCmd: string | null;
   base: string;
   baseExplicit: boolean;
+  repoExplicit: boolean;
   worktreePath: string | null;
   ciVerify: boolean;
   keepWorktree: boolean;
@@ -130,6 +131,36 @@ type MapCheckEntry =
       readonly map: string;
       readonly diagnostics: Diagnostic[];
     };
+
+const GIT_TRANSPORT_FAILURE_RE =
+  /could not read from remote repository|unix_listener:|connection reset|connection refused|permission denied \(publickey\)|could not resolve hostname|kex_exchange_identification|operation timed out|connection timed out|unable to access/i;
+
+function isGitTransportFailure(stderr: string): boolean {
+  return GIT_TRANSPORT_FAILURE_RE.test(stderr);
+}
+
+function resolveMapCommandRepoRoot(rawRepo: string, repoExplicit: boolean, mapTargetPath: string): string {
+  const absRepo = path.resolve(rawRepo);
+  try {
+    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: absRepo,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (!top) return rawRepo;
+    const absTop = path.resolve(top);
+    if (!repoExplicit) return absTop;
+    const absMap = path.resolve(mapTargetPath);
+    const repoPrefix = absRepo.endsWith(path.sep) ? absRepo : `${absRepo}${path.sep}`;
+    const topPrefix = absTop.endsWith(path.sep) ? absTop : `${absTop}${path.sep}`;
+    if (absRepo !== absTop && absRepo.startsWith(topPrefix) && absMap.startsWith(topPrefix) && !absMap.startsWith(repoPrefix)) {
+      return absTop;
+    }
+  } catch {
+    // Not inside a git worktree — use rawRepo as given
+  }
+  return rawRepo;
+}
 
 function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   const cmd = argv[2] ?? 'help';
@@ -190,6 +221,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     requireCmd: null,
     base: 'HEAD',
     baseExplicit: false,
+    repoExplicit: false,
     worktreePath: null,
     ciVerify: false,
     keepWorktree: false,
@@ -242,6 +274,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       i += 1;
     } else if (a === '--repo' || a === '-r') {
       opts.repo = requireValue(a, i);
+      opts.repoExplicit = true;
       i += 1;
     } else if (a === '--out' || a === '-o') {
       opts.out = requireValue(a, i);
@@ -1672,8 +1705,16 @@ export async function main(
                 extraEnv
               );
               if (!pullRes.ok) {
-                runGitIn(canonicalRepo, ['rebase', '--abort'], false);
-                return { ok: false as const, step: 'git pull --rebase', aborted: true, error: pullRes.stderr || pullRes.stdout };
+                const errText = pullRes.stderr || pullRes.stdout;
+                const isTransport = isGitTransportFailure(errText);
+                const abortRes = runGitIn(canonicalRepo, ['rebase', '--abort'], false);
+                return {
+                  ok: false as const,
+                  step: isTransport ? 'git fetch/pull (transport)' : 'git pull --rebase',
+                  aborted: abortRes.ok,
+                  transportError: isTransport,
+                  error: errText,
+                };
               }
             }
             const headRes = runGitIn(canonicalRepo, ['rev-parse', 'HEAD'], false);
@@ -1752,7 +1793,9 @@ export async function main(
             }
             let notesSynced = false;
             if (opts.push) {
-              const pushRes = runGitIn(canonicalRepo, ['push'], !opts.json, extraEnv);
+              const pushRemoteForBranch = !upstream ? resolvePushRemote(canonicalRepo, resolvedTowerRemote.remote) : null;
+              const pushArgs = upstream ? ['push'] : pushRemoteForBranch ? ['push', '-u', pushRemoteForBranch, 'HEAD'] : ['push'];
+              const pushRes = runGitIn(canonicalRepo, pushArgs, !opts.json, extraEnv);
               if (!pushRes.ok) {
                 return { ok: false as const, step: 'git push', aborted: false, error: pushRes.stderr || pushRes.stdout };
               }
@@ -2454,10 +2497,29 @@ export async function main(
           if (!opts.noRebase && upstream) {
             const pullRes = runGitStep(['pull', '--rebase', '--autostash', upstream.remote, upstream.branch], !opts.json);
             if (!pullRes.ok) {
+              const errText = pullRes.stderr || pullRes.stdout;
+              const isTransport = isGitTransportFailure(errText);
               // Never leave a shared repository stuck mid-rebase
-              runGitStep(['rebase', '--abort'], false);
+              const abortRes = runGitStep(['rebase', '--abort'], false);
               if (opts.json) {
-                console.log(JSON.stringify({ ok: false, step: 'git pull --rebase', abortedRebase: true, error: pullRes.stderr || pullRes.stdout }, null, 2));
+                console.log(
+                  JSON.stringify(
+                    {
+                      ok: false,
+                      step: isTransport ? 'git fetch/pull (transport)' : 'git pull --rebase',
+                      abortedRebase: abortRes.ok,
+                      transportError: isTransport,
+                      error: errText,
+                    },
+                    null,
+                    2
+                  )
+                );
+              } else if (isTransport) {
+                console.error(
+                  `[git-fly tower land] Remote fetch/pull failed due to Git transport/SSH error (local commit preserved; retry push once remote is reachable).`
+                );
+                if (pullRes.stderr) console.error(pullRes.stderr.trim());
               } else {
                 console.error(`[git-fly tower land] Rebase failed and was cleanly aborted via 'git rebase --abort'.`);
                 if (pullRes.stderr) console.error(pullRes.stderr.trim());
@@ -2543,7 +2605,9 @@ export async function main(
           }
           let notesSynced = false;
           if (opts.push) {
-            const pushRes = runGitStep(['push'], !opts.json);
+            const pushRemoteForBranch = !upstream ? resolvePushRemote(opts.repo, resolvedTowerRemote.remote) : null;
+            const pushArgs = upstream ? ['push'] : pushRemoteForBranch ? ['push', '-u', pushRemoteForBranch, 'HEAD'] : ['push'];
+            const pushRes = runGitStep(pushArgs, !opts.json);
             if (!pushRes.ok) {
               if (opts.json) console.log(JSON.stringify({ ok: false, step: 'git push', error: pushRes.stderr || pushRes.stdout }, null, 2));
               else if (pushRes.stderr) console.error(pushRes.stderr.trim());
@@ -2769,18 +2833,19 @@ export async function main(
         printHelp(progName);
         return 1;
       }
+      const effectiveMapRepo = resolveMapCommandRepoRoot(opts.repo, opts.repoExplicit, firstTarget);
       const { applyMapSyncToFile, computeMapSyncReport, groundMapToRepo } = await import('./map.ts');
-      const mapCompiled = await loadAuthoritativeMap(firstTarget, null, null, opts.repo);
+      const mapCompiled = await loadAuthoritativeMap(firstTarget, null, null, effectiveMapRepo);
       if (opts.applyToRepo) {
         const { parseSource } = await import('./parser.ts');
-        const applied = applyMapSyncToFile(firstTarget, mapCompiled, opts.repo, {
+        const applied = applyMapSyncToFile(firstTarget, mapCompiled, effectiveMapRepo, {
           validateSource: (nextSource) => {
             parseSource(nextSource, path.resolve(firstTarget));
           },
         });
         // Re-verify updated map on disk with strict grounding
-        const recompiled = await loadAuthoritativeMap(firstTarget, null, null, opts.repo);
-        const recheck = groundMapToRepo(recompiled, opts.repo, { strict: true });
+        const recompiled = await loadAuthoritativeMap(firstTarget, null, null, effectiveMapRepo);
+        const recheck = groundMapToRepo(recompiled, effectiveMapRepo, { strict: true });
         const finalReport = {
           ...applied,
           ok: applied.ok && recheck.ok,
@@ -2800,7 +2865,7 @@ export async function main(
         }
         return finalReport.ok ? 0 : 1;
       }
-      const report = computeMapSyncReport(mapCompiled, opts.repo);
+      const report = computeMapSyncReport(mapCompiled, effectiveMapRepo);
       if (opts.json) {
         console.log(JSON.stringify(report, null, 2));
       } else {
@@ -2826,7 +2891,8 @@ export async function main(
         import('./map.ts'),
       ]);
       const absMap = path.resolve(firstTarget);
-      const parsedMap = loadProgramFile(absMap, { repoRoot: path.resolve(opts.repo) });
+      const effectiveMapRepo = resolveMapCommandRepoRoot(opts.repo, opts.repoExplicit, absMap);
+      const parsedMap = loadProgramFile(absMap, { repoRoot: path.resolve(effectiveMapRepo) });
       const allInstantiated = instantiateMaps(parsedMap);
       const realAbsMap = fs.realpathSync(absMap);
       const localMaps = allInstantiated.filter((m) => m.loc.file === realAbsMap);
@@ -2844,7 +2910,7 @@ export async function main(
           results.push({ ok: false, map: mAst.name, diagnostics: checked.diagnostics });
           continue;
         }
-        const ground = groundMapToRepo(checked.compiledMap, opts.repo, { strict: opts.strictMap });
+        const ground = groundMapToRepo(checked.compiledMap, effectiveMapRepo, { strict: opts.strictMap });
         if (!ground.ok) allDiags.push(...ground.diagnostics);
         results.push({
           ok: ground.ok,
