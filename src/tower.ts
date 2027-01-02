@@ -726,24 +726,34 @@ export function buildGitSshMuxEnv(baseEnv: NodeJS.ProcessEnv = process.env): Nod
   if (process.platform === 'win32') return baseEnv;
   if (baseEnv['FBW_NO_SSH_MUX'] === '1' || baseEnv['GIT_SSH_COMMAND']) return baseEnv;
   const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
-  const home = baseEnv['HOME'] || os.homedir();
-  const preferredDir = home ? path.join(home, '.cache', 'git-fly') : '';
-  const fallbackDir = path.join('/tmp', `fbw-ssh-${uid}`);
+  const customDir = baseEnv['FBW_SSH_MUX_DIR']?.trim();
+  const sockDir = customDir && customDir.length > 0 ? customDir : path.join('/tmp', `gf-${uid}`);
   // macOS sun_path max is 104 bytes (103 usable + NUL).
   // OpenSSH expands %C (40 hex) + mktemp suffix ('.' + 16 chars) = 57 bytes.
   const OPENSSH_MUX_SUFFIX_BYTES = 57;
   const MAX_MUX_PATH_BYTES = 100;
-  const fitsSunPath = (dir: string): boolean =>
-    dir.length > 0 &&
-    !/[\s'"\\$`]/.test(dir) &&
-    Buffer.byteLength(path.join(dir, 's-'), 'utf8') + OPENSSH_MUX_SUFFIX_BYTES <= MAX_MUX_PATH_BYTES;
-  const sockDir = fitsSunPath(preferredDir) ? preferredDir : fallbackDir;
-  if (!fitsSunPath(sockDir)) return baseEnv;
+  if (
+    sockDir.length === 0 ||
+    /[\s'"\\$`]/.test(sockDir) ||
+    Buffer.byteLength(path.join(sockDir, 's-'), 'utf8') + OPENSSH_MUX_SUFFIX_BYTES > MAX_MUX_PATH_BYTES
+  ) {
+    return baseEnv;
+  }
   try {
-    fs.mkdirSync(sockDir, { recursive: true, mode: 0o700 });
-    const st = fs.lstatSync(sockDir);
+    if (fs.existsSync(sockDir)) {
+      const pre = fs.lstatSync(sockDir);
+      if (pre.isSymbolicLink() || !pre.isDirectory()) return baseEnv;
+    } else {
+      fs.mkdirSync(sockDir, { recursive: true, mode: 0o700 });
+    }
+    let st = fs.lstatSync(sockDir);
     if (!st.isDirectory() || st.isSymbolicLink()) return baseEnv;
     if (typeof process.getuid === 'function' && st.uid !== uid) return baseEnv;
+    if ((st.mode & 0o077) !== 0) {
+      fs.chmodSync(sockDir, 0o700);
+      st = fs.lstatSync(sockDir);
+      if ((st.mode & 0o077) !== 0) return baseEnv;
+    }
   } catch {
     return baseEnv;
   }

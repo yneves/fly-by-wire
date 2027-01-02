@@ -133,7 +133,7 @@ type MapCheckEntry =
     };
 
 const GIT_TRANSPORT_FAILURE_RE =
-  /could not read from remote repository|unix_listener:|connection reset|connection refused|permission denied \(publickey\)|could not resolve hostname|kex_exchange_identification|operation timed out|connection timed out|unable to access/i;
+  /could not read from remote repository|unix_listener:|connection reset|connection refused|connection closed|permission denied \(publickey\)|host key verification failed|authentication failed|broken pipe|early eof|the remote end hung up unexpectedly|repository .* not found|network is unreachable|no route to host|could not resolve hostname|kex_exchange_identification|operation timed out|connection timed out|unable to access/i;
 
 function isGitTransportFailure(stderr: string): boolean {
   return GIT_TRANSPORT_FAILURE_RE.test(stderr);
@@ -1698,14 +1698,15 @@ export async function main(
             }
             const upstream = resolveUpstreamRemoteAndBranch(canonicalRepo);
             if (!opts.noRebase && upstream) {
+              // Always capture stdout/stderr so transport errors are reliably classified in both JSON and non-JSON modes
               const pullRes = runGitIn(
                 canonicalRepo,
                 ['pull', '--rebase', '--autostash', upstream.remote, upstream.branch],
-                !opts.json,
+                false,
                 extraEnv
               );
               if (!pullRes.ok) {
-                const errText = pullRes.stderr || pullRes.stdout;
+                const errText = [pullRes.stderr, pullRes.stdout].filter(Boolean).join('\n').trim();
                 const isTransport = isGitTransportFailure(errText);
                 const abortRes = runGitIn(canonicalRepo, ['rebase', '--abort'], false);
                 return {
@@ -1715,6 +1716,10 @@ export async function main(
                   transportError: isTransport,
                   error: errText,
                 };
+              }
+              if (!opts.json) {
+                if (pullRes.stdout) process.stdout.write(pullRes.stdout);
+                if (pullRes.stderr) process.stderr.write(pullRes.stderr);
               }
             }
             const headRes = runGitIn(canonicalRepo, ['rev-parse', 'HEAD'], false);
@@ -1816,7 +1821,13 @@ export async function main(
 
           if (!landResult.ok) {
             if (opts.json) console.log(JSON.stringify(landResult, null, 2));
-            else console.error(`[git-fly lane land] ${landResult.step} failed${landResult.aborted ? ' (cleanly aborted)' : ''}: ${landResult.error.trim()}`);
+            else if ('transportError' in landResult && landResult.transportError) {
+              console.error(
+                `[git-fly lane land] Remote fetch/pull failed due to Git transport/SSH error (commit preserved on primary branch; retry push once remote is reachable): ${landResult.error.trim()}`
+              );
+            } else {
+              console.error(`[git-fly lane land] ${landResult.step} failed${landResult.aborted ? ' (cleanly aborted)' : ''}: ${landResult.error.trim()}`);
+            }
             return 1;
           }
 
@@ -2495,9 +2506,10 @@ export async function main(
           }
           const upstream = resolveUpstreamRemoteAndBranch(opts.repo);
           if (!opts.noRebase && upstream) {
-            const pullRes = runGitStep(['pull', '--rebase', '--autostash', upstream.remote, upstream.branch], !opts.json);
+            // Always capture stdout/stderr so transport errors are reliably classified in both JSON and non-JSON modes
+            const pullRes = runGitStep(['pull', '--rebase', '--autostash', upstream.remote, upstream.branch], false);
             if (!pullRes.ok) {
-              const errText = pullRes.stderr || pullRes.stdout;
+              const errText = [pullRes.stderr, pullRes.stdout].filter(Boolean).join('\n').trim();
               const isTransport = isGitTransportFailure(errText);
               // Never leave a shared repository stuck mid-rebase
               const abortRes = runGitStep(['rebase', '--abort'], false);
@@ -2519,12 +2531,19 @@ export async function main(
                 console.error(
                   `[git-fly tower land] Remote fetch/pull failed due to Git transport/SSH error (local commit preserved; retry push once remote is reachable).`
                 );
-                if (pullRes.stderr) console.error(pullRes.stderr.trim());
-              } else {
+                if (errText) console.error(errText);
+              } else if (abortRes.ok) {
                 console.error(`[git-fly tower land] Rebase failed and was cleanly aborted via 'git rebase --abort'.`);
-                if (pullRes.stderr) console.error(pullRes.stderr.trim());
+                if (errText) console.error(errText);
+              } else {
+                console.error(`[git-fly tower land] git pull --rebase failed (no rebase was in progress).`);
+                if (errText) console.error(errText);
               }
               return 1;
+            }
+            if (!opts.json) {
+              if (pullRes.stdout) process.stdout.write(pullRes.stdout);
+              if (pullRes.stderr) process.stderr.write(pullRes.stderr);
             }
           }
           const shaRes = runGitStep(['rev-parse', 'HEAD'], false);

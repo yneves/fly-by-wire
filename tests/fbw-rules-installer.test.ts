@@ -2423,19 +2423,39 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
   it('closes Retro 4 defects: OpenSSH ControlPath <=100B with mktemp suffix for long HOME, transport vs rebase messaging, feature-branch --push upstream, and subdir map-check', () => {
     const cliBin = path.join(REPO_ROOT, 'bin', 'git-fly.ts');
 
-    // (1) P0: buildGitSshMuxEnv accounts for OpenSSH's 57-byte %C + mktemp suffix (fixes 30+ char HOME paths)
+    // (1) P0: buildGitSshMuxEnv uses short /tmp/gf-<uid> (<=75B expanded, <=100B with 17B mktemp), tightens 0o700, and rejects symlinks
     const longHome = '/opt/workspaces/profiles/alt-01';
     const longHomeMux = buildGitSshMuxEnv({ HOME: longHome });
     expect(longHomeMux['GIT_SSH_COMMAND']).toBeDefined();
     const cpMatch = /ControlPath=(\S+)/.exec(longHomeMux['GIT_SSH_COMMAND']!);
     expect(cpMatch).not.toBeNull();
     const cpBase = cpMatch![1]!.replace('%C', '');
-    // Base + 40 (%C) + 17 (.<16 mktemp chars>) MUST stay <= 103 (macOS sizeof(sun_path) - 1)
-    expect(Buffer.byteLength(cpBase, 'utf8') + 57).toBeLessThanOrEqual(103);
-    expect(cpMatch![1]).toContain('/tmp/fbw-ssh-');
+    // Expanded ControlPath <= 75B and + 57B (%C + mktemp) <= 100B (macOS sun_path max 103)
+    expect(Buffer.byteLength(cpBase, 'utf8') + 40).toBeLessThanOrEqual(75);
+    expect(Buffer.byteLength(cpBase, 'utf8') + 57).toBeLessThanOrEqual(100);
+    expect(cpMatch![1]).toContain('/tmp/gf-');
+
+    const root = makeTempDir('git-fly-retro4-');
+    // Symlink fallback -> cleanly falls back to non-muxed SSH (no GIT_SSH_COMMAND injected)
+    const realTarget = path.join(root, 'real-dir');
+    const symDir = path.join(root, 'sym-dir');
+    fs.mkdirSync(realTarget, { recursive: true, mode: 0o700 });
+    fs.symlinkSync(realTarget, symDir);
+    const symFallback = buildGitSshMuxEnv({ FBW_SSH_MUX_DIR: symDir });
+    expect(symFallback['GIT_SSH_COMMAND']).toBeUndefined();
+    // Permissive existing dir is tightened to 0o700
+    const permDir = path.join('/tmp', `gf-perm-${process.pid}-${Date.now() % 10000}`);
+    try {
+      fs.mkdirSync(permDir, { recursive: true, mode: 0o755 });
+      fs.chmodSync(permDir, 0o755);
+      const permMux = buildGitSshMuxEnv({ FBW_SSH_MUX_DIR: permDir });
+      expect(permMux['GIT_SSH_COMMAND']).toContain(permDir);
+      expect(fs.lstatSync(permDir).mode & 0o077).toBe(0);
+    } finally {
+      fs.rmSync(permDir, { recursive: true, force: true });
+    }
 
     // (2) P1: tower land --push auto-sets upstream on a feature branch without @{u}
-    const root = makeTempDir('git-fly-retro4-');
     const bareRemote = path.join(root, 'origin.git');
     const repo = path.join(root, 'dev');
     execFileSync('git', ['init', '--bare', '-b', 'main', bareRemote], { stdio: 'pipe' });
@@ -2522,5 +2542,65 @@ describe('Generic git fly rules & portable end-to-end installer', () => {
     expect(parsedFail.ok).toBe(false);
     expect(parsedFail.transportError).toBe(true);
     expect(parsedFail.step).toContain('transport');
+
+    // (4b) Non-JSON mode (!opts.json) for tower land ALSO classifies transport errors (not dead code!)
+    fs.writeFileSync(path.join(repo, 'src', 'sub', 'a.ts'), 'export const a = 4;\n', 'utf8');
+    const towerNonJsonFail = spawnSync(
+      process.execPath,
+      [
+        cliBin,
+        'tower',
+        'land',
+        'land-transport-nonjson',
+        '--zones',
+        'src/sub/a.ts',
+        '--message',
+        'feat: trigger non-json transport error',
+        '--local',
+        '--repo',
+        repo,
+      ],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, GIT_SSH_COMMAND: 'sh -c "echo \'Host key verification failed.\' >&2; exit 128"' },
+      }
+    );
+    expect(towerNonJsonFail.status).toBe(1);
+    expect(towerNonJsonFail.stderr).toContain('Git transport/SSH error');
+    expect(towerNonJsonFail.stderr).not.toContain('Rebase failed and was cleanly aborted');
+
+    // (4c) Non-JSON mode (!opts.json) for lane land ALSO classifies transport errors
+    const laneOpenRes = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliBin, 'lane', 'open', 'lane-transport-nonjson', '--zones', 'src/sub/a.ts', '--local', '--repo', repo, '--json'],
+        { encoding: 'utf8' }
+      )
+    ) as { ok: boolean; lane: { worktreePath: string } };
+    expect(laneOpenRes.ok).toBe(true);
+    fs.writeFileSync(path.join(laneOpenRes.lane.worktreePath, 'src', 'sub', 'a.ts'), 'export const a = 5;\n', 'utf8');
+    const laneNonJsonFail = spawnSync(
+      process.execPath,
+      [
+        cliBin,
+        'lane',
+        'land',
+        'lane-transport-nonjson',
+        '--message',
+        'feat: trigger lane non-json transport error',
+        '--local',
+        '--repo',
+        repo,
+      ],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, GIT_SSH_COMMAND: 'sh -c "echo \'Permission denied (publickey).\' >&2; exit 128"' },
+      }
+    );
+    expect(laneNonJsonFail.status).toBe(1);
+    expect(laneNonJsonFail.stderr).toContain('Git transport/SSH error');
+    execFileSync(process.execPath, [cliBin, 'lane', 'clean', 'lane-transport-nonjson', '--force', '--local', '--repo', repo], {
+      stdio: 'pipe',
+    });
   }, 20_000);
 });
